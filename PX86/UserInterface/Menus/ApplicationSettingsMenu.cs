@@ -170,8 +170,9 @@ namespace PX86.Menus
         private readonly Action<int, int, bool> applyDisplay;
         private bool ipExpanded;
         private bool customizeKeys;
+        private bool showUpdates;
         private bool ShowKeys() => customizeKeys;
-        internal Action? RestartRequested;
+        internal Action? RestartRequested, InstallRequested;
 
         private const string PreInitLabel = "Pre-Init on startup:";
         private static (string Label, string Key)[] PreInitItems(bool all = false) => ConsoleProjects.All
@@ -197,6 +198,11 @@ namespace PX86.Menus
         private void Restart()
         {
             if (Apply()) RestartRequested?.Invoke();
+        }
+
+        private void InstallUpdate()
+        {
+            if (Apply()) InstallRequested?.Invoke();
         }
 
         public ApplicationSettingsPage(Action showDns, Action<int, int, bool> applyDisplay) : base(null, "System Settings")
@@ -303,10 +309,13 @@ namespace PX86.Menus
             Button("New Version", "Check Now", () => UpdateCheck.Start(), () => UpdateCheck.Latest.State != UpdateCheck.State.Checking);
             Note(() => UpdateCheck.Status);
             Func<bool> newVersion = () => UpdateCheck.Latest.State == UpdateCheck.State.Available;
-            Button("Download", "Open Page", () => { if (!UpdateCheck.OpenDownload()) ShowNotice("Unable to open your browser."); }, visible: newVersion);
-            Note("Your settings, saves and games stay when you update.", newVersion);
-            Heading("What's New", newVersion);
-            LongText(() => UpdateCheck.Latest.Text, newVersion);
+            Func<bool> canInstall = () => newVersion() && InstallRequested != null && !InGame, seen = () => newVersion() && showUpdates;
+            Button("Changes", "See Updates", () => showUpdates = !showUpdates, captionWhen: () => showUpdates ? "Close" : "See Updates", visible: newVersion);
+            Button("Install", "Install Updates", InstallUpdate, visible: canInstall);
+            Note("PX86 starts again after the update. Your settings, saves and games stay.", canInstall);
+            Note("Close the game to install the update.", () => newVersion() && InGame);
+            Heading("What's New", seen);
+            LongText(() => UpdateCheck.Latest.Text, seen);
 
             Section("Debugging");
             Toggle("debug_metrics_enabled", "System Metrics Window");
@@ -348,7 +357,7 @@ namespace PX86.Menus
 
         public override void OnSelected()
         {
-            ipExpanded = customizeKeys = false;
+            ipExpanded = customizeKeys = showUpdates = false;
             LoadSettings(DefaultSettings);
             SetCheckList(PreInitLabel, PreInitItems());
             if (Windowed) Set("ui_display_mode", "Window", false);

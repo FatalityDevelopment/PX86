@@ -13,6 +13,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         ProgramFolder.Init();
+        if (args.Length != 0 && args[0] == UpdateInstall.Option) return UpdateInstall.Install(args);
         const string usage = """
             PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps1|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
                  [-game <path>] [-state <path>] [debugger options]
@@ -21,12 +22,16 @@ internal static class Program
             -console    Load and initialize only this console.
             -game       Load a game and start through the console's normal Start().
             -state      Queue this state file for loading when the game starts.
+            -render-size <name>        With -noui: the console's Render Size for this run, by its name in the
+                        console's settings or the name's first word (UHD, 2x). Default: native.
+            -window-size <W>x<H>       With -noui: the hidden window's size. Default: the console's own picture.
             -help       Show usage without initializing the application.
 
             Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE.
             Command-line values override environment values. PX86_NO_UI accepts 0/1 or false/true.
             Game requires a console; state requires a game. Paths may be relative to the working directory.
             With -noui alone, no console or graphics window is initialized; gRPC waits for a client.
+            -noui does not use the picture settings saved in PX86.
             """;
 
         string noUIValue = Environment.GetEnvironmentVariable("PX86_NO_UI") ?? "0";
@@ -35,6 +40,8 @@ internal static class Program
         string stateFile = Environment.GetEnvironmentVariable("PX86_STATE") ?? string.Empty;
         bool noUI;
         Consoles? selectedConsole = null;
+        string renderSize = string.Empty;
+        (int Width, int Height)? fixedWindow = null;
 
         try
         {
@@ -56,6 +63,8 @@ internal static class Program
                     case "-console": case "--console":
                     case "-game": case "--game":
                     case "-state": case "--state":
+                    case "-render-size": case "--render-size":
+                    case "-window-size": case "--window-size":
                         if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
                             throw new ArgumentException("Missing value for " + args[i] + ".");
                         string value = args[++i];
@@ -63,8 +72,14 @@ internal static class Program
                         {
                             case "-console": case "--console": consoleName = value; break;
                             case "-game": case "--game": gameFile = value; break;
+                            case "-render-size": case "--render-size": renderSize = value; break;
+                            case "-window-size": case "--window-size": fixedWindow = WindowSize(value); break;
                             default: stateFile = value; break;
                         }
+                        break;
+                    case UpdateInstall.FailedOption:
+                        UpdateInstall.ReportFailure();
+                        UpdateCheck.StartAfterFailure();
                         break;
                     default:
                         // Debugger launch options belong to the debugger (CdpLaunch).
@@ -79,6 +94,8 @@ internal static class Program
                 "" or "0" or "false" => false,
                 _ => throw new ArgumentException("PX86_NO_UI must be 0, 1, false or true.")
             };
+            if (!noUI && (renderSize.Length != 0 || fixedWindow != null))
+                throw new ArgumentException("-render-size and -window-size need -noui.");
             if (!string.IsNullOrWhiteSpace(consoleName))
             {
                 selectedConsole = consoleName.Trim().ToLowerInvariant() switch
@@ -101,6 +118,8 @@ internal static class Program
                 };
             }
             CdpLaunch.SelectGame(ref gameFile, ref selectedConsole);
+            if (renderSize.Length != 0 && !selectedConsole.HasValue)
+                throw new ArgumentException("-render-size requires -console (or PX86_CONSOLE).");
             if (gameFile.Length != 0)
             {
                 if (!selectedConsole.HasValue)
@@ -125,6 +144,7 @@ internal static class Program
             return 2;
         }
 
+        UpdateInstall.CleanUp();
         UserInterface? ui = null;
         Window? window = null;
         GraphicsSystem? gs = null;
@@ -148,13 +168,23 @@ internal static class Program
             // Before anything of this run is saved.
             bool firstBoot = !noUI && PX86.Menus.FirstBootPage.IsDue();
 
+            if (noUI)
+                Settings.SetForRun(new(StringComparer.Ordinal)
+                {
+                    ["render_size"] = "Native (No Scaling)", ["graphics_mode"] = "None", ["output_size"] = "Fit to Window",
+                    ["screen_orientation"] = "Vertical: [1] above [2]", ["debug_metrics_enabled"] = "0"
+                });
+
             if (!noUI || selectedConsole.HasValue)
             {
-                (int windowWidth, int windowHeight) = PX86.Menus.ApplicationSettingsPage.SavedWindowSize();
                 if (noUI)
-                    window = new Window(true, windowWidth, windowHeight, hidden: true);
+                {
+                    (int width, int height) = fixedWindow ?? (640, 480);
+                    window = new Window(true, width, height, hidden: true) { FollowPicture = fixedWindow == null };
+                }
                 else
                 {
+                    (int windowWidth, int windowHeight) = PX86.Menus.ApplicationSettingsPage.SavedWindowSize();
                     ui = new UserInterface(windowWidth, windowHeight);
                     window = ui.window;
                     ui.Show("StartupSplash");
@@ -163,6 +193,7 @@ internal static class Program
                 gs = new GraphicsSystem(window);
                 window.OnCloseRequested = () => CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
                 RegisterSupportedConsoles(gs, ui, selectedConsole);
+                if (renderSize.Length != 0) SetRenderSize(selectedConsole!.Value, renderSize);
                 GameConsole.Initialize(selectedConsole);
                 if (selectedConsole.HasValue)
                 {
@@ -536,8 +567,6 @@ internal static class Program
             {
                 window?.CompleteShutdown();
                 window?.WaitForClose();
-                if (ui?.RestartRequested == true)
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true })?.Dispose();
             }
         }
     }
@@ -641,6 +670,32 @@ internal static class Program
         return result;
     }
 
+
+    private static (int Width, int Height) WindowSize(string value)
+    {
+        string[] parts = value.ToLowerInvariant().Split('x', StringSplitOptions.TrimEntries);
+        if (parts.Length == 2 && int.TryParse(parts[0], out int width) && int.TryParse(parts[1], out int height) &&
+            width is >= 160 and <= 16384 && height is >= 144 and <= 16384) return (width, height);
+        throw new ArgumentException("-window-size is a width and a height, such as 1280x960.");
+    }
+
+    // One of the console's own choices, for this run.
+    private static void SetRenderSize(Consoles console, string value)
+    {
+        List<string> choices = [];
+        if (console == Consoles.GBA)
+            for (int i = 1; i <= 8; i++) choices.Add($"{240 * i}x{160 * i} ({i}x)");
+        else if (console is not (Consoles.GameBoy or Consoles.GameBoyColor or Consoles.NES or Consoles.SNES or Consoles.Sega))
+        {
+            choices.AddRange(["Native (No Scaling)", "HD (720p, aspect kept)", "FHD (1080p, aspect kept)", "QHD (1440p, aspect kept)", "UHD (2160p, aspect kept)"]);
+            for (int i = 2; i <= 8; i++) choices.AddRange([$"{i}x (width and height x{i})", $"{i}x Pixels ({i}x the pixel count)"]);
+        }
+        string? choice = choices.FirstOrDefault(option => option.Equals(value, StringComparison.OrdinalIgnoreCase)) ??
+            choices.FirstOrDefault(option => option.StartsWith(value + " (", StringComparison.OrdinalIgnoreCase) ||
+                option.EndsWith("(" + value + ")", StringComparison.OrdinalIgnoreCase));
+        if (choice == null) throw new ArgumentException("This console has no render size " + value + ".");
+        Settings.SetValue("render_size", choice);
+    }
 
     private static void RegisterSupportedConsoles(GraphicsSystem graphics, UserInterface? ui, Consoles? selected)
     {

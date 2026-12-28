@@ -3,6 +3,67 @@ https://px86.net/
 
 
 ================================================================================
+ VERSION 1.0.2b
+================================================================================
+
+ADDED
+
+  Updates
+    - PX86 now installs updates by itself. Install Updates downloads the new
+      version, checks it, installs it and starts PX86 again. Settings, saves,
+      games and removed consoles stay as they are.
+    - System Settings, Updates: See Updates shows what changed, and Install
+      Updates installs it. Both are there after a new version was found.
+    - If an update cannot be installed, the version you have stays and starts
+      again.
+
+  Starting without a window
+    - -render-size and -window-size choose the render size and the picture
+      size of a run started with -noui.
+
+FIXED
+
+  General
+    - Restart PX86, shown after installing or removing a console, asked to
+      close PX86 and did not start it again.
+
+  Debugger connection
+    - PlayStation 2: only 5 memories were listed. The BIOS, the sound memory,
+      the IOP scratchpad and the memories of VU0 and VU1 are now there too.
+    - PlayStation 2 and Nintendo DS: choosing a processor in a connected
+      debugger opened its hardware registers instead of its main memory.
+
+CHANGED
+
+  Starting without a window
+    - A game started with -noui, as a connected debugger does, runs and is
+      sent at the console's own picture size. The render size, filter and
+      window size saved in PX86 are for PX86's own window only.
+
+  Debugger connection
+    - Showing the game in a connected debugger no longer uses new memory
+      for every picture. That slowed games down and caused stutter, most
+      of all on laptops and older PCs.
+
+  PlayStation 2
+    - Less work for the graphics card at high render sizes: depth held back
+      for see-through drawing is copied only where something was drawn, and
+      runs of small strips that read each other no longer wait after every
+      strip. Scenes that use both a lot run up to 30% faster at 4K.
+    - Less repeated texture work: textures with several detail levels, and
+      textures whose palette is sent again and again, are kept and reused
+      when the same one comes back.
+    - Full-screen effects made of thousands of small sprites take less
+      processor time. A scene that uses them heavily runs about 8% faster
+      at 4K.
+    - Effects that move color channels around the screen take about 30%
+      less graphics card time for each move.
+    - Depth is copied between buffers only when something uses it, and
+      areas that were copied several times are copied once. Up to 5%
+      faster when the graphics card is the limit.
+
+
+================================================================================
  VERSION 1.0.2a
 ================================================================================
 

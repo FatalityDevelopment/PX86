@@ -13,6 +13,9 @@ public record Processor(string Id, string Name, string Isa, int Bits, Register[]
 // (RAM, a cartridge ROM) by its own offsets; a CPU executing from it can break on them.
 public record MemorySpace(string Id, int Cpu, ulong Size, bool Writable, uint Origin = 0, bool Bus = true);
 
+// What a CPU sees at an address of its own: one of the memories (Space, an index into Spaces) from its start.
+public record MemoryPart(string Id, string Name, ulong Start, ulong Length, int Space, string View = "");
+
 // Values 0 to 255: an axis rests at 128 (down and right are positive), a trigger and a button at 0.
 // Pressure: a button that reports how hard it is pressed.
 public record Control(string Id, bool Axis = false, bool Trigger = false, bool Pressure = false);
@@ -23,6 +26,8 @@ public abstract partial class GrpcAdapter
     public abstract string Name { get; }
     public abstract Processor[] Processors { get; }
     public virtual MemorySpace[] Spaces => [];
+    // The memories on a CPU's own bus.
+    public virtual MemoryPart[] Parts(int processor) => [];
     public virtual bool Running => false;
     public virtual string Title => "";
     public virtual string Serial => "";
@@ -55,6 +60,8 @@ public abstract partial class GrpcAdapter
     // it). An address in Spaces[space]; the id is the protocol's. Hit: the watch the console is
     // stopped on, while it is (the access by the watch's own space, its width and direction).
     public virtual bool SupportsWatches => false;
+    // Whether accesses to a space can be watched.
+    public virtual bool CanWatch(int space) => true;
     public virtual bool SetWatch(ulong id, int space, ulong address, ulong length, bool read, bool write) => false;
     public virtual bool RemoveWatch(ulong id) => false;
     public virtual (ulong Id, int Space, ulong Address, ulong Length, bool Read, bool Write)[] Watches() => [];

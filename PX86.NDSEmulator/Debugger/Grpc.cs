@@ -28,6 +28,21 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     ];
 
     // The ARM9's bus, then the memories each processor executes from (debugger window regions).
+    public override MemoryPart[] Parts(int processor) => processor switch
+    {
+        0 =>
+        [
+            new("main-ram", "Main RAM", 0x02000000, RAM.SIZE_MAIN_RAM, 1), new("shared-wram", "Shared WRAM", 0x03000000, RAM.SIZE_SHARED_WRAM, 2),
+            new("bios", "ARM9 BIOS", 0xFFFF0000, RAM.SIZE_ARM9_BIOS, 4)
+        ],
+        1 =>
+        [
+            new("main-ram", "Main RAM", 0x02000000, RAM.SIZE_MAIN_RAM, 5), new("shared-wram", "Shared WRAM", 0x03000000, RAM.SIZE_SHARED_WRAM, 6),
+            new("arm7-wram", "ARM7 WRAM", 0x03800000, RAM.SIZE_ARM7_WRAM, 7)
+        ],
+        _ => []
+    };
+
     public override MemorySpace[] Spaces { get; } =
     [
         new("arm9", 0, 1UL << 32, true),

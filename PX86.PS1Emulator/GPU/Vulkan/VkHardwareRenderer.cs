@@ -590,6 +590,8 @@ namespace PX86.PS1Emulator.GPU
                 return;
             int nativeWidth = pendingScanoutWidth, nativeHeight = pendingScanoutHeight;
             pendingScanoutWidth = pendingScanoutHeight = 0;
+            int shapeWidth = Math.Max(nativeWidth, nativeHeight * 4 / 3);
+            host.FitPicture(nativeWidth, nativeHeight, shapeWidth, shapeWidth * 3 / 4);
             device.BeginPresentationRecording();
             VkDeviceApi api = device.Api;
             VkCommandBuffer cmd = device.CurrentCommandBuffer;

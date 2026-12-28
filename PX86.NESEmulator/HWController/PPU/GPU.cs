@@ -349,6 +349,7 @@ namespace PX86.NESEmulator.HWController
 
             // Vulkan blits the native image into the selected presentation rectangle.
             // No emulated tiles or sprites are decoded at host-window resolution.
+            graphics.FitPicture(NativeWidth, NativeHeight, NativeWidth, NativeHeight);
             GetNESViewport(out int destinationX, out int destinationY, out int destinationWidth, out int destinationHeight);
 
             var color = new VkClearColorValue();

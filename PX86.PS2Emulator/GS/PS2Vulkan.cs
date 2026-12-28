@@ -224,6 +224,15 @@ namespace PX86.PS2Emulator.GS
                             continue;
                         }
                     }
+                    if (p.Kind == 3 && i + 1 < Count && itemsPtr[i + 1].Kind == 3)
+                    {
+                        int taken = renderer.AddIndexedSpriteRun(itemsPtr, i, Count);
+                        if (taken != 0)
+                        {
+                            i += taken - 1;
+                            continue;
+                        }
+                    }
                     // Each kind's path is its own compiled method (see VkHardwareRenderer.ExecPoint).
                     switch (p.Kind)
                     {
@@ -708,6 +717,8 @@ namespace PX86.PS2Emulator.GS
         public uint DisplayHeight1 => unchecked((uint)System.Threading.Volatile.Read(ref state.Display[0].Height));
         public uint DisplayWidth2 => unchecked((uint)System.Threading.Volatile.Read(ref state.Display[1].Width));
         public uint DisplayHeight2 => unchecked((uint)System.Threading.Volatile.Read(ref state.Display[1].Height));
+
+        internal void FitPicture(int width, int height) => host.FitPicture(width, height, width, height);
 
         public PS2Vulkan(GraphicsSystem host)
         {

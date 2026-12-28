@@ -385,6 +385,7 @@ namespace PX86.GBAEmulator.HWController
 
             // Preserve the rendered image's native pixel aspect when scaling to the window.
             // No emulated tiles or sprites are decoded at host-window resolution.
+            graphics.FitPicture(renderWidth, renderHeight, NativeWidth, NativeHeight);
             int destinationWidth = width;
             int destinationHeight = height;
             if ((long)width * NativeHeight > (long)height * NativeWidth)

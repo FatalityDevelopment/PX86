@@ -15,21 +15,22 @@ namespace PX86.Menus
     internal sealed class UpdateMenu : UIPage
     {
         internal const string PageName = "Update";
-        internal const int DownloadButton = 1, CloseButton = 2;
+        internal const int InstallButton = 1, CloseButton = 2;
         private static readonly object ButtonTarget = new();
         private const float Width = 484, Height = 372, X = (640 - Width) / 2, Y = (448 - Height) / 2;
-        private static readonly UIRect Download = new(X + 257, Y + 332, 106, 28), CloseBounds = new(X + 368, Y + 332, 96, 28);
+        private static readonly UIRect Install = new(X + 213, Y + 332, 150, 28), CloseBounds = new(X + 368, Y + 332, 96, 28);
 
         private readonly MainMenu mainMenu;
-        private readonly Action close;
+        private readonly Action close, restart;
         private readonly UpdateNotesPage notes = new();
         private int hovered = -1, pressed = -1;
-        private bool failed;
+        private bool restarting;
 
-        internal UpdateMenu(MainMenu mainMenu, Action close) : base(PageName, "Update")
+        internal UpdateMenu(MainMenu mainMenu, Action close, Action restart) : base(PageName, "Update")
         {
             this.mainMenu = mainMenu;
             this.close = close;
+            this.restart = restart;
             DrawFrame = false;
             OpaqueBackground = true;
         }
@@ -37,21 +38,27 @@ namespace PX86.Menus
         public override void OnShow()
         {
             hovered = pressed = -1;
-            failed = false;
             notes.OnSettingsWheel(int.MaxValue / 1024); // From the top.
         }
 
         internal void Press(int button)
         {
-            if (button == DownloadButton && !UpdateCheck.OpenDownload()) failed = true;
-            else close();
+            if (button == InstallButton) UpdateInstall.Start();
+            else if (UpdateInstall.Latest.State is UpdateInstall.State.Downloading or UpdateInstall.State.Installing) UpdateInstall.Cancel();
+            else if (!UpdateInstall.Latest.Working) close();
         }
 
         private static int HitButton(UIRenderContext canvas, int x, int y) =>
-            canvas.HitTest(CloseBounds, x, y) ? CloseButton : canvas.HitTest(Download, x, y) ? DownloadButton : -1;
+            canvas.HitTest(CloseBounds, x, y) ? CloseButton : !UpdateInstall.Latest.Working && canvas.HitTest(Install, x, y) ? InstallButton : -1;
 
         public override bool WantsAnimation() => true;
-        public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds) => notes.OnSettingsAnimationFrame(deltaSeconds);
+        public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds)
+        {
+            notes.OnSettingsAnimationFrame(deltaSeconds);
+            if (restarting || UpdateInstall.Latest.State != UpdateInstall.State.Ready) return;
+            restarting = true;
+            restart();
+        }
 
         public override bool OnPointerDown(UIRenderContext canvas, int x, int y)
         {
@@ -86,10 +93,10 @@ namespace PX86.Menus
 
         internal override void CollectTargets(List<UITarget> targets)
         {
-            targets.Add(new UITarget(ButtonTarget, DownloadButton, Download));
+            if (!UpdateInstall.Latest.Working) targets.Add(new UITarget(ButtonTarget, InstallButton, Install));
             targets.Add(new UITarget(ButtonTarget, CloseButton, CloseBounds));
         }
-        internal override (object Owner, int Part)? DefaultFocus => (ButtonTarget, DownloadButton);
+        internal override (object Owner, int Part)? DefaultFocus => (ButtonTarget, InstallButton);
         // The two buttons are side by side, so up and down are free for the notes.
         internal override bool OnNavigate(UITarget focus, NavigationCommand command)
         {
@@ -102,7 +109,7 @@ namespace PX86.Menus
             if (steps != 0) notes.OnSettingsWheel(steps);
             return steps != 0;
         }
-        internal override void OnNavigateBack(object? owner) => close();
+        internal override void OnNavigateBack(object? owner) => Press(CloseButton);
 
         public override void Draw(UIRenderContext canvas)
         {
@@ -119,12 +126,18 @@ namespace PX86.Menus
             canvas.DrawTextRight("You have " + UpdateCheck.RunningVersion, new UIRect(323, 14, 140, 28), 12, false, 0x00EFB06A);
             canvas.DrawLine(20, 47, 464, 47, 0x0066503A);
             notes.DrawSettings(canvas);
-            canvas.DrawText(failed ? "Your browser could not be opened. The download is on px86.net." : "Your settings, saves and games stay when you update.",
-                new UIRect(24, 292, 440, 22), 11, false, 0x00EFB06A, true);
+            UpdateInstall.Progress progress = UpdateInstall.Latest;
+            canvas.DrawText(progress.State switch
+            {
+                UpdateInstall.State.Idle => "PX86 starts again after the update. Your settings, saves and games stay.",
+                UpdateInstall.State.Downloading => $"{progress.Text}: {progress.Percent}%",
+                _ => progress.Text
+            }, new UIRect(24, 292, 440, 22), 11, false, 0x00EFB06A, true);
             canvas.DrawLine(20, 320, 464, 320, 0x0066503A);
+            if (progress.Working) canvas.Fill(new UIRect(20, 319, 444 * progress.Percent / 100, 3), 0x00EFB06A);
             canvas = canvas.Offset(-X, -Y);
-            canvas.DrawButton("Download", Download, hovered == DownloadButton, true, UIRenderContext.PanelButton);
-            canvas.DrawButton("Close", CloseBounds, hovered == CloseButton, true, UIRenderContext.PanelButton);
+            canvas.DrawButton("Install Updates", Install, hovered == InstallButton, !progress.Working, UIRenderContext.PanelButton);
+            canvas.DrawButton(progress.Working ? "Cancel" : "Close", CloseBounds, hovered == CloseButton, progress.State != UpdateInstall.State.Ready, UIRenderContext.PanelButton);
         }
     }
 }

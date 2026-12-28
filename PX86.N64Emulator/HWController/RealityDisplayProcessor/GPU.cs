@@ -2435,6 +2435,7 @@ namespace PX86.N64Emulator.HWController
             uint stepY = scanoutStepY;
             long sourceWidth = Math.Max(1, (long)scanoutWidth * (stepX == 0 ? 1024 : stepX) / 1024);
             long sourceHeight = Math.Max(1, (long)scanoutHeight * (stepY == 0 ? 1024 : stepY) / 1024);
+            graphics.FitPicture((int)scanoutWidth, (int)scanoutHeight, (int)sourceWidth, (int)sourceHeight);
             int destinationWidth = width;
             int destinationHeight = height;
             if ((long)width * sourceHeight > (long)height * sourceWidth)

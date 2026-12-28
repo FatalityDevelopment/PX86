@@ -20,6 +20,10 @@ namespace PX86
         public IntPtr WindowHandle => window.WindowHandle;
         public IntPtr HInstance => window.HInstance;
 
+        // The picture as presented: its pixels and the proportions it is shown in.
+        public void FitPicture(int width, int height, int shapeWidth, int shapeHeight) =>
+            window.FitPicture(width, height, shapeWidth, shapeHeight);
+
         // Link callbacks as part of console initialization, not through static
         // namespace lookups. The host window forwards native events as-is.
         public void LinkResize(Action? callback) => window.OnSurfaceResized = callback;

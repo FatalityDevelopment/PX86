@@ -149,6 +149,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return true;
         }
 
+        // Takes back the unwritten end of the allocation just made.
+        internal void GiveBack(int size) => regionOffset -= (ulong)size;
+
         // Called immediately after a recording-slot rollover, before this stream is
         // allocated in the new slot. Pending geometry must belong to the submission
         // which will read it; the old slot's fence cannot protect a later draw.

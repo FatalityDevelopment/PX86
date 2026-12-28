@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
@@ -8,22 +7,27 @@ using System.Text.RegularExpressions;
 
 namespace PX86
 {
-    // Asks GitHub for the published versions of PX86. It only tells about a newer one, with what
-    // changed: nothing is downloaded or installed. The request runs elsewhere, and its answer is
-    // one object that the pages read when they draw.
+    // Asks GitHub for the published versions of PX86 and tells about a newer one, with what changed;
+    // UpdateInstall installs it. The request runs elsewhere, and its answer is one object that the
+    // pages read when they draw.
     internal static partial class UpdateCheck
     {
         internal const string AutomaticKey = "update_check_automatic";
         // The version the library has already told about.
         private const string ToldKey = "update_told_version";
         private const string Releases = "https://api.github.com/repos/FatalityDevelopment/PX86/releases?per_page=30";
-        private const string ReleasePage = "https://github.com/FatalityDevelopment/PX86/releases/tag/";
+        private const string Downloads = "https://github.com/FatalityDevelopment/PX86/releases/download/";
         private const int NotesLimit = 6000;
 
         internal enum State { Idle, Checking, Current, Available, Failed }
 
         // Text: what changed, or why the check failed.
-        internal sealed record Result(State State, string Version = "", string Text = "", string Tag = "");
+        internal sealed record Result(State State, string Version = "", string Text = "", string Tag = "")
+        {
+            internal Asset[] Assets { get; init; } = [];
+        }
+        // A file of the release; Hash is its SHA-256.
+        internal sealed record Asset(string Name, string Url, long Size, string Hash);
 
         private static volatile Result latest = new(State.Idle);
         private static bool startedAutomatically;
@@ -57,7 +61,14 @@ namespace PX86
             Start(true);
         }
 
-        internal static void Start(bool automatic = false)
+        // PX86 was started again without the new version: the library shows why.
+        internal static void StartAfterFailure()
+        {
+            startedAutomatically = true;
+            Start(true, true);
+        }
+
+        internal static void Start(bool automatic = false, bool always = false)
         {
             if (latest.State == State.Checking) return;
             latest = new(State.Checking);
@@ -69,7 +80,7 @@ namespace PX86
                 latest = result;
                 if (result.State != State.Available) return;
                 if (!automatic) Told(); // Settings shows it.
-                else news = Settings.GetString(ToldKey) != result.Version;
+                else news = always || Settings.GetString(ToldKey) != result.Version;
             });
         }
 
@@ -101,7 +112,7 @@ namespace PX86
         {
             if (Order(running) is not { } own) return new(State.Failed, Text: "This copy of PX86 has no version number.");
             using JsonDocument document = JsonDocument.Parse(json);
-            List<((char, int, int, int) Order, string Tag, string Notes)> newer = [];
+            List<((int, int, int, char) Order, string Tag, string Notes, Asset[] Assets)> newer = [];
             bool any = false;
             foreach (JsonElement release in document.RootElement.EnumerateArray())
             {
@@ -109,14 +120,14 @@ namespace PX86
                 string tag = release.GetProperty("tag_name").GetString() ?? "";
                 if (Order(tag) is not { } order) continue;
                 any = true;
-                if (order.CompareTo(own) > 0) newer.Add((order, tag, Notes(release.GetProperty("body").GetString() ?? "")));
+                if (order.CompareTo(own) > 0) newer.Add((order, tag, Notes(release.GetProperty("body").GetString() ?? ""), Assets(release)));
             }
             if (!any) return new(State.Failed, Text: "No published version was found.");
             if (newer.Count == 0) return new(State.Current);
 
             newer.Sort((a, b) => b.Order.CompareTo(a.Order));
             StringBuilder text = new();
-            foreach (var (_, tag, notes) in newer)
+            foreach (var (_, tag, notes, _) in newer)
             {
                 if (notes.Length == 0) continue;
                 string part = newer.Count == 1 ? notes : $"PX86 {tag.TrimStart('v')}\n{notes}";
@@ -131,16 +142,31 @@ namespace PX86
             }
             string changes = text.ToString().TrimEnd();
             return new(State.Available, newer[0].Tag.TrimStart('v'),
-                changes.Length != 0 ? changes : "The download page tells what changed.", newer[0].Tag);
+                changes.Length != 0 ? changes : "The download page tells what changed.", newer[0].Tag) { Assets = newer[0].Assets };
         }
 
-        // 1.0.2a, 1.3a, 1.0b: the letter counts most, then the numbers.
-        internal static (char Letter, int Major, int Minor, int Fix)? Order(string version)
+        private static Asset[] Assets(JsonElement release)
+        {
+            if (!release.TryGetProperty("assets", out JsonElement assets)) return [];
+            List<Asset> files = [];
+            foreach (JsonElement asset in assets.EnumerateArray())
+            {
+                string url = asset.GetProperty("browser_download_url").GetString() ?? "";
+                string hash = asset.TryGetProperty("digest", out JsonElement digest) ? digest.GetString() ?? "" : "";
+                long size = asset.GetProperty("size").GetInt64();
+                if (size > 0 && url.StartsWith(Downloads, StringComparison.Ordinal) && hash.StartsWith("sha256:", StringComparison.Ordinal))
+                    files.Add(new(asset.GetProperty("name").GetString() ?? "", url, size, hash["sha256:".Length..]));
+            }
+            return [.. files];
+        }
+
+        // 1.0.2a, 1.0.2b, 1.0.3a, 1.3a: the numbers count most, then the letter.
+        internal static (int Major, int Minor, int Fix, char Letter)? Order(string version)
         {
             Match match = VersionPattern().Match(version);
             return match.Success && int.TryParse(match.Groups[1].Value, out int major) && int.TryParse(match.Groups[2].Value, out int minor) &&
                 int.TryParse(match.Groups[3].Success ? match.Groups[3].Value : "0", out int fix)
-                ? (match.Groups[4].Value[0], major, minor, fix) : null;
+                ? (major, minor, fix, match.Groups[4].Value[0]) : null;
         }
 
         // The "What's New" part of a release page as plain text; a page without one is all notes.
@@ -172,16 +198,6 @@ namespace PX86
         {
             news = false;
             Settings.SetValue(ToldKey, latest.Version);
-        }
-
-        internal static bool OpenDownload()
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo(ReleasePage + latest.Tag) { UseShellExecute = true })?.Dispose();
-                return true;
-            }
-            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { return false; }
         }
     }
 }

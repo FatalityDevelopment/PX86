@@ -31,23 +31,24 @@ internal static partial class Cdp
         try
         {
             ulong last = 0;
+            byte[] rgba = [];
+            bool png = request.Format == ImageFormat.Png;
+            var message = new Frame { Format = png ? ImageFormat.Png : ImageFormat.Rgba8, Source = "native" };
             DateTime next = DateTime.UtcNow;
             while (!cancel.IsCancellationRequested)
             {
                 if (VulkanCapture.Current != capture) throw RpcError.Unavailable("The presenting console changed");
-                if (!capture.TryReadFrame(last, out byte[] rgba, out uint width, out uint height, out ulong frame))
+                if (!capture.TryReadFrame(last, ref rgba, out uint width, out uint height, out ulong frame))
                 {
                     await capture.WaitFrame(TimeSpan.FromMilliseconds(100), cancel);
                     continue;
                 }
                 last = frame;
-                bool png = request.Format == ImageFormat.Png;
-                await send(new Frame
-                {
-                    Frame_ = frame, Width = width, Height = height,
-                    Format = png ? ImageFormat.Png : ImageFormat.Rgba8,
-                    Data = png ? Png(rgba, width, height) : rgba, Source = "native"
-                });
+                message.Frame_ = frame;
+                message.Width = width;
+                message.Height = height;
+                message.Data = png ? Png(rgba, width, height) : rgba;
+                await send(message);
                 if (interval > TimeSpan.Zero)
                 {
                     next += interval;
@@ -91,10 +92,11 @@ internal static partial class Cdp
         try
         {
             ulong after = capture.Presented;
+            byte[] rgba = [];
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
             while (DateTime.UtcNow < deadline)
             {
-                if (capture.TryReadFrame(after, out byte[] rgba, out uint width, out uint height, out ulong frame))
+                if (capture.TryReadFrame(after, ref rgba, out uint width, out uint height, out ulong frame))
                 {
                     bool png = request.Format != ImageFormat.Rgba8;
                     return new Frame

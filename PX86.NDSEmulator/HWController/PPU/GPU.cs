@@ -438,6 +438,7 @@ namespace PX86.NDSEmulator.HWController
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.None,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
 
+            graphics.FitPicture(NativeWidth, NativeHeight, NativeWidth, NativeHeight);
             int orientation = Volatile.Read(ref screenOrientation);
             int halfScale = Volatile.Read(ref outputHalfScale);
             var color = new VkClearColorValue();

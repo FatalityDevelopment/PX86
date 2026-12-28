@@ -1531,6 +1531,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // generation of the palette source), not when. Reloading the same palette from
         // unchanged VRAM gives the same tags, so textures decoded with it stay valid.
         private readonly ulong[] clutBankGeneration = new ulong[64];
+        // Bit per 16-entry bank: the palette last loaded there cannot come back.
+        private ulong clutBanksPassing;
         // CLUT loads recorded but not yet dispatched. A load only reaches the GPU when
         // something reads the CLUT buffer (indexed decode, shader CLUT snapshot,
         // savestate) or before anything writes GS VRAM -- so a CLUT load whose textures
@@ -1838,6 +1840,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // decided by this and not by whether the pass is open: a submission closes the pass
         // whenever the host's clock says so, and the two blends round differently.
         private VkColorTarget interlockRunTarget;
+        // Small destination-reading batches that each landed on the pixels of the batch before,
+        // one barrier apiece in the feedback loop: a run of them goes on in the interlock pass,
+        // which orders pixels by itself. Counted from the draws alone, for the reason above.
+        private VkColorTarget lastBatchTarget;
+        private int lastBatchX0, lastBatchY0, lastBatchX1, lastBatchY1;
+        private int rereadRun;
+        private const int RereadRunLimit = 4;
         // Set while a batch draws through the interlocked pipelines (EmitDrawPass keys on it).
         private bool batchInterlock, batchOwnTexelDraw;
         private readonly Dictionary<VkImageView, VkDescriptorSet>[] interlockSetCaches = new Dictionary<VkImageView, VkDescriptorSet>[VkGsDevice.FramesInFlight];
@@ -1877,9 +1886,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private readonly ulong[] vramBlockHashGeneration = new ulong[16384];
 
         // The content identity of a texture rectangle: every GS block it touches hashed by
-        // the upload that last wrote it, unchanged since. false when any block is not.
+        // the upload that last wrote it, unchanged since. false when any block is not -- or, with
+        // settled, when such a block was written in the last two presents: an older one goes by
+        // its generation, which no other content ever carries (a drawn texture would only fill
+        // the cache with images that never come back).
         private bool BlockContentOf(uint baseBytes, uint widthPixels, uint psm, int x, int y, int x1e, int y1e,
-            out ulong a, out ulong b)
+            out ulong a, out ulong b, bool settled = false)
         {
             a = 0x243F6A8885A308D3UL ^ psm; b = 0x13198A2E03707344UL;
             if (x1e <= x || y1e <= y ||
@@ -1908,13 +1920,51 @@ namespace PX86.PS2Emulator.GS.Vulkan
                             continue;
                         uint abs = (baseBlock + logicalPage * 32u + block) & 0x3FFFu;
                         ulong generation = Math.Max(vramBlockGeneration[abs], vramPageWholeGeneration[abs >> 5]);
-                        if (vramBlockHashGeneration[abs] == 0 || vramBlockHashGeneration[abs] != generation)
-                            return false;
                         ulong h = vramBlockHash[abs];
+                        if (vramBlockHashGeneration[abs] == 0 || vramBlockHashGeneration[abs] != generation)
+                        {
+                            if (!settled || generation > settledGeneration)
+                                return false;
+                            NoteGenerationRead(abs >> 5);
+                            h = HashMix(generation);
+                        }
                         a = System.Numerics.BitOperations.RotateLeft((a ^ h) * 0x87C37B91114253D5UL, 31) + abs;
                         b = System.Numerics.BitOperations.RotateLeft((b ^ (h * 0x4CF5AD432745937FUL)) + abs, 27);
                     }
                 }
+            }
+            return true;
+        }
+
+        // vramGenerationCounter two presents ago, and one.
+        private ulong settledGeneration, presentGeneration;
+
+        // The content identity of one texture level's rectangle, by the first of its names
+        // that holds: its blocks' uploads, the one upload it lies in (a level smaller than a
+        // GS block), its blocks' uploads and settled generations.
+        private bool RectContentOf(uint baseBytes, uint widthPixels, uint psm, int x0, int y0, int x1, int y1,
+            out ulong a, out ulong b) =>
+            BlockContentOf(baseBytes, widthPixels, psm, x0, y0, x1, y1, out a, out b) ||
+            UploadContentOf(baseBytes, widthPixels, psm, x0, y0, x1, y1, out a, out b) ||
+            BlockContentOf(baseBytes, widthPixels, psm, x0, y0, x1, y1, out a, out b, settled: true);
+
+        // What a decoded image of this texture would hold: the window of a single level, every
+        // level of a mip atlas.
+        private bool TextureContentOf(in VkDrawConfig cfg, in GSState.TextureState tex, uint maxLevel,
+            int windowX0, int windowY0, int windowW, int windowH, out ulong a, out ulong b)
+        {
+            if (maxLevel == 0)
+                return RectContentOf(cfg.TexBaseBytes, (tex.TBW == 0 ? 1u : tex.TBW) * 64u, tex.PSM,
+                    windowX0, windowY0, Math.Min(windowX0 + windowW, (int)tex.Width), Math.Min(windowY0 + windowH, (int)tex.Height),
+                    out a, out b);
+            a = b = 0;
+            for (uint level = 0; level <= maxLevel; level++)
+            {
+                GetMipLayout(in cfg, in tex, level, out uint tbp, out uint tbw, out int w, out int h);
+                if (!RectContentOf(tbp * 256u, tbw * 64u, tex.PSM, 0, 0, w, h, out ulong la, out ulong lb))
+                    return false;
+                a = HashLane(a, la, HashK1, 31);
+                b = HashLane(b, lb, HashK2, 33);
             }
             return true;
         }
@@ -2012,7 +2062,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             a = b = 0;
             if (!lastWholeUpload.TryGetValue(baseBytes | ((ulong)psm << 32), out WholeUpload u) ||
-                u.WidthPixels != widthPixels ||
+                Math.Max(64u, u.WidthPixels) != Math.Max(64u, widthPixels) ||
                 x0 < (int)u.X || y0 < (int)u.Y || x1 > (int)(u.X + u.W) || y1 > (int)(u.Y + u.H) ||
                 GetVramBlockRectGeneration(baseBytes, widthPixels, psm, (int)u.X, (int)u.Y, (int)u.W, (int)u.H) != u.Generation)
                 return false;
@@ -5991,6 +6041,14 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 : generation;
         }
 
+        private bool ClutPassing(uint start, uint end)
+        {
+            for (uint bank = start >> 4; bank < 64u && bank << 4 < end; bank++)
+                if ((clutBanksPassing >> (int)bank & 1UL) != 0UL)
+                    return true;
+            return false;
+        }
+
         private static void SetDecodedClutRange(VkDecodedTexture entry, in GSState.TextureState tex)
         {
             bool indexed4 = tex.PSM == 0x14u || tex.PSM == 0x24u || tex.PSM == 0x2Cu;
@@ -6163,14 +6221,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
 
                 // Stale by data or palette: what the image's window now holds, by block content.
-                if (hit.Stale && maxLevel == 0)
+                if (hit.Stale)
                 {
-                    if (BlockContentOf(cfg.TexBaseBytes, (tex.TBW == 0 ? 1u : tex.TBW) * 64u, tex.PSM,
-                        hit.WindowX0, hit.WindowY0, Math.Min(hit.WindowX0 + hit.Width, w), Math.Min(hit.WindowY0 + hit.Height, h),
+                    if (TextureContentOf(in cfg, in tex, maxLevel, hit.WindowX0, hit.WindowY0, hit.Width, hit.Height,
                         out ulong contentA, out ulong contentB))
                     {
-                        ulong exactBlockGeneration = GetVramBlockRectGeneration(cfg.TexBaseBytes, (tex.TBW == 0 ? 1u : tex.TBW) * 64u, tex.PSM,
-                            hit.WindowX0, hit.WindowY0, hit.Width, hit.Height);
+                        ulong exactBlockGeneration = maxLevel == 0
+                            ? GetVramBlockRectGeneration(cfg.TexBaseBytes, (tex.TBW == 0 ? 1u : tex.TBW) * 64u, tex.PSM,
+                                hit.WindowX0, hit.WindowY0, hit.Width, hit.Height)
+                            : GetMipBlockGeneration(in cfg, in tex, maxLevel);
                         // The same bytes rewritten (a texture sent again each frame): the image is
                         // still current. Else an image decoded from these bytes through this
                         // palette before comes back.
@@ -6235,9 +6294,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
                                 hitParked = true;
                             }
                         }
-                    }
-                    else
-                    {
                     }
                 }
 
@@ -6561,10 +6617,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             decodedTextures[key] = entry;
             TouchDecodedTexture(entry);
             ulong heldA = 0, heldB = 0;
-            entry.HasContent = maxLevel == 0 &&
-                BlockContentOf(cfg.TexBaseBytes, (tex.TBW == 0 ? 1u : tex.TBW) * 64u, tex.PSM,
-                    entry.WindowX0, entry.WindowY0, Math.Min(entry.WindowX0 + entry.Width, w), Math.Min(entry.WindowY0 + entry.Height, h),
-                    out heldA, out heldB);
+            entry.HasContent = (entry.ClutSize == 0 || !ClutPassing(entry.ClutStart, entry.ClutEnd)) && TextureContentOf(in cfg, in tex, maxLevel,
+                entry.WindowX0, entry.WindowY0, entry.Width, entry.Height, out heldA, out heldB);
             entry.ContentA = entry.HasContent ? heldA : 0;
             entry.ContentB = entry.HasContent ? heldB : 0;
             entry.ContentClut = entry.ClutSize != 0 ? entry.ClutGeneration : 0;
@@ -7215,6 +7269,98 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return key;
         }
 
+        // Per GS column (64 bytes), for small CT32 and CT24 uploads, the ones that carry
+        // palettes: a name for the low 24 bits of its texels and one for their top bytes (a
+        // CT24 upload leaves those as they were), valid while the column still carries the
+        // generation the upload stamped.
+        private readonly ulong[] paletteColumnLow = new ulong[65536];
+        private readonly ulong[] paletteColumnTop = new ulong[65536];
+        private readonly ulong[] paletteColumnGeneration = new ulong[65536];
+
+        private static bool IsPaletteUpload(in VkImageTransferQueue.Command c) =>
+            (c.DstPsm == GSPsm.PSMCT32 && c.BitsPerPixel == 32u || c.DstPsm == GSPsm.PSMCT24 && c.BitsPerPixel == 24u) &&
+            c.DstX == 0 && c.DstY == 0 && c.Width is 8u or 16u && c.Height is > 0u and <= 16u && (c.Height & 1u) == 0u &&
+            c.PixelOffset == 0 && c.SourceBitOffset == 0 && c.PixelCount == c.Width * c.Height;
+
+        // The names of the column's texels as GS memory stands: of the upload that last wrote
+        // it alone, else of the one that wrote its whole block, else its generation. false for a
+        // generation of the last two presents: a palette drawn anew for each use never has
+        // the same name again.
+        private bool PaletteColumnNames(uint column, out ulong low, out ulong top)
+        {
+            uint block = column >> 2;
+            ulong whole = vramPageWholeGeneration[block >> 5];
+            ulong generation = Math.Max(vramColumnGeneration[column], whole);
+            if (paletteColumnGeneration[column] != 0 && paletteColumnGeneration[column] == generation)
+            {
+                low = paletteColumnLow[column];
+                top = paletteColumnTop[column];
+                return true;
+            }
+            NoteGenerationRead(block >> 5);
+            ulong blockGeneration = Math.Max(vramBlockGeneration[block], whole);
+            bool uploaded = vramBlockHashGeneration[block] != 0 && vramBlockHashGeneration[block] == blockGeneration;
+            low = uploaded
+                ? HashMix(vramBlockHash[block] + (column & 3u) * HashK1)
+                : HashMix(generation ^ HashK2);
+            top = HashMix(low ^ HashK1);
+            return uploaded || generation <= settledGeneration;
+        }
+
+        // Column i of a 16-wide image rooted at a block: two rows of 8 texels each.
+        private static uint PaletteColumn(uint baseBlock, uint x, uint row) =>
+            (((baseBlock + (x >> 3) + ((row >> 3) << 1)) & 0x3FFFu) << 2) | ((row & 7u) >> 1);
+
+        // Before a palette upload is stamped: every column of the blocks it writes gets the
+        // name it has now. The stamp moves the block's generation, which would unname the
+        // columns the upload leaves alone; and a CT24 upload keeps the top bytes' name.
+        private void KeepPaletteColumns(in VkImageTransferQueue.Command c)
+        {
+            for (uint row = 0; row < c.Height; row += 8u)
+                for (uint x = 0; x < c.Width; x += 8u)
+                {
+                    uint first = PaletteColumn(c.DstBaseBytes >> 8, x, row);
+                    for (uint column = first; column < first + 4u; column++)
+                    {
+                        PaletteColumnNames(column, out ulong low, out ulong top);
+                        paletteColumnLow[column] = low;
+                        paletteColumnTop[column] = top;
+                        paletteColumnGeneration[column] = Math.Max(vramColumnGeneration[column], vramPageWholeGeneration[column >> 7]);
+                    }
+                }
+        }
+
+        // After it is stamped: the names of the columns it wrote.
+        private void NamePaletteColumns(in VkImageTransferQueue.Command c, byte* source)
+        {
+            uint words = c.BitsPerPixel / 8u, stride = c.Width * words;
+            for (uint row = 0; row < c.Height; row += 2u)
+                for (uint x = 0; x < c.Width; x += 8u)
+                {
+                    uint column = PaletteColumn(c.DstBaseBytes >> 8, x, row);
+                    ulong low = HashBlockRows(source + row * stride + x * c.BitsPerPixel / 8u, words, 2, stride, HashK2 ^ words);
+                    paletteColumnLow[column] = low;
+                    if (c.DstPsm == GSPsm.PSMCT32)
+                        paletteColumnTop[column] = HashMix(low ^ HashK1);
+                    paletteColumnGeneration[column] = Math.Max(vramColumnGeneration[column], vramPageWholeGeneration[column >> 7]);
+                }
+        }
+
+        // The identity of a CSM1 palette of 32-bit entries: 16 are the first column at CBP,
+        // 256 the 16x16 texels over CBP..CBP+3. returns: it can come back (PaletteColumnNames).
+        private ulong PaletteContentOf(uint cbp, bool indexed4, out bool returns)
+        {
+            ulong id = HashK1;
+            returns = true;
+            for (uint row = 0; row < (indexed4 ? 2u : 16u); row += 2u)
+                for (uint x = 0; x < (indexed4 ? 8u : 16u); x += 8u)
+                {
+                    returns &= PaletteColumnNames(PaletteColumn(cbp, x, row), out ulong low, out ulong top);
+                    id = HashLane(HashLane(id, low, HashK1, 31), top, HashK2, 33);
+                }
+            return HashMix(id);
+        }
+
         private struct RecentPalette
         {
             public bool Used;
@@ -7307,7 +7453,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
             EnsureVramCleared();
 
             if (pendingPaletteWrite || PendingBatchConsumesInternalClut())
+            {
+                // Its writes are stamped now, and the generation is read again below.
                 Flush();
+                pendingPaletteWrite = false;
+            }
 
             // CSM1 reads the CLUT page rooted at CBP. CSM2 addresses a real TEXCLUT
             // rectangle and can walk beyond CBP's first 8 KiB page.
@@ -7484,8 +7634,21 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // upload's bytes, so the same palette loaded again carries the same identity
             // and the images decoded through it stay current; otherwise by its generation.
             ulong clutSourceId = sourceGeneration * 0xD6E8FEB86659FD93UL;
+            bool paletteReturns = !clut16 || paletteKnown;
             if (paletteKnown)
+            {
+                // Loaded a second time: it does come back.
                 clutSourceId = recent.SourceId;
+            }
+            else if (!csm2 && !pendingPaletteWrite && !clut16)
+            {
+                clutSourceId = PaletteContentOf(tex.CBP, indexed4, out paletteReturns);
+                recent = new RecentPalette
+                {
+                    Used = true, LoadKey = loadKey, Generation = sourceGeneration,
+                    SourceId = clutSourceId, Alpha = loadedAlpha, AlphaMin = loadedAlphaMin,
+                };
+            }
             else if (!csm2 && !pendingPaletteWrite)
             {
                 int pw = indexed4 ? 8 : 16, ph = indexed4 ? 2 : 16;
@@ -7505,6 +7668,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 };
             }
             ulong clutIdentity = (loadKey ^ clutSourceId) | 1UL;
+            // The banks whose palette cannot come back: an image decoded through one is not kept.
+            ulong writtenBanks = (writtenEnd - writtenStart >= 1024u ? ulong.MaxValue : (1UL << (int)((writtenEnd - writtenStart + 15u) >> 4)) - 1UL)
+                << (int)(writtenStart >> 4);
+            if (paletteReturns)
+                clutBanksPassing &= ~writtenBanks;
+            else
+                clutBanksPassing |= writtenBanks;
             MarkClutRangeWritten(writtenStart, writtenEnd, clutIdentity);
             if (!clut16)
                 MarkClutRangeWritten(writtenStart + 256u, writtenEnd + 256u, ~clutIdentity);
@@ -8276,12 +8446,20 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     VramWritersToComputeBarrier();
                     Array.Clear(uploadBlocksSinceBarrier);
                 }
+                bool paletteUpload = IsPaletteUpload(in c) &&
+                    (ulong)c.QwordCount * 64u >= (ulong)c.PixelCount * c.BitsPerPixel;
+                if (paletteUpload)
+                    KeepPaletteColumns(in c);
                 MarkVramRectChanged(c.DstBaseBytes, c.DstWidthPixels, c.DstPsm,
                     (int)c.DstX, (int)c.DstY, (int)c.Width, (int)c.Height);
                 if ((long)c.StartQword + c.QwordCount <= queue.Qwords.Count)
                 {
                     fixed (ulong* uploadData = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(queue.Qwords))
+                    {
                         HashUploadBlocks(in c, (byte*)(uploadData + c.StartQword));
+                        if (paletteUpload)
+                            NamePaletteColumns(in c, (byte*)(uploadData + c.StartQword));
+                    }
                 }
                 // Every whole 8x8 block of a block-aligned CT32 upload: its alpha maximum,
                 // stamped with the generation just given to it.
@@ -8386,7 +8564,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     lastWholeUpload[c.DstBaseBytes | ((ulong)c.DstPsm << 32)] = new WholeUpload
                     {
                         X = c.DstX, Y = c.DstY, W = c.Width, H = c.Height, WidthPixels = c.DstWidthPixels,
-                        HashA = uploadHashAScratch[ci],
+                        HashA = uploadHashAScratch[ci] ^ (c.SourceBitOffset * HashK2),
                         HashB = uploadHashBScratch[ci],
                         Generation = vramGenerationCounter,
                     };
@@ -8851,7 +9029,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     : surfaces.GetOrCreateDepth(zKey, container.Width, container.Height, fbw, zPsm, offsetCmd);
                 boundColor.Age = 0;
                 boundDepth.Age = 0;
-                if (!boundDepthDetached)
+                // Later writes are only tracked for an image that has been filled once; from
+                // then on a draw that reaches pending writes brings them in (Flush).
+                if (!boundDepthDetached && !boundDepth.Initialized)
                     UpdateTargetIfDirty(boundDepth);
                 boundColorKey = container.BaseBytes;
                 boundDepthKey = zKey;
@@ -8896,9 +9076,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     existingDepthAtKey.Psm == zPsm;
                 if (!sameDepthAddressing)
                 {
-                    UpdateTargetIfDirty(existingDepthAtKey);
+                    // With nothing of its own to write back, what it lacks stays pending: GS
+                    // memory holds that, for whoever uses this view next.
                     if (existingDepthAtKey.DrawnSinceResolve)
+                    {
+                        UpdateTargetIfDirty(existingDepthAtKey);
                         ResolveDepthTargetToVram(existingDepthAtKey);
+                    }
                     // Preserve the old depth interpretation as an alternate view.
                     if (ReferenceEquals(boundDepth, existingDepthAtKey))
                     {
@@ -9766,11 +9950,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 clutCbp1 = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(snapshot.AsSpan(palette + 8));
                 clutLoaded = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(snapshot.AsSpan(palette + 12)) != 0;
                 clutGenerationCounter = 1;
-                Array.Fill(clutBankGeneration, 1UL);
                 clutNeedsComputeVisibility = clutNeedsFragmentVisibility = true;
             }
             device.GlobalMemoryBarrier();
             MarkVramRangeChanged(0, (uint)VramSizeBytes);
+            if (hasPalette)
+                Array.Fill(clutBankGeneration, HashMix(++vramGenerationCounter));
             vramComputeWritesPendingFragment = true;
 
             // Every block's CT32 alpha bound, as an upload would have stamped it: restored
@@ -11689,6 +11874,294 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return n;
         }
 
+        // The T8 columns (16x4 texels) a sprite samples along one axis, by its lowest and highest
+        // coordinate there: 64 answers for U, then 64 for V. Low half the two coordinates,
+        // high half the first and the last column. Good for one set of wrap modes and sizes.
+        private readonly ulong[] spriteColumnRanges = new ulong[128];
+        private ulong spriteColumnClamp = ulong.MaxValue, spriteColumnTexture;
+
+        private void KeepSpriteColumnRanges()
+        {
+            ulong texture = (currentCfg.Tex0 & (0xFFUL << 26)) | (currentCfg.Tex1 & 0x1E0UL);
+            if (spriteColumnClamp == currentCfg.Clamp && spriteColumnTexture == texture)
+                return;
+            spriteColumnClamp = currentCfg.Clamp;
+            spriteColumnTexture = texture;
+            // Lowest above highest: no sprite asks that.
+            Array.Fill(spriteColumnRanges, 0xFFFFUL);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private ulong SpriteColumnRange(uint ask, bool alongV)
+        {
+            ulong wrap = alongV ? currentCfg.Clamp >> 2 : currentCfg.Clamp;
+            ulong region = alongV ? currentCfg.Clamp >> 24 : currentCfg.Clamp >> 4;
+            uint mmin = (uint)((currentCfg.Tex1 >> 6) & 7UL);
+            bool linear = (currentCfg.Tex1 & 0x20UL) != 0UL || mmin == 1u || mmin == 4u || mmin == 5u;
+            TextureAxisRange(1 << (int)((currentCfg.Tex0 >> (alongV ? 30 : 26)) & 0xFUL), (int)(ask & 0xFFFFu), (int)(ask >> 16), true,
+                (uint)(wrap & 3UL), (int)(region & 1023UL), (int)((region >> 10) & 1023UL), linear, out int t0, out int t1);
+            int shift = alongV ? 2 : 4;
+            ulong known = ask | (ulong)(ushort)(t0 >> shift) << 32 | (ulong)(ushort)((t1 - 1) >> shift) << 48;
+            spriteColumnRanges[((ask * 0x9E3779B1u) >> 26) + (alongV ? 64u : 0u)] = known;
+            return known;
+        }
+
+        // A run of sprites added to the open batch: what AddSpritePrepared does one at a time,
+        // with what is fixed for the batch settled once. Returns how many it took. It ends
+        // before the first sprite that needs a decision (another page for the hazard test, a
+        // texel the batch has drawn, a full batch or ring), which goes the single way.
+        [SkipLocalsInit]
+        internal int AddIndexedSpriteRun(PX86.PS2Emulator.GS.PS2Vulkan.VkPendingPrim* items, int start, int end)
+        {
+            if (!hasCfg || batchTopology != VkPrimitiveTopology.TriangleList || !batchIndexed ||
+                batchCount == 0 || batchIndexCount == 0 || !batchBoundsValid ||
+                (currentCfg.TextureEnabled && !currentCfg.UseUV))
+                return 0;
+
+            bool spans = cachedTrackPrimitiveSpans;
+            bool hazard = cachedTexHazardPossible, columnTest = false;
+            int most = Math.Min(end - start, (MaxBatchVertices - batchCount) >> 2);
+            if (hazard)
+            {
+                uint mmin = (uint)((currentCfg.Tex1 >> 6) & 7UL);
+                if (!hazardOverlapCached || hazardOverlapSerial != batchSerial ||
+                    (((currentCfg.Tex1 >> 2) & 7UL) != 0UL && mmin >= 2u && mmin <= 5u))
+                    return 0;
+                if (hazardOverlap)
+                {
+                    if (!hazardColumnExact || !spans || currentCfg.PrimClass != 3u ||
+                        (boundOffsetX & 7) != 0 || (boundOffsetY & 1) != 0)
+                        return 0;
+                    columnTest = true;
+                    most = Math.Min(most, 513 - batchPrimitiveCount);
+                    BuildHazardCells();
+                    if (hazardBigCount != 0)
+                        return 0;
+                }
+            }
+            int n = 0;
+            while (n < most && items[start + n].Kind == 3)
+                n++;
+            if (n <= 0 ||
+                !vertexRing.CanAllocate(n * 4 * sizeof(VkHwVertex), 4) ||
+                !indexRing.CanAllocate(n * 6 * sizeof(uint), 4) ||
+                vertexRing.NextOffset(4) != batchVertexOffset + (ulong)(batchCount * sizeof(VkHwVertex)) ||
+                indexRing.NextOffset(4) != batchIndexOffset + (ulong)(batchIndexCount * sizeof(uint)) ||
+                !vertexRing.Allocate(n * 4 * sizeof(VkHwVertex), 4, out _, out byte* vertexPtr) ||
+                !indexRing.Allocate(n * 6 * sizeof(uint), 4, out _, out byte* indexPtr))
+                return 0;
+
+            int* dst = (int*)vertexPtr;
+            uint* idx = (uint*)indexPtr;
+            int vertexIndex = batchCount, indexCount = batchIndexCount;
+            bool tiles = spans && (cachedNeedsFeedback || cachedBlendNeedsLowVertexAlpha ||
+                currentDrawAnalysis.TexAlphaBounded ||
+                (currentDrawAnalysis.TwoPassAfail && !currentDrawAnalysis.SkipPass1));
+
+            // x, y, u, v; Z and vertex alpha beside them.
+            Vector128<int> offset = Vector128.Create(boundOffsetX << 4, boundOffsetY << 4, 0, 0);
+            Vector128<int> boundMin = Vector128.Create(batchMinX, batchMinY, batchMinU, batchMinV);
+            Vector128<int> boundMax = Vector128.Create(batchMaxX, batchMaxY, batchMaxU, batchMaxV);
+            uint zMin = batchMinZ, zMax = batchMaxZ, alphaMin = batchAlphaMin, alphaMax = batchAlphaMax;
+
+            // The hazard test's box (FlushTextureReadAfterWriteHazard), kept while the batch's
+            // bounds stay where they are.
+            Vector128<int> boxMin = Vector128<int>.Zero, boxMax = Vector128<int>.Zero;
+            bool boxKnown = false;
+            int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            uint texPagesPerRow = Math.Max(1u, Math.Max(1u, (uint)((currentCfg.Tex0 >> 14) & 0x3FUL)) >> 1);
+            uint framePagesPerRow = Math.Max(64u, currentCfg.Fbw) / 64u;
+            uint texBase = currentCfg.TexBaseBytes, frameBase = currentCfg.FrameKey;
+            uint framePage = uint.MaxValue;
+            int framePageX = 0, framePageY = 0;
+            ref ushort cells = ref MemoryMarshal.GetArrayDataReference(hazardCells);
+            ref byte blockGrid = ref MemoryMarshal.GetArrayDataReference(Block32Grid);
+            ref byte gridIndex = ref MemoryMarshal.GetArrayDataReference(Block32GridIndex);
+            ushort epoch = hazardCellEpoch;
+            if (columnTest)
+                KeepSpriteColumnRanges();
+            ref ulong ranges = ref MemoryMarshal.GetArrayDataReference(spriteColumnRanges);
+
+            int k = 0;
+            for (; k < n; k++)
+            {
+                GSVertex* a = &items[start + k].A;
+                GSVertex* b = &items[start + k].B;
+
+                if (hazard)
+                {
+                    if (!boxKnown || boundMin != boxMin || boundMax != boxMax)
+                    {
+                        boxMin = boundMin;
+                        boxMax = boundMax;
+                        int bx0 = ((boundMin.GetElement(0) + 14) >> 4) - boundOffsetX, bx1 = ((boundMax.GetElement(0) + 14) >> 4) - boundOffsetX;
+                        int by0 = ((boundMin.GetElement(1) + 14) >> 4) - boundOffsetY, by1 = ((boundMax.GetElement(1) + 14) >> 4) - boundOffsetY;
+                        if (bx1 == bx0) bx1++;
+                        if (by1 == by0) by1++;
+                        x0 = Math.Max(currentCfg.ScissorX0, bx0);
+                        y0 = Math.Max(currentCfg.ScissorY0, by0);
+                        x1 = Math.Min(currentCfg.ScissorX1 + 1, bx1);
+                        y1 = Math.Min(currentCfg.ScissorY1 + 1, by1);
+                        if (x1 <= x0 || y1 <= y0)
+                            break;
+                        int kx0 = Math.Max(0, x0), ky0 = Math.Max(0, y0);
+                        int kx1 = Math.Max(kx0 + 1, x1), ky1 = Math.Max(ky0 + 1, y1);
+                        ulong key = (ulong)(uint)(kx0 >> 6) | ((ulong)(uint)((kx1 - 1) >> 6) << 16) |
+                            ((ulong)(uint)(ky0 >> 5) << 32) | ((ulong)(uint)((ky1 - 1) >> 5) << 48);
+                        if (key != hazardOverlapKey)
+                            break;
+                        boxKnown = true;
+                    }
+                    if (columnTest)
+                    {
+                        uint askU = (uint)Math.Min(a->U, b->U) | (uint)Math.Max(a->U, b->U) << 16;
+                        uint askV = (uint)Math.Min(a->V, b->V) | (uint)Math.Max(a->V, b->V) << 16;
+                        ulong knownU = Unsafe.Add(ref ranges, (nint)((askU * 0x9E3779B1u) >> 26));
+                        ulong knownV = Unsafe.Add(ref ranges, (nint)(((askV * 0x9E3779B1u) >> 26) + 64u));
+                        if ((uint)knownU != askU)
+                            knownU = SpriteColumnRange(askU, false);
+                        if ((uint)knownV != askV)
+                            knownV = SpriteColumnRange(askV, true);
+                        int firstCu = (int)(knownU >> 32) & 0xFFFF, lastCu = (int)(knownU >> 48);
+                        int firstCv = (int)(knownV >> 32) & 0xFFFF, lastCv = (int)(knownV >> 48);
+                        if ((lastCu - firstCu + 1) * (lastCv - firstCv + 1) > 64)
+                            break;
+                        bool drawn = false;
+                        for (int cv = firstCv; cv <= lastCv && !drawn; cv++)
+                            for (int cu = firstCu; cu <= lastCu; cu++)
+                            {
+                                uint texPage = (uint)(cv >> 4) * texPagesPerRow + (uint)(cu >> 3);
+                                uint block = Unsafe.Add(ref blockGrid, (nint)(((cv >> 2) & 3) * 8 + (cu & 7)));
+                                uint rel = (texBase + texPage * 8192u + block * 256u + (uint)(cv & 3) * 64u - frameBase) & 0x3FFFFFu;
+                                uint page = rel >> 13;
+                                if (page != framePage)
+                                {
+                                    framePage = page;
+                                    framePageX = (int)(page % framePagesPerRow) * 64;
+                                    framePageY = (int)(page / framePagesPerRow) * 32;
+                                }
+                                uint grid = Unsafe.Add(ref gridIndex, (nint)((rel >> 8) & 31u));
+                                int cx = framePageX + (int)(grid & 7u) * 8;
+                                int cy = framePageY + (int)(grid >> 3) * 8 + (int)((rel >> 6) & 3u) * 2;
+                                if (cx >= x1 || cx + 8 <= x0 || cy >= y1 || cy + 2 <= y0)
+                                    continue;
+                                uint tx = (uint)(cx + boundOffsetX), ty = (uint)(cy + boundOffsetY);
+                                if (tx >= HazardGridPixels || ty >= HazardGridPixels ||
+                                    Unsafe.Add(ref cells, (nint)((ty >> 1) * HazardCellsPerRow + (tx >> 3))) == epoch)
+                                {
+                                    drawn = true;
+                                    break;
+                                }
+                            }
+                        if (drawn)
+                            break;
+                    }
+                }
+
+                int ax = a->FixedX, bx = b->FixedX, ay = a->FixedY, by = b->FixedY;
+                bool alongX = ax <= bx, alongY = ay <= by;
+                GSVertex* leftV = alongX ? a : b, rightV = alongX ? b : a;
+                GSVertex* topV = alongY ? a : b, bottomV = alongY ? b : a;
+                int fog = b->Fog;
+                int left = (leftV->FixedX << 8) | fog, right = (rightV->FixedX << 8) | fog;
+                int top = topV->FixedY << 8, bottom = bottomV->FixedY << 8;
+                int uLeft = leftV->U, uRight = rightV->U, vTop = topV->V << 16, vBottom = bottomV->V << 16;
+                int sLeft = *(int*)&leftV->S, sRight = *(int*)&rightV->S;
+                int tTop = *(int*)&topV->T, tBottom = *(int*)&bottomV->T, q = *(int*)&b->Q;
+                Vector128<int> zColour = Vector128.Create((int)b->Z, (int)b->Color, (int)b->Z, (int)b->Color);
+                Sse2.Store(dst, Sse2.UnpackLow(Vector128.CreateScalarUnsafe(((long)top << 32) | (uint)left), zColour.AsInt64()).AsInt32());
+                Sse2.Store(dst + 4, Vector128.Create(sLeft, tTop, q, uLeft | vTop));
+                Sse2.Store(dst + 8, Sse2.UnpackLow(Vector128.CreateScalarUnsafe(((long)top << 32) | (uint)right), zColour.AsInt64()).AsInt32());
+                Sse2.Store(dst + 12, Vector128.Create(sRight, tTop, q, uRight | vTop));
+                Sse2.Store(dst + 16, Sse2.UnpackLow(Vector128.CreateScalarUnsafe(((long)bottom << 32) | (uint)left), zColour.AsInt64()).AsInt32());
+                Sse2.Store(dst + 20, Vector128.Create(sLeft, tBottom, q, uLeft | vBottom));
+                Sse2.Store(dst + 24, Sse2.UnpackLow(Vector128.CreateScalarUnsafe(((long)bottom << 32) | (uint)right), zColour.AsInt64()).AsInt32());
+                Sse2.Store(dst + 28, Vector128.Create(sRight, tBottom, q, uRight | vBottom));
+                dst += 32;
+
+                uint baseIndex = (uint)vertexIndex;
+                Sse2.Store(idx, Vector128.Create(baseIndex) + Vector128.Create(0u, 1u, 2u, 1u));
+                idx[4] = baseIndex + 3u;
+                idx[5] = baseIndex + 2u;
+                idx += 6;
+                int primitiveFirst = indexCount;
+                vertexIndex += 4;
+                indexCount += 6;
+
+                Vector128<int> va = Vector128.Create(((long)ay << 32) | (uint)ax, *(long*)&a->U).AsInt32() + offset;
+                Vector128<int> vb = Vector128.Create(((long)by << 32) | (uint)bx, *(long*)&b->U).AsInt32() + offset;
+                Vector128<int> lo = Vector128.Min(va, vb), hi = Vector128.Max(va, vb);
+                boundMin = Vector128.Min(boundMin, lo);
+                boundMax = Vector128.Max(boundMax, hi);
+                uint z = b->Z, alpha = b->Color >> 24;
+                zMin = Math.Min(zMin, z); zMax = Math.Max(zMax, z);
+                alphaMin = Math.Min(alphaMin, alpha); alphaMax = Math.Max(alphaMax, alpha);
+
+                if (!spans)
+                    continue;
+                Vector128<int> hiUp = Vector128.ShiftRightArithmetic(hi + Vector128.Create(15), 4);
+                Vector128<int> topLeft = Vector128.Min(Vector128.Max(Vector128.ShiftRightArithmetic(lo, 4), Vector128<int>.Zero),
+                    Vector128.Create(4095));
+                Vector128<int> bottomRight = Vector128.Min(Vector128.Max(hiUp + Vector128.Create(1),
+                    topLeft + Vector128.Create(1)), Vector128.Create(4096));
+                // The span is consecutive ints, stored in groups.
+                ref BatchPrimitiveSpan span = ref batchPrimitiveSpans[batchPrimitiveCount++];
+                span.First = primitiveFirst; span.Count = 6;
+                Unsafe.As<int, Vector128<long>>(ref span.X0) = Sse2.UnpackLow(topLeft.AsInt64(), bottomRight.AsInt64());
+                Unsafe.As<int, Vector128<long>>(ref span.RawX0) = Sse2.UnpackLow(va.AsInt64(), vb.AsInt64());
+                Unsafe.As<int, long>(ref span.RawX2) = vb.AsInt64().ToScalar();
+                Unsafe.As<uint, Vector128<long>>(ref span.RawU0) = Sse2.UnpackHigh(va.AsInt64(), vb.AsInt64());
+                Unsafe.As<uint, long>(ref span.RawU2) = vb.AsInt64().GetElement(1);
+                Unsafe.As<uint, Vector128<long>>(ref span.RawMinU) = Sse2.UnpackHigh(lo.AsInt64(), hi.AsInt64());
+                if (tiles && !batchPrimitiveOverlap)
+                    MarkPrimitiveTiles(topLeft.GetElement(0), topLeft.GetElement(1),
+                        bottomRight.GetElement(0), bottomRight.GetElement(1));
+
+                if (columnTest)
+                {
+                    // As BuildHazardCells marks it.
+                    Vector128<int> s0 = Vector128.Max(Vector128.ShiftRightArithmetic(lo + Vector128.Create(15), 4), Vector128<int>.Zero);
+                    Vector128<int> s1 = Vector128.Min(hiUp, Vector128.Create(HazardGridPixels));
+                    int sx0 = s0.GetElement(0), sy0 = s0.GetElement(1), sx1 = s1.GetElement(0), sy1 = s1.GetElement(1);
+                    if (sx1 > sx0 && sy1 > sy0)
+                    {
+                        int cx0 = sx0 >> 3, cx1 = (sx1 - 1) >> 3, cy0 = sy0 >> 1, cy1 = (sy1 - 1) >> 1;
+                        if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > HazardMaxMarkedCells)
+                        {
+                            // Left to BuildHazardCells.
+                            k++;
+                            break;
+                        }
+                        for (int cy = cy0; cy <= cy1; cy++)
+                            for (int cx = cx0; cx <= cx1; cx++)
+                                Unsafe.Add(ref cells, (nint)(cy * HazardCellsPerRow + cx)) = epoch;
+                    }
+                    hazardCellsBuilt++;
+                }
+            }
+
+            if (k < n)
+            {
+                vertexRing.GiveBack((n - k) * 4 * sizeof(VkHwVertex));
+                indexRing.GiveBack((n - k) * 6 * sizeof(uint));
+                if (k == 0)
+                    return 0;
+            }
+            batchCount = vertexIndex;
+            batchIndexCount = indexCount;
+            batchMinX = boundMin.GetElement(0); batchMinY = boundMin.GetElement(1);
+            batchMinU = boundMin.GetElement(2); batchMinV = boundMin.GetElement(3);
+            batchMaxX = boundMax.GetElement(0); batchMaxY = boundMax.GetElement(1);
+            batchMaxU = boundMax.GetElement(2); batchMaxV = boundMax.GetElement(3);
+            batchMinZ = zMin;
+            batchMaxZ = zMax;
+            batchAlphaMin = alphaMin;
+            batchAlphaMax = alphaMax;
+            if (alphaMax > 0x80u)
+                batchHasHighSourceAlpha = true;
+            return k;
+        }
+
         internal int AddIndexedContinuationRun(PX86.PS2Emulator.GS.PS2Vulkan.VkPendingPrim* items, int start, int end)
         {
             byte kind = items[start].Kind;
@@ -13516,6 +13989,35 @@ namespace PX86.PS2Emulator.GS.Vulkan
             device.Api.vkCmdSetBlendConstants(cmd, constants);
         }
 
+        // Are the batch's sprites all 1:1 copies whose texel is the pixel plus one and the same
+        // whole number, inside the texture (no wrapping)?
+        private bool BatchMovesWholePixels(in VkDrawConfig cfg, out int moveX, out int moveY)
+        {
+            moveX = moveY = 0;
+            if (cfg.PrimClass != 3u || !cfg.UseUV || !cachedTrackPrimitiveSpans || !cachedSpanUvNeeded ||
+                batchPrimitiveCount <= 0 || batchPrimitiveCount >= batchPrimitiveSpans.Length ||
+                (cfg.Clamp & 3UL) > 1UL || ((cfg.Clamp >> 2) & 3UL) > 1UL)
+                return false;
+            int texW = 16 << (int)((cfg.Tex0 >> 26) & 0xFUL), texH = 16 << (int)((cfg.Tex0 >> 30) & 0xFUL);
+            for (int i = 0; i < batchPrimitiveCount; i++)
+            {
+                ref readonly BatchPrimitiveSpan s = ref batchPrimitiveSpans[i];
+                int u0 = (int)s.RawU0, u1 = (int)s.RawU1, v0 = (int)s.RawV0, v1 = (int)s.RawV1;
+                int du = u0 - s.RawX0, dv = v0 - s.RawY0;
+                if (u1 - s.RawX1 != du || v1 - s.RawY1 != dv || (du & 15) > 12 || (dv & 15) > 12 ||
+                    Math.Min(u0, u1) < 0 || Math.Min(v0, v1) < 0 || Math.Max(u0, u1) > texW || Math.Max(v0, v1) > texH)
+                    return false;
+                if (i == 0)
+                {
+                    moveX = du >> 4;
+                    moveY = dv >> 4;
+                }
+                else if (du >> 4 != moveX || dv >> 4 != moveY)
+                    return false;
+            }
+            return true;
+        }
+
         [SkipLocalsInit]
         public void Flush()
         {
@@ -14219,7 +14721,16 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // loop as before. After an interlocked batch, every eligible reading one is too.
             int interlockMode = needsFeedback ? InterlockMode(in drawCfg, in drawAnalysis, texIsSelf,
                 decoded != null && texSource == null && !liveHighLaneSource && texOverlay == null) : 0;
-            bool interlockDraw = interlockMode != 0 && (batchPrimitiveOverlap || ownTexel || ReferenceEquals(interlockRunTarget, boundColor));
+            if (!ReferenceEquals(lastBatchTarget, boundColor))
+                rereadRun = 0;
+            bool rereads = interlockMode == 1 && smallBatch && ReferenceEquals(lastBatchTarget, boundColor) &&
+                RectsOverlap(lastBatchX0, lastBatchY0, lastBatchX1, lastBatchY1, drawX0, drawY0, drawX1, drawY1);
+            if (rereads && rereadRun < RereadRunLimit)
+                rereadRun++;
+            lastBatchTarget = boundColor;
+            lastBatchX0 = drawX0; lastBatchY0 = drawY0; lastBatchX1 = drawX1; lastBatchY1 = drawY1;
+            bool interlockDraw = interlockMode != 0 && (batchPrimitiveOverlap || ownTexel || ReferenceEquals(interlockRunTarget, boundColor) ||
+                (rereads && rereadRun == RereadRunLimit));
             interlockRunTarget = interlockDraw ? boundColor : null;
             bool interlockSplit = interlockDraw && interlockMode == 2;
             bool fullFeedbackBarrier = !interlockDraw && ((needsFeedback && batchPrimitiveOverlap && !FeedbackOrderFree(in drawCfg, in drawAnalysis)) ||
@@ -14371,7 +14882,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 testsBatchDepth = interlockSplit;
                 if (batchDepthPending && (writesZ || drawAnalysis.DepthOp != VkCompareOp.Always))
                 {
-                    if (depthAdvances && batchDepthAdvances && BatchDepthCanTake(drawX0, drawY0, drawX1, drawY1))
+                    if (depthAdvances && batchDepthAdvances)
                         testsBatchDepth = true;
                     else
                         FlushBatchDepth();
@@ -14522,6 +15033,24 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 ubo.ResolutionPad2 = batchDepthPending ? batchZNumber : NextBatchZNumber();
                 writesBatchDepth = (zPrimary && !(splitTwoPass && splitSkipPass1)) ||
                     (splitTwoPass && drawAnalysis.AfailDepthWrite);
+            }
+
+            // Bit 17: the shader's short way for a copy of 16-bit texels under a bit mask.
+            if (needsFeedback && !ownTexel && drawCfg.TextureEnabled && ubo.Tfx == 1u && ubo.Tcc != 0u && !mipMappedTexture &&
+                ubo.LodMxl == 0u && ubo.Mmag == 0u &&
+                drawCfg.FrameColorFormat is GSPsm.PSMCT16 or GSPsm.PSMCT16S && !drawCfg.AlphaBlend && !drawCfg.AlphaTestEnabled &&
+                !drawAnalysis.EffectiveDate && !drawCfg.FogEnabled && !drawCfg.Aa1Enabled && !drawCfg.DitherEnabled && !drawCfg.FbaEnabled)
+            {
+                ubo.ShaderWriteMasks |= 0x20000u;
+                // Bit 18: and all of it moved by the same whole GS pixels, given in place of the
+                // texel limits.
+                if (texSource != null && ubo.SpriteSnap != 0f && (ubo.TexFlags & (32u | 64u | 256u)) == 0u &&
+                    BatchMovesWholePixels(in drawCfg, out int moveX, out int moveY))
+                {
+                    ubo.ShaderWriteMasks |= 0x40000u;
+                    ubo.TexMinU = moveX + (int)ubo.TexSourceX;
+                    ubo.TexMinV = moveY + (int)ubo.TexSourceY;
+                }
             }
 
             bool fastSimpleShader =
@@ -17088,21 +17617,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
         private bool batchDepthAdvances;
         private VkDescriptorSet batchDepthSet;
         private int batchDepthX0, batchDepthY0, batchDepthX1, batchDepthY1; // bound-target GS pixels
-        private long batchDepthArea;
         private int interlockPassWidth, interlockPassHeight; // image pixels
         private const ulong BatchDepthPipelineKey = 2UL | DrawKeyInterlock | DrawKeyBatchDepth;
-        // GS pixels the pending bounds may cover beyond the batches' own areas.
-        private const long BatchDepthSpareArea = 128 * 128;
-
-        // Whether one more batch may join: the draw that writes the Z covers the bounds of all
-        // of them, so batches far apart are not worth joining.
-        private bool BatchDepthCanTake(int x0, int y0, int x1, int y1)
-        {
-            long bounds = (long)(Math.Max(batchDepthX1, x1) - Math.Min(batchDepthX0, x0)) *
-                (Math.Max(batchDepthY1, y1) - Math.Min(batchDepthY0, y0));
-            return bounds <= batchDepthArea + (long)Math.Max(0, x1 - x0) * Math.Max(0, y1 - y0) + BatchDepthSpareArea;
-        }
-
         private void HoldBatchDepth(VkDescriptorSet set, bool advances, int x0, int y0, int x1, int y1)
         {
             if (!batchDepthPending)
@@ -17111,14 +17627,51 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 batchDepthAdvances = advances;
                 batchDepthX0 = batchDepthY0 = int.MaxValue;
                 batchDepthX1 = batchDepthY1 = int.MinValue;
-                batchDepthArea = 0;
             }
             batchDepthSet = set;
             batchDepthX0 = Math.Min(batchDepthX0, x0);
             batchDepthY0 = Math.Min(batchDepthY0, y0);
             batchDepthX1 = Math.Max(batchDepthX1, x1);
             batchDepthY1 = Math.Max(batchDepthY1, y1);
-            batchDepthArea += (long)Math.Max(0, x1 - x0) * Math.Max(0, y1 - y0);
+
+            // The tiles the batch's primitives reach, a pixel more each way. Few tiles, or
+            // primitives nobody recorded: all of the draw's.
+            x0 = Math.Max(0, x0 - 1); y0 = Math.Max(0, y0 - 1); x1++; y1++;
+            if (((x1 - 1 >> 4) - (x0 >> 4) + 1) * ((y1 - 1 >> 4) - (y0 >> 4) + 1) <= 4 || !cachedTrackPrimitiveSpans ||
+                batchPrimitiveCount <= 0 || batchPrimitiveCount >= batchPrimitiveSpans.Length)
+            {
+                MarkBatchDepthTiles(x0, y0, x1, y1);
+                return;
+            }
+            Vector128<int> clipLow = Vector128.Create(x0, y0, x0, y0), clipHigh = Vector128.Create(x1, y1, x1, y1);
+            Vector128<int> widen = Vector128.Create(-1, -1, 1, 1), last = Vector128.Create(-1);
+            for (int i = 0; i < batchPrimitiveCount; i++)
+            {
+                Vector128<int> box = Unsafe.As<int, Vector128<int>>(ref batchPrimitiveSpans[i].X0) + widen;
+                box = Vector128.Min(Vector128.Max(box, clipLow), clipHigh);
+                Vector128<int> tiles = Vector128.ShiftRightArithmetic(box + Vector128.Create(0, 0, 15, 15), 4);
+                if (tiles == last)
+                    continue;
+                last = tiles;
+                MarkBatchDepthTiles(box.GetElement(0), box.GetElement(1), box.GetElement(2), box.GetElement(3));
+            }
+        }
+
+        // Tiles of 16x16 GS pixels, a row to a word; the last column and row take all beyond them.
+        private readonly ulong[] batchDepthTiles = new ulong[128];
+        private int batchDepthRow0 = 128, batchDepthRow1;
+
+        private void MarkBatchDepthTiles(int x0, int y0, int x1, int y1)
+        {
+            if (x1 <= x0 || y1 <= y0)
+                return;
+            int c0 = Math.Min(x0 >> 4, 63), c1 = Math.Min((x1 - 1) >> 4, 63);
+            int r0 = Math.Min(y0 >> 4, 127), r1 = Math.Min((y1 - 1) >> 4, 127);
+            ulong mask = (~0UL >> (63 - (c1 - c0))) << c0;
+            for (int r = r0; r <= r1; r++)
+                batchDepthTiles[r] |= mask;
+            if (r0 < batchDepthRow0) batchDepthRow0 = r0;
+            if (r1 + 1 > batchDepthRow1) batchDepthRow1 = r1 + 1;
         }
 
         // Inside the interlock pass: the pending Z to the depth buffer. No test: each value
@@ -17146,11 +17699,31 @@ namespace PX86.PS2Emulator.GS.Vulkan
             // A pixel more each way: rasterization of enlarged lines and points at the bounds.
             int x0 = Math.Max(0, PhysLo(batchDepthX0 - 1)), y0 = Math.Max(0, PhysLo(batchDepthY0 - 1));
             int x1 = Math.Min(interlockPassWidth, PhysHi(batchDepthX1 + 1)), y1 = Math.Min(interlockPassHeight, PhysHi(batchDepthY1 + 1));
-            if (x1 > x0 && y1 > y0)
+            // Equal rows of tiles as one, a rectangle to each run of tiles in them.
+            for (int row = batchDepthRow0; row < batchDepthRow1;)
             {
-                api.vkCmdSetScissor(cmd, x0, y0, (uint)(x1 - x0), (uint)(y1 - y0));
-                api.vkCmdDraw(cmd, 3, 1, 0, batchZNumber);
+                ulong tiles = batchDepthTiles[row];
+                int end = row;
+                while (end < batchDepthRow1 && batchDepthTiles[end] == tiles)
+                    batchDepthTiles[end++] = 0;
+                int ry0 = Math.Max(y0, PhysLo(row << 4)), ry1 = end == 128 ? y1 : Math.Min(y1, PhysLo(end << 4));
+                row = end;
+                if (System.Numerics.BitOperations.PopCount(tiles & ~(tiles << 1)) > 6)
+                    tiles = (~0UL >> System.Numerics.BitOperations.LeadingZeroCount(tiles)) & (~0UL << System.Numerics.BitOperations.TrailingZeroCount(tiles));
+                while (tiles != 0)
+                {
+                    int c0 = System.Numerics.BitOperations.TrailingZeroCount(tiles);
+                    int c1 = c0 + System.Numerics.BitOperations.TrailingZeroCount(~(tiles >> c0));
+                    tiles = c1 >= 64 ? 0 : tiles & (~0UL << c1);
+                    int rx0 = Math.Max(x0, PhysLo(c0 << 4)), rx1 = c1 >= 64 ? x1 : Math.Min(x1, PhysLo(c1 << 4));
+                    if (rx1 <= rx0 || ry1 <= ry0)
+                        continue;
+                    api.vkCmdSetScissor(cmd, rx0, ry0, (uint)(rx1 - rx0), (uint)(ry1 - ry0));
+                    api.vkCmdDraw(cmd, 3, 1, 0, batchZNumber);
+                }
             }
+            batchDepthRow0 = 128;
+            batchDepthRow1 = 0;
             dynStateValid = false;
             dynDepthValid = false;
         }
@@ -17970,6 +18543,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
             }
 
+            if (circuit1.Enabled || circuit2.Enabled) PS2Vulkan.instance.FitPicture(pictureSourceWidth, pictureSourceHeight);
             int picW = device.SwapchainWidth;
             int picH = device.SwapchainHeight;
             if ((long)picW * pictureSourceHeight > (long)picH * pictureSourceWidth)
@@ -18099,6 +18673,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             AgeAndRetireUnusedTargets(t1, t2);
             SavePipelinesInBackgroundIfDirty();
             presentCount++;
+            settledGeneration = presentGeneration;
+            presentGeneration = vramGenerationCounter;
             ulong presentedBefore = device.PresentedFrameCount;
             Diagnostics.Headless.RecordDump(device, cmd, presentDumpLabel);
             presentDumpLabel = 0;
@@ -19003,6 +19579,15 @@ namespace PX86.PS2Emulator.GS.Vulkan
             return mode >= 0 && mode < 4;
         }
 
+        private static bool SameConvertSource(in DirtyRect a, in DirtyRect b)
+        {
+            return a.ImportChannels != 0 && b.ImportChannels != 0 && a.GpuChannels == 0 && b.GpuChannels == 0 &&
+                b.GpuDraw && ReferenceEquals(a.GpuSource, b.GpuSource) &&
+                a.X0 == b.X0 && a.Y0 == b.Y0 && a.X1 == b.X1 && a.Y1 == b.Y1 &&
+                a.SrcX0 == b.SrcX0 && a.SrcY0 == b.SrcY0 && a.SrcBaseBytes == b.SrcBaseBytes &&
+                a.SrcWidthPixels == b.SrcWidthPixels && a.SrcPsm == b.SrcPsm;
+        }
+
         // page = the part of one destination page (origin pageX, pageY) to convert.
         private bool TryQueueViewConvert(VkColorTarget dest, in DirtyRect page, int pageX, int pageY)
         {
@@ -19219,6 +19804,9 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 bool pageCopy = rect.GpuDraw && rect.GpuChannels != 0 &&
                     dest.Psm == GSPsm.PSMCT32;
                 bool convert = ViewConvertCandidate(dest, in rect);
+                // The same pixels of the same writer, one record per channel: one copy.
+                while (convert && i + 1 < dest.Dirty.Count && SameConvertSource(in rect, dest.Dirty[i + 1]))
+                    rect.ImportChannels |= dest.Dirty[++i].ImportChannels;
                 if ((!pageCopy && !convert) || rect.X0 < 0 || rect.Y0 < 0)
                 {
                     // Copies queued before it go first; then it waits with the GS-memory
@@ -21209,6 +21797,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     dirty[i] = native;
                 }
             }
+            if (fromColor == 0)
+                CoalesceVramImports(dirty);
 
             var api = device.Api;
             VkCommandBuffer cmd = device.CurrentCommandBuffer;

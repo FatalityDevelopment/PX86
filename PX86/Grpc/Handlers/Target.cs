@@ -73,6 +73,16 @@ internal static partial class Cdp
         return ids.ToArray();
     }
 
+    private static void AddRegions(GrpcAdapter target, int processor, V1.MemorySpace bus)
+    {
+        foreach (var part in target.Parts(processor))
+            bus.Regions.Add(new V1.Region
+            {
+                Id = part.Id, Name = part.Name, Start = part.Start, Length = part.Length, Kind = V1.RegionKind.Mirror, View = part.View,
+                MirrorOf = new V1.Address { Space = target.Spaces[part.Space].Id }
+            });
+    }
+
     private static V1.TargetDescription Describe(CdpContext context)
     {
         GrpcAdapter target = context.Target;
@@ -152,6 +162,7 @@ internal static partial class Cdp
                 Size = space.Size, Writable = space.Writable, BigEndian = p.BigEndian, Watchable = true
             };
             foreach (int cpu in cpus) described.Cpus.Add(target.Processors[cpu].Id);
+            if (space.Bus && space.Cpu >= 0) AddRegions(target, space.Cpu, described);
             result.Spaces.Add(described);
         }
         for (int i = 0; i < target.Processors.Length; i++)
@@ -160,6 +171,7 @@ internal static partial class Cdp
             if (p.InstructionBytes == 0 || CdpContext.CodeSpace(target, i) != p.Id || target.Spaces.Any(s => s.Id == p.Id)) continue;
             var own = new V1.MemorySpace { Id = p.Id, Name = p.Id, Kind = V1.SpaceKind.CpuBus, Size = 1UL << p.Bits, BigEndian = p.BigEndian };
             own.Cpus.Add(p.Id);
+            AddRegions(target, i, own);
             result.Spaces.Add(own);
         }
         for (int port = 0; port < target.Ports; port++)

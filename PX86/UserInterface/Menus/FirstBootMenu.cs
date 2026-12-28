@@ -280,7 +280,7 @@ namespace PX86.Menus
             Note("These are the folders they are saved in. You can keep them as they are.", At(Step.Capture));
 
             Choice(UpdatesKey, "Automatic Check", "No", ["Yes", "No"], visible: At(Step.Updates));
-            Note(() => Is(UpdatesKey, "Yes") ? "Each time PX86 starts, it asks GitHub for the newest version. When there is one, you see what changed and decide whether to download it."
+            Note(() => Is(UpdatesKey, "Yes") ? "Each time PX86 starts, it asks GitHub for the newest version. When there is one, you see what changed and decide whether to install it."
                 : "PX86 does not check by itself.", At(Step.Updates));
             Note("You can check at any time in Settings, under Updates.", At(Step.Updates));
 

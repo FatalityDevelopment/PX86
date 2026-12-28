@@ -14,6 +14,7 @@ public sealed class ProtoWriter
     private readonly MemoryStream buffer = new();
     public ReadOnlyMemory<byte> Data => buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
     public byte[] ToArray() => buffer.ToArray();
+    public void Clear() => buffer.SetLength(0);
 
     public static byte[] Serialize(IProtoMessage message)
     {

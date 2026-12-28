@@ -6,17 +6,10 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
-- Cheat Codes: a new page with code lists for every game, and an online search on CheatArchives.net
-- Code List: a window beside the running game to turn codes on and off and change to another list
-- Side panel: a new order, new icons for Debugger, Code List and Metrics, and smoother icons
-- GameCube: about 20 to 85% faster, most games by a third or more
-- Xbox: up to two and a half times as fast at 4K and up to 80% faster at HD, and much smaller save states
-- PlayStation 2: shorter recompiled code, less work for the sound chip, and up to 40% faster in some scenes
-- Fixed on Xbox: random stutter, controllers that were not found, missing scopes, crosshairs and weapon displays, spikes on models and dotted lines
-- Fixed: recordings no longer stop or end early on a still picture, and they show their length
-- Debugger: a check box to keep following the processor, a color for each register of the selected line, and long instructions are no longer cut off
-- Fixed: PX86 could close with an error while the debugger's Processor screen was open during a game
-- The old page for cheats and patches is now called Patches. PCF files made by 1.0.1a or older are not read
+- Updates: PX86 now installs updates by itself. See Updates shows what changed, Install Updates downloads and installs the new version and starts PX86 again
+- Fixed: Restart PX86 in System Settings closed PX86 and did not start it again
+- Fixed: showing the game in a connected debugger slowed games down and caused stutter, most of all on laptops and older PCs
+- PlayStation 2: less work for the graphics card and the processor at high render sizes, up to 30% faster in some scenes at 4K
 
 The full list is in `ChangeLog.txt`, which comes with PX86, and with every version on [px86.net](https://px86.net/changelog.html).
 
@@ -60,7 +53,7 @@ No console requires a BIOS from you: PlayStation 2 and Xbox come with PX86's own
 
 ## Updating
 
-Run the new setup, or unzip the new version over the old one. Settings, save states and memory cards are in the `Devices` folder and are kept.
+From 1.0.2b on, PX86 updates itself: **System Settings > Updates > Install Updates**. From an older version, run the new setup or unzip the new version over the old one. Settings, save states and memory cards are in the `Devices` folder and are kept.
 
 PX86 saves beside `PX86.exe`, so keep it in a folder you can write to, not in `Program Files`.
 

@@ -117,6 +117,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
             // The PVR frame fills a 4:3 display whatever its pixel dimensions.
             int displayWidth = 4 * Math.Max(activeFrameWidth, activeFrameHeight * 4 / 3) / 4;
             int displayHeight = displayWidth * 3 / 4;
+            graphics.FitPicture(activeFrameWidth, activeFrameHeight, displayWidth, displayHeight);
             w = width;
             h = height;
             if ((long)width * displayHeight > (long)height * displayWidth)

@@ -44,6 +44,12 @@ namespace PX86
             if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
         }
 
+        // PX86 closes without asking and opens again, as the new version when one is ready.
+        internal void RequestRestart()
+        {
+            if (hwnd != IntPtr.Zero) PostMessage(hwnd, WM_RESTART, IntPtr.Zero, IntPtr.Zero);
+        }
+
         // The emulator releases its GPU surface before the native window is destroyed.
         // The close request must never block the Win32 message thread.
         public void CompleteShutdown()
@@ -130,8 +136,27 @@ namespace PX86
         }
 
         private const uint WM_FINISH_SHUTDOWN = 0x8008;
+        private const uint WM_RESTART = 0x800C;
+        [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int process);
         private const uint WM_RESIZE_CLIENT = 0x8009;
         private const uint WM_ENTER_BORDERLESS = 0x800B;
+
+        // A hidden window has the size of the console's own picture, so frames read from it are native.
+        internal bool FollowPicture;
+        private int pictureWidth, pictureHeight, pictureSeen;
+        internal void FitPicture(int pixelsWide, int pixelsHigh, int shapeWidth, int shapeHeight)
+        {
+            if (!FollowPicture || pixelsWide < 1 || pixelsHigh < 1 || shapeWidth < 1 || shapeHeight < 1) return;
+            // Whole multiples of the shape until every pixel fits; a few pixels over are rounding.
+            int scale = Math.Max(1, Math.Max((pixelsWide + shapeWidth - 1 - shapeWidth / 16) / shapeWidth,
+                (pixelsHigh + shapeHeight - 1 - shapeHeight / 16) / shapeHeight));
+            int fitWidth = shapeWidth * scale, fitHeight = shapeHeight * scale;
+            if (fitWidth != pictureWidth || fitHeight != pictureHeight)
+                (pictureWidth, pictureHeight, pictureSeen) = (fitWidth, fitHeight, 0);
+            // Not for a size that lasts a field or two.
+            if (pictureSeen > 4 || ++pictureSeen != 4) return;
+            PostMessage(hwnd, WM_RESIZE_CLIENT, (IntPtr)fitWidth, (IntPtr)fitHeight);
+        }
 
         public void SetClientSize(int clientWidth, int clientHeight) => SetDisplayMode(clientWidth, clientHeight, false);
 
@@ -941,6 +966,14 @@ namespace PX86
                     // wait for emulator threads, or enter Vulkan teardown: a stalled
                     // renderer can keep the process alive after the user confirms Yes.
                     // Windows releases all process resources on termination.
+                    TerminateProcess(GetCurrentProcess(), 0);
+                    return IntPtr.Zero;
+
+                case WM_RESTART:
+                    if (Interlocked.Exchange(ref shutdownRequested, 1) != 0) return IntPtr.Zero;
+                    AllowSetForegroundWindow(-1); // The next PX86 opens in front.
+                    if (!UpdateInstall.Finish())
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true })?.Dispose();
                     TerminateProcess(GetCurrentProcess(), 0);
                     return IntPtr.Zero;
 

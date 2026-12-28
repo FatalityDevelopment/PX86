@@ -25,7 +25,8 @@ THE FOLDERS
   PX86 saves beside PX86.exe. Keep it in a folder you can write to, not in "Program Files".
 
 UPDATE
-  Unzip the new version over the old one. Your Devices folder stays as it is.
+  System Settings, Updates, Install Updates: PX86 downloads and installs the new version and
+  starts again. You can also unzip it over the old one. Your Devices folder stays as it is.
 
 HELP
   https://px86.net/

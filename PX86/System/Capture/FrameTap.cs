@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Vortice.Vulkan;
 
 namespace PX86;
@@ -104,8 +106,9 @@ public sealed unsafe partial class VulkanCapture
         if (Volatile.Read(ref frameWaiters) != 0) frameReady.Release();
     }
 
-    // Any thread: the newest frame completed after `after`, as RGBA8. False when there is none yet.
-    public bool TryReadFrame(ulong after, out byte[] rgba, out uint width, out uint height, out ulong frame)
+    // Any thread: the newest frame completed after `after`, as RGBA8 in the caller's buffer, which is
+    // replaced only when the picture changes size. False when there is none yet.
+    public bool TryReadFrame(ulong after, ref byte[] rgba, out uint width, out uint height, out ulong frame)
     {
         lock (tapLock)
         {
@@ -116,10 +119,7 @@ public sealed unsafe partial class VulkanCapture
                 {
                     int bytes = (int)(slot.Width * slot.Height * 4);
                     if (latest.Length != bytes) latest = new byte[bytes];
-                    new ReadOnlySpan<byte>(slot.Mapped, bytes).CopyTo(latest);
-                    if (tapFormat is VkFormat.B8G8R8A8Unorm or VkFormat.B8G8R8A8Srgb)
-                        for (int i = 0; i < bytes; i += 4) (latest[i], latest[i + 2]) = (latest[i + 2], latest[i]);
-                    for (int i = 3; i < bytes; i += 4) latest[i] = 255;
+                    ToRgba(new ReadOnlySpan<byte>(slot.Mapped, bytes), latest, tapFormat is VkFormat.B8G8R8A8Unorm or VkFormat.B8G8R8A8Srgb);
                     latestFrame = slot.Frame;
                     latestWidth = slot.Width;
                     latestHeight = slot.Height;
@@ -131,9 +131,26 @@ public sealed unsafe partial class VulkanCapture
             frame = latestFrame;
             width = latestWidth;
             height = latestHeight;
-            if (latestFrame <= after) { rgba = []; return false; }
-            rgba = latest.ToArray();
+            if (latestFrame <= after) return false;
+            if (rgba.Length != latest.Length) rgba = new byte[latest.Length];
+            latest.CopyTo(rgba, 0);
             return true;
+        }
+    }
+
+    private static void ToRgba(ReadOnlySpan<byte> source, Span<byte> rgba, bool swap)
+    {
+        var order = swap ? Vector128.Create((byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15) : Vector128<byte>.Indices;
+        var opaque = Vector128.Create(0xFF000000u).AsByte();
+        var from = MemoryMarshal.Cast<byte, Vector128<byte>>(source);
+        var to = MemoryMarshal.Cast<byte, Vector128<byte>>(rgba);
+        for (int i = 0; i < to.Length; i++) to[i] = Vector128.Shuffle(from[i], order) | opaque;
+        for (int i = to.Length * 16; i < rgba.Length; i += 4)
+        {
+            rgba[i] = source[swap ? i + 2 : i];
+            rgba[i + 1] = source[i + 1];
+            rgba[i + 2] = source[swap ? i : i + 2];
+            rgba[i + 3] = 255;
         }
     }
 

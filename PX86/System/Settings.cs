@@ -33,6 +33,14 @@ namespace PX86
         private static IReadOnlyDictionary<string, string>? ForGame(string? console) =>
             forGame is { } game && game.Console == console ? game.Values : null;
 
+        // Picture settings of a run without a window: read in place of every console's stored ones.
+        // A change to one of them lasts for the run and is not stored.
+        private static Dictionary<string, string>? forRun;
+        internal static void SetForRun(Dictionary<string, string> values)
+        {
+            lock (FileLock) forRun = values;
+        }
+
         private static string ResolvePath(string? console)
         {
             if (console == null) return SettingsPath;
@@ -50,6 +58,7 @@ namespace PX86
             lock (FileLock)
             {
                 if (ForGame(console)?.TryGetValue(key, out string? given) == true) return given;
+                if (forRun?.TryGetValue(key, out given) == true) return given;
                 try
                 {
                     if (!File.Exists(path)) return null;
@@ -91,6 +100,8 @@ namespace PX86
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
+                if (forRun != null)
+                    foreach (var (key, given) in forRun) values[key] = given;
                 if (ForGame(console) is { } game)
                     foreach (var (key, given) in game) values[key] = given;
             }
@@ -114,6 +125,9 @@ namespace PX86
                 if (ForGame(console) is { } game)
                     foreach (string key in requested)
                         if (game.TryGetValue(key, out string? given)) found[key] = given;
+                if (forRun != null)
+                    foreach (string key in requested)
+                        if (forRun.TryGetValue(key, out string? given)) found.TryAdd(key, given);
                 try
                 {
                     if (!File.Exists(path)) goto Done;
@@ -168,6 +182,11 @@ namespace PX86
             lock (FileLock)
             {
                 if (ForGame(console)?.TryGetValue(key, out string? given) == true && given == val) return true;
+                if (forRun?.ContainsKey(key) == true)
+                {
+                    forRun[key] = val;
+                    return true;
+                }
                 try
                 {
                     string? folder = Path.GetDirectoryName(path);
@@ -262,6 +281,14 @@ namespace PX86
                     Dictionary<string, string> kept = new(StringComparer.Ordinal);
                     foreach (var (key, value) in settings)
                         if (!game.TryGetValue(key, out string? given) || given != value) kept[key] = value;
+                    settings = kept;
+                }
+                if (forRun != null)
+                {
+                    Dictionary<string, string> kept = new(StringComparer.Ordinal);
+                    foreach (var (key, value) in settings)
+                        if (forRun.ContainsKey(key)) forRun[key] = value;
+                        else kept[key] = value;
                     settings = kept;
                 }
                 try

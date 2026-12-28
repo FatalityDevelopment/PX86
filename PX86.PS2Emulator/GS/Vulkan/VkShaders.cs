@@ -1629,6 +1629,8 @@ vec4 ApplyGsTfx(vec4 vtx, vec4 tex)
 void main()
 {
     vec4 c = v_color;
+    // A 16-bit copy under a bit mask, nothing else (ShaderWriteMasks bit 17).
+    bool bitCopy = (u_depth.w & 0x20000u) != 0u;
     WriteGsDepth();
 
     // SCANMSK: 2 = skip even lines, 3 = skip odd lines (interlaced field draws).
@@ -1648,7 +1650,22 @@ void main()
     vec4 dst = imageLoad(u_target, pix);
     c = ApplyGsTfx(v_color, vec4(dst.rgb, dst.a * (255.0 / 128.0)));
 #else
-    if ((u_clamp.w & 1u) != 0u) // textured
+    if ((u_depth.w & 0x40000u) != 0u)
+    {
+        // The copy moves whole GS pixels, all by u_texRange.xy: NearestTexelLocal's image pixel,
+        // without the coordinates it works out for each fragment.
+        vec2 cell = floor((gl_FragCoord.xy - vec2(0.5)) / GS_SCALE + vec2(0.003125));
+        vec2 texel = cell + u_texRange.xy;
+        precise vec2 moved = fma(u_texRange.xy, vec2(GS_SCALE), floor(gl_FragCoord.xy)) + vec2(0.5);
+        precise vec2 low = (texel - vec2(0.003125)) * GS_SCALE;
+        precise vec2 high = (texel + vec2(1.0) - vec2(0.003125)) * GS_SCALE;
+        ivec2 at = ivec2(floor(moved));
+        ivec2 lo = ivec2(ceil(low));
+        ivec2 hi = max(lo, ivec2(ceil(high)) - ivec2(1));
+        ivec2 sz = textureSize(u_rtTexture, 0);
+        c = ExpandResident16Texa(texelFetch(u_rtTexture, clamp(clamp(at, lo, hi), ivec2(0), sz - ivec2(1)), 0));
+    }
+    else if ((u_clamp.w & 1u) != 0u) // textured
     {
         vec2 uvTexel;
         float textureQ = v_stq.z == 0.0 ? 1.0 : v_stq.z;
@@ -1686,10 +1703,14 @@ void main()
         // the texel centres showed a sliver of the font's next letter after each one). Only
         // with its corners on whole GS pixels: the sample point of a pixel that a corner cuts
         // lies outside the triangle, on a texel the GS never reads.
-        vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
-        bool oneToOne = GS_SCALE > 1.0 && (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && GS_TEX_SCALE == 1.0 && !UseLinearFilter(textureQ) &&
-            abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
-            abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
+        bool oneToOne = false;
+        if (GS_SCALE > 1.0 && GS_TEX_SCALE == 1.0)
+        {
+            vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
+            oneToOne = (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && !UseLinearFilter(textureQ) &&
+                abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
+                abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
+        }
         if ((u_clamp.w & 256u) != 0u || oneToOne)
         {
             // From this fragment to its GS pixel's sample point, n + 0.05/16. The vertex stage
@@ -1719,7 +1740,7 @@ void main()
             // and 512 (CT16 bit 15 through TEXA) build their alpha another way instead.
             int texW = int(u_tex0.w & 0xFFFFu);
             int texH = int(u_tex0.w >> 16);
-            bool useLinear = UseLinearFilter(textureQ);
+            bool useLinear = !bitCopy && UseLinearFilter(textureQ);
             if (GS_TEX_SCALE != 1.0)
                 tex = SampleTargetHiRes(uvTexel, texW, texH, useLinear);
             else if (useLinear)
@@ -1748,7 +1769,11 @@ void main()
             else if ((u_clamp.w & 512u) == 0u)
                 tex.a = tex.a * (255.0 / 128.0);
         }
-        c = ApplyGsTfx(v_color, tex);
+        // DECAL with the texel's alpha is the texel.
+        if (bitCopy)
+            c = tex;
+        else
+            c = ApplyGsTfx(v_color, tex);
     }
 #endif
 
@@ -1847,7 +1872,15 @@ void main()
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
 
-    o_color = FinishGsPixel(c, dst, ivec2(gl_FragCoord.xy));
+    if (bitCopy)
+    {
+        uint from = PackGs16(uvec4(floor(vec4(clamp(c.rgb, 0.0, 1.0) * 255.0, clamp(c.a * 128.0, 0.0, 255.0)) + 0.0001)));
+        uint to = PackGs16(uvec4(round(clamp(dst, vec4(0.0), vec4(1.0)) * 255.0)));
+        uint pixel = (from & ~u_blend2.z) | (to & u_blend2.z);
+        o_color = vec4((uvec4(pixel, pixel >> 5, pixel >> 10, pixel >> 11) & uvec4(31u, 31u, 31u, 16u)) << 3) / 255.0;
+    }
+    else
+        o_color = FinishGsPixel(c, dst, ivec2(gl_FragCoord.xy));
     // A destination-reading draw drawn with every channel enabled: the channels outside
     // this pass's write mask keep the destination as read.
 #ifdef GS_INTERLOCK

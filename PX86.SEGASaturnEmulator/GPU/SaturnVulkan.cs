@@ -121,6 +121,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             int displayHeight = activeFrameHeight;
             if (displayWidth >= 640 && displayHeight <= 288) displayWidth >>= 1;
             else if (displayWidth < 640 && displayHeight > 288) displayHeight >>= 1;
+            graphics.FitPicture(activeFrameWidth, activeFrameHeight, displayWidth, displayHeight);
             w = width;
             h = height;
             if ((long)width * displayHeight > (long)height * displayWidth)

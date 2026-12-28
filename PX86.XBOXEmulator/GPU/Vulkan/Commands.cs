@@ -90,6 +90,7 @@ namespace PX86.XBOXEmulator.GPU
             }
             Transition(command, target, VkImageLayout.TransferDstOptimal, VkImageLayout.TransferDstOptimal,
                 VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite, VkPipelineStageFlags2.AllTransfer, VkAccessFlags2.TransferWrite);
+            graphics.FitPicture(frame.Width, frame.Height, frame.Width, frame.Height);
             int outputWidth = Math.Max(1, Math.Min(width, (int)((long)height * frame.Width / frame.Height)));
             int outputHeight = Math.Max(1, Math.Min(height, (int)((long)width * frame.Height / frame.Width)));
             int x = (width - outputWidth) / 2, y = (height - outputHeight) / 2;

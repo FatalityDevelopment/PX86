@@ -99,7 +99,7 @@ internal static partial class Cdp
         for (int i = 0; i < target.Spaces.Length; i++)
         {
             MemorySpace space = target.Spaces[i];
-            if (space.Bus) continue;
+            if (space.Bus || !target.CanWatch(i)) continue;
             for (uint offset = 0; offset <= 0x1000 && offset < space.Size; offset += 0x1000)
             {
                 if (target.WriteRegion(i, offset) != (index, 0u) || found >= 0 && (target.Spaces[found].Cpu == cpu || space.Cpu != cpu)) continue;
@@ -112,7 +112,7 @@ internal static partial class Cdp
         for (int i = 0; i < target.Spaces.Length; i++)
         {
             MemorySpace space = target.Spaces[i];
-            if (space.Bus || target.WriteRegion(i, 0).Region >= 0) continue;
+            if (space.Bus || !target.CanWatch(i) || target.WriteRegion(i, 0).Region >= 0) continue;
             if (space.Size == (ulong)region.Length && space.Origin == region.Start && space.Cpu == cpu || space.Id == name ||
                 space.Id == "rom" && name == "cartridge-rom") return (i, 0);
         }

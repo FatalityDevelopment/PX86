@@ -392,6 +392,7 @@ namespace PX86.SNESEmulator.HWController
 
             // Preserve the rendered image's native pixel aspect when scaling to the window.
             // No emulated tiles or sprites are decoded at host-window resolution.
+            graphics.FitPicture(NativeWidth, OutputHeight, NativeWidth, OutputHeight);
             int destinationWidth = width;
             int destinationHeight = height;
             if ((long)width * OutputHeight > (long)height * NativeWidth)

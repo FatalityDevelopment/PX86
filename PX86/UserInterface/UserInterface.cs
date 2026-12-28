@@ -91,13 +91,14 @@ namespace PX86
                 codeLists.Open(type, console, file, title);
                 Show(codeLists.Name);
             };
-            Register(new UpdateMenu(mainMenu, () => Show("MainMenu")));
+            Register(new UpdateMenu(mainMenu, () => Show("MainMenu"), window.RequestRestart));
             mainMenu.UpdateFound = ShowUpdate;
             FirstBootMenu firstBoot = new(splash, () => Show("MainMenu"), window.SetDisplayMode, mainMenu.ImportGames);
             Register(firstBoot);
             appSettings.Page.FirstBootRequested = () => { firstBoot.FromSettings = true; Show(firstBoot.Name); };
             appSettings.Page.PipelinesRequested = () => { firstBoot.FromSettings = firstBoot.PipelinesOnly = true; Show(firstBoot.Name); };
-            appSettings.Page.RestartRequested = () => { RestartRequested = true; window.RequestClose(); };
+            appSettings.Page.RestartRequested = window.RequestRestart;
+            appSettings.Page.InstallRequested = () => { UpdateInstall.Start(); Show(UpdateMenu.PageName); };
             window.SetUserInterface(this);
         }
 
@@ -136,9 +137,6 @@ namespace PX86
 
         // Call after every console project has registered so the settings checklist
         // enumerates the backends actually available in this build.
-        // PX86 starts again once this window has closed.
-        internal bool RestartRequested { get; private set; }
-
         public void RegisterConsole(Consoles type, string name, string iconResource, ConsoleSettingsPage? settings, ConsoleMenuAction[] actions, string defaultGameArtwork = "", bool enabled = true)
         {
             ConsoleLibrary.Register(type, name, iconResource, defaultGameArtwork, enabled);

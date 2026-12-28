@@ -84,6 +84,7 @@ namespace PX86.GCEmulator.GX
             // A field is presented at the console's 4:3 display aspect. Interlaced
             // XFB fields are displayed individually; motion-adaptive deinterlacing
             // and VI filter coefficients are not part of this initial scanout path.
+            graphics.FitPicture(pendingWidth, pendingHeight, Math.Max(pendingWidth, pendingHeight * 4 / 3), Math.Max(pendingWidth, pendingHeight * 4 / 3) * 3 / 4);
             int outputWidth = Math.Min(width, height * 4 / 3);
             int outputHeight = Math.Min(height, width * 3 / 4);
             int x = (width - outputWidth) / 2;

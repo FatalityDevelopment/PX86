@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using PX86.Grpc;
 using System.Text;
 using System.Linq;
@@ -110,7 +111,64 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
     public override bool Step(int processor) => Debugger.CpuStep(processor);
 
     public override MemorySpace[] Spaces { get; } = [new("ee", 0, 1UL << 32, true), new("ee-ram", 0, RAM.SIZE_EE, true, 0, false),
-        new("iop-ram", 1, RAM.SIZE_IOP, true, 0x1C000000, false), new("scratchpad", 0, RAM.SIZE_EE_SCRATCHPAD, true, 0x70000000, false)];
+        new("iop-ram", 1, RAM.SIZE_IOP, true, 0x1C000000, false), new("scratchpad", 0, RAM.SIZE_EE_SCRATCHPAD, true, 0x70000000, false),
+        new("bios", -1, RAM.SIZE_ROM0, false, 0, false), new("iop-scratchpad", -1, 0x400, true, 0, false), new("spu2-ram", -1, RAM.SIZE_SPU2_RAM, true, 0, false),
+        new("vu0-code", -1, RAM.SIZE_VU0_CODE, true, 0, false), new("vu0-data", -1, RAM.SIZE_VU0_DATA, true, 0, false),
+        new("vu1-code", -1, RAM.SIZE_VU1_CODE, true, 0, false), new("vu1-data", -1, RAM.SIZE_VU1_DATA, true, 0, false)];
+
+    public override MemoryPart[] Parts(int processor) => processor switch
+    {
+        0 =>
+        [
+            new("ram", "EE RAM", 0, RAM.SIZE_EE, 1, "kuseg"), new("iop-ram", "IOP RAM", 0x1C000000, RAM.SIZE_IOP, 2, "physical"),
+            new("bios", "BIOS", 0x1FC00000, RAM.SIZE_ROM0, 4, "physical"),
+            new("ram-uncached", "EE RAM (uncached)", 0x20000000, RAM.SIZE_EE, 1, "uncached"),
+            new("ram-accelerated", "EE RAM (uncached, accelerated)", 0x30000000, RAM.SIZE_EE, 1, "uncached accelerated"),
+            new("scratchpad", "Scratchpad", 0x70000000, RAM.SIZE_EE_SCRATCHPAD, 3),
+            new("ram-kseg0", "EE RAM (kseg0)", 0x80000000, RAM.SIZE_EE, 1, "kseg0, cached"),
+            new("bios-kseg0", "BIOS (kseg0)", 0x9FC00000, RAM.SIZE_ROM0, 4, "kseg0, cached"),
+            new("ram-kseg1", "EE RAM (kseg1)", 0xA0000000, RAM.SIZE_EE, 1, "kseg1, uncached"),
+            new("bios-kseg1", "BIOS (kseg1)", 0xBFC00000, RAM.SIZE_ROM0, 4, "kseg1, uncached")
+        ],
+        1 =>
+        [
+            new("ram", "IOP RAM", 0, RAM.SIZE_IOP, 2, "kuseg"), new("scratchpad", "IOP Scratchpad", 0x1F800000, 0x400, 5),
+            new("bios", "BIOS", 0x1FC00000, RAM.SIZE_ROM0, 4, "physical"),
+            new("ram-kseg0", "IOP RAM (kseg0)", 0x80000000, RAM.SIZE_IOP, 2, "kseg0, cached"),
+            new("ram-kseg1", "IOP RAM (kseg1)", 0xA0000000, RAM.SIZE_IOP, 2, "kseg1, uncached"),
+            new("bios-kseg1", "BIOS (kseg1)", 0xBFC00000, RAM.SIZE_ROM0, 4, "kseg1, uncached")
+        ],
+        _ => []
+    };
+
+    public override unsafe bool ReadPhysical(int space, ulong offset, Span<byte> destination)
+    {
+        ReadOnlySpan<byte> memory = space switch
+        {
+            1 => RAM.Bytes(RAM.EE, RAM.SIZE_EE),
+            2 => RAM.Bytes(RAM.IOP, RAM.SIZE_IOP),
+            3 => RAM.Bytes(RAM.EE_SCRATCHPAD, RAM.SIZE_EE_SCRATCHPAD),
+            4 => RAM.Bytes(RAM.ROM0, RAM.SIZE_ROM0),
+            5 => RAM.Bytes(RAM.IOP_SCRATCHPAD, 0x400),
+            6 => RAM.Bytes(RAM.SPU2_RAM, RAM.SIZE_SPU2_RAM),
+            7 => MemoryMarshal.AsBytes(RAM.VU0_CODE.AsSpan()),
+            8 => MemoryMarshal.AsBytes(RAM.VU0_DATA.AsSpan()),
+            9 => MemoryMarshal.AsBytes(RAM.VU1_CODE.AsSpan()),
+            10 => MemoryMarshal.AsBytes(RAM.VU1_DATA.AsSpan()),
+            _ => default
+        };
+        if (offset > (ulong)memory.Length || (ulong)destination.Length > (ulong)memory.Length - offset) return false;
+        memory.Slice((int)offset, destination.Length).CopyTo(destination);
+        return true;
+    }
+
+    // These by the debugger window's own edit; the RAMs go through the bus.
+    public override (int Region, uint Offset) WriteRegion(int space, uint offset) => space switch
+    {
+        5 => (25, offset), 6 => (27, offset), 7 => (15, offset), 8 => (16, offset), 9 => (17, offset), 10 => (18, offset), _ => (-1, 0)
+    };
+    public override bool CanWatch(int space) => space <= 3;
+
     public override bool TryReadBlock(uint address, Span<byte> destination)
     {
         // Only plain RAM is contiguous. Keep aliases, MMIO and cross-region

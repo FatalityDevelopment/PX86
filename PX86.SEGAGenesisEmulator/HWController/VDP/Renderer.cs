@@ -101,6 +101,7 @@ namespace PX86.SEGAGenesisEmulator.HWController
         private void GetGenesisViewport(out int x, out int y, out int w, out int h)
         {
             int displayHeight = activeFrameHeight > NativeHeight ? activeFrameHeight / 2 : activeFrameHeight;
+            graphics.FitPicture(activeFrameWidth, activeFrameHeight, NativeWidth, displayHeight);
             w = width;
             h = height;
             if ((long)width * displayHeight > (long)height * NativeWidth)
