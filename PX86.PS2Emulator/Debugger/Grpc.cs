@@ -436,7 +436,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         {
             if (!cdvd.TryReadIsoFile(bootPath, out executable)) return null;
         }
-        else if (Path.GetExtension(GamePath).Equals(".elf", StringComparison.OrdinalIgnoreCase))
+        else if (GameFile.KindOf(GamePath) == GameFileKind.Executable)
             executable = File.ReadAllBytes(GamePath);
         uint crc = 0;
         for (int i = 0; i <= executable.Length - 4; i += 4)

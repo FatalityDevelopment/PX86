@@ -12,6 +12,8 @@ namespace PX86.XBOXEmulator.HWController
         internal const int DrawRasterRegisters = 152;
         internal const int DrawTextures = 284;
         private int drawConstantsOffset = -1, drawProgramOffset = -1;
+        // Set by every write since the last draw looked.
+        private bool constantsChanged = true, programChanged = true;
         internal const int DrawDataWords = 4 * 1024 * 1024;
         // Behind the draws: the combiner programs the renderer adds to a batch.
         internal const int CombinerProgramWords = 8 * 4;
@@ -209,7 +211,11 @@ namespace PX86.XBOXEmulator.HWController
             uint[] words = kelvinDrawData;
             uint transformMode = graphContext[0xFB4 / 4] >> 30;
             int headerWords = transformMode == 2 ? ProgrammableDrawHeaderWords : DrawHeaderWords;
-            Array.Clear(words, start, headerWords);
+            // Everything else in the header is written below.
+            Array.Clear(words, start, 80);
+            Array.Clear(words, start + 144, 4);
+            Array.Clear(words, start + DrawTextures, 64);
+            if (transformMode != 2) Array.Clear(words, start + 864, DrawHeaderWords - 864);
             uint stride = 0, min = uint.MaxValue, max = 0, count;
             if (kelvinDrawMode == 0)
             {
@@ -299,21 +305,23 @@ namespace PX86.XBOXEmulator.HWController
             kelvinDrawWords = start + headerWords + kelvinPendingWords;
             // A later FIFO method may change any state. Reuse only an identical
             // snapshot, never a live mutable register array or an earlier batch.
-            if (drawConstantsOffset < 0 || !graphConstants.AsSpan().SequenceEqual(words.AsSpan(drawConstantsOffset, graphConstants.Length)))
+            if (drawConstantsOffset < 0 || constantsChanged && !graphConstants.AsSpan().SequenceEqual(words.AsSpan(drawConstantsOffset, graphConstants.Length)))
             {
                 drawConstantsOffset = kelvinDrawWords;
                 graphConstants.AsSpan().CopyTo(words.AsSpan(kelvinDrawWords));
                 kelvinDrawWords += graphConstants.Length;
             }
+            constantsChanged = false;
             words[start + 144] = (uint)drawConstantsOffset;
             if (transformMode == 2)
             {
-                if (drawProgramOffset < 0 || !graphProgram.AsSpan().SequenceEqual(words.AsSpan(drawProgramOffset, graphProgram.Length)))
+                if (drawProgramOffset < 0 || programChanged && !graphProgram.AsSpan().SequenceEqual(words.AsSpan(drawProgramOffset, graphProgram.Length)))
                 {
                     drawProgramOffset = kelvinDrawWords;
                     graphProgram.AsSpan().CopyTo(words.AsSpan(kelvinDrawWords));
                     kelvinDrawWords += graphProgram.Length;
                 }
+                programChanged = false;
                 words[start + 145] = (uint)drawProgramOffset;
             }
             if (kelvinDrawMode == 0) SnapshotVertexStreams(start);

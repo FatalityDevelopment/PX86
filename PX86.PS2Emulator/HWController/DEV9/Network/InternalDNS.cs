@@ -132,7 +132,7 @@ namespace PX86.PS2Emulator.HWController
         {
             if (DEBUG_DNS)
                 ConsoleOutput.PrintLine(ConsoleColor.Cyan,
-                    $"[DNS] Request forwarded outbound to DNS server {dnsServer[0]}.{dnsServer[1]}.{dnsServer[2]}.{dnsServer[3]}");
+                    $"[DNS] Request forwarded outbound to DNS server {dnsServer[0]}.{dnsServer[1]}.{dnsServer[2]}.{dnsServer[3]}:{NetworkSettings.DnsPort}");
         }
 
         public void TraceResponse(byte[] frame, int length)

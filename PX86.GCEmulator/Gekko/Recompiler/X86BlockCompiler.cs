@@ -24,6 +24,7 @@ namespace PX86.GCEmulator.Gekko
         // The slot group being planned, and per instruction its open group (X64Emitter.PlanSlotGroup).
         private static readonly List<int> slotMembers = new(X64Emitter.MaxMemoryGroup);
         private static sbyte[] compileSlots = new sbyte[2048];
+        private static uint[] compileFprReads = new uint[2048];
         private static readonly Dictionary<(int Target, int Watch), int> compileBackedges = new();
         // The EE-style build path retains every reachable edge in the owned
         // CFG. Straight-line regions retire at their CFG exits, not after each
@@ -37,6 +38,7 @@ namespace PX86.GCEmulator.Gekko
                 Array.Resize(ref compileLeaders, span);
                 Array.Resize(ref compileTargets, span);
                 Array.Resize(ref compileSlots, span);
+                Array.Resize(ref compileFprReads, span);
                 Array.Resize(ref compileOffsets, span);
                 Array.Resize(ref compileWalked, span);
                 Array.Resize(ref compileBranches, span);
@@ -324,6 +326,14 @@ namespace PX86.GCEmulator.Gekko
                     if (from != slotLimit + 1 || jumpTarget[from] || scan.Addresses[slotLimit] + 4 != scan.Addresses[from]) break;
                     slotLimit = to;
                 }
+                emitter.TrackAddresses(scan.Instructions, first, slotLimit);
+                uint fprReads = 0;
+                for (int i = slotLimit; i >= first; i--)
+                {
+                    compileFprReads[i] = fprReads;
+                    ref readonly Assembly.ICacheEntry reader = ref scan.Instructions[i];
+                    fprReads = fprReads & ~FprWrites(in reader) | FprReads(in reader);
+                }
                 for (int i = first; i <= last; i++)
                 {
                     Assembly.ICacheEntry op = scan.Instructions[i];
@@ -348,6 +358,7 @@ namespace PX86.GCEmulator.Gekko
                     {
                         int slot = slotOf[i];
                         bool pair = i < last && slotOf[i + 1] == slot && emitter.IsWidePairedLoad(in op, in scan.Instructions[i + 1]);
+                        emitter.FprReadLater = compileFprReads[pair ? i + 1 : i];
                         emitter.EmitSlotMember(scan.Instructions, scan.Addresses, i, slot, slotFloor[slot], pair, inSection);
                         scan.Emitted[i] = true;
                         if (pair)
@@ -371,6 +382,7 @@ namespace PX86.GCEmulator.Gekko
                     if (group != 0)
                     {
                         // One shared translation for adjacent same-base accesses.
+                        emitter.FprReadLater = compileFprReads[i + group - 1];
                         emitter.EmitMemoryGroup(scan.Instructions, scan.Addresses, i, group, inSection);
                         ReadOnlySpan<int> moves = emitter.GroupOffsets(group);
                         for (int k = 0; k < group; k++)
@@ -445,6 +457,8 @@ namespace PX86.GCEmulator.Gekko
                             emitter.ConditionalFmrSource = move.Rb;
                         }
                     }
+                    emitter.FprReadLater = compileFprReads[i];
+                    emitter.NextGprReads = i < last ? GprReads(in scan.Instructions[i + 1]) : 0;
                     if (!emitter.EmitChain(ref op, pc, inSection))
                     {
                         emitter.Truncate(before);

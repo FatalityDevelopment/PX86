@@ -245,6 +245,11 @@ namespace PX86.PS2Emulator
             return false;
         }
 
+        // Cards changed on disk from the menu are read again at the next launch.
+        private static readonly int[] editedCards = new int[2];
+        internal static void CardEdited(int slot) => Volatile.Write(ref editedCards[slot], 1);
+        internal static bool InUse => instance is { } console && (console.running || console.paused);
+
         internal static string AbsolutePath(string path) =>
             string.IsNullOrWhiteSpace(path) ? string.Empty : Path.GetFullPath(path, AppContext.BaseDirectory);
 
@@ -479,7 +484,8 @@ namespace PX86.PS2Emulator
             for (int slot = 0; slot < 2; slot++)
             {
                 string prefix = slot == 0 ? "mc0" : "mc1";
-                if (!Changed(values, prefix + "_path", prefix + "_mode"))
+                bool edited = Interlocked.Exchange(ref editedCards[slot], 0) != 0;
+                if (!Changed(values, prefix + "_path", prefix + "_mode") && !edited)
                     continue;
 
                 string path = AbsolutePath(Setting(values, prefix + "_path"));

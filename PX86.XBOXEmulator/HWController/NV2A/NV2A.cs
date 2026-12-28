@@ -33,7 +33,7 @@ namespace PX86.XBOXEmulator.HWController
         private byte crtcIndex;
         private readonly byte[] crtc = new byte[256];
         private bool startWritten, widthWritten, heightWritten;
-        public NV2A(RAM memory, PCI bus, PIC controller, SMBus smbus) { ram = memory; pci = bus; pic = controller; this.smbus = smbus; }
+        public NV2A(RAM memory, PCI bus, PIC controller, SMBus smbus) { ram = memory; pci = bus; pic = controller; this.smbus = smbus; BuildStateWords(); }
         internal string ReadDebugState() =>
             $"NV2A PMC={pmcEnable:X8}/{interruptEnable:X8} PTIMER={timerTicks:X14} ratio={timerMultiply}/{timerDivide} pending={timerPending:X8}/{timerEnable:X8} " +
             $"PCRTC={crtcPending:X8}/{crtcInterruptEnable:X8} FB={framebufferStart:X8} PLL={nvpll:X8}/{vpll:X8} " +

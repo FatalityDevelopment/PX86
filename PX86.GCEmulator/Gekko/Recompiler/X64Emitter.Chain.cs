@@ -135,8 +135,8 @@ namespace PX86.GCEmulator.Gekko
                     LoadEdx(ra);
                     if (ra == rb)
                         Bytes(0xD1, 0xE2); // shl edx,1: same PPC register twice
-                    else
-                        { Byte(0x03); GprSource(2, rb); } // add edx,[GPR RB]
+                    if (ra != rb && eaxSource == rb) Bytes(0x01, 0xc2); // add edx,eax
+                    else if (ra != rb) { Byte(0x03); GprSource(2, rb); } // add edx,[GPR RB]
                 }
             }
             else if (ra == 0)
@@ -796,6 +796,9 @@ namespace PX86.GCEmulator.Gekko
         private bool comparisonCrInEdx;
         // The CR field of that comparison: DL holds its four bits.
         private int comparisonField;
+        // Where the host flags of that comparison still stand.
+        private int comparisonFlagsAt = -1;
+        private bool comparisonSigned;
         private bool EmitBranch(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
             BranchFails.Clear();
@@ -825,9 +828,19 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x48, 0x0f, (op.BO & 8) == 0 ? (byte)0x44 : (byte)0x45, 0x81);
                 Dword(128 + ConditionalFmrSource * 16);
                 Bytes(0x48, 0x89, 0x81); Dword(128 + ConditionalFmrDestination * 16);
+                ForgetHostFpr(ConditionalFmrDestination);
                 return true;
             }
-            EmitCfgRetire(retiredBefore + 1);
+            int bit = op.BI & 3;
+            bool hostFlags = comparisonCrInEdx && comparisonFlagsAt == length && (op.BI >> 2) == comparisonField &&
+                bit < 3 && (op.BO & 20) == 4;
+            if (hostFlags)
+            {
+                bool shortCount = retiredBefore < 127;
+                Bytes(0x48, 0x8d, shortCount ? (byte)0x7f : (byte)0xbf);  // lea rdi,[rdi+count]: keeps the flags
+                if (shortCount) Byte((byte)(retiredBefore + 1)); else Dword(retiredBefore + 1);
+            }
+            else EmitCfgRetire(retiredBefore + 1);
             bool register = op.Index != Assembly.OpIndexes.ASM_BC;
             // BCLR with LK branches to the LR value before the link update.
             bool savedTarget = op.Index == Assembly.OpIndexes.ASM_BCLR && op.LK != 0;
@@ -843,7 +856,13 @@ namespace PX86.GCEmulator.Gekko
                 // RecordCr0 writes CR through but preserves its signed result
                 // in EAX. An adjacent LT/GT/EQ branch can test that result;
                 // SO and other fields still read their architectural CR bits.
-                if (cr0ResultInEax && op.BI < 3)
+                if (hostFlags)
+                {
+                    byte failed = bit == 2 ? (byte)0x85 : comparisonSigned ? (byte)(0x8d + bit) : bit == 0 ? (byte)0x83 : (byte)0x86;
+                    if ((op.BO & 8) == 0) failed ^= 1;
+                    BranchFails.Add(Near(failed));
+                }
+                else if (cr0ResultInEax && op.BI < 3)
                 {
                     Bytes(0x85, 0xc0); // test eax,eax
                     byte failed = op.BI switch { 0 => 0x89, 1 => 0x8e, _ => 0x85 };
@@ -878,6 +897,7 @@ namespace PX86.GCEmulator.Gekko
             }
             int field = op.Rd >> 2;
             comparisonField = field;
+            comparisonFlagsAt = -1;
             if (SoAssumed)
             {
                 // EDX forwards the field to an adjacent BC.
@@ -893,13 +913,15 @@ namespace PX86.GCEmulator.Gekko
                 }
                 else
                 {
-                    LoadEax(op.Ra);
-                    Byte(0x3b); GprSource(0, op.Rb);
+                    if (eaxSource == op.Rb && op.Ra != op.Rb) { Byte(0x39); GprSource(0, op.Ra); } // cmp GPR,eax
+                    else { LoadEax(op.Ra); Byte(0x3b); GprSource(0, op.Rb); }
                 }
                 Bytes(0xba); Dword(2);                                         // mov edx,EQ
                 CmovCrBit(signed ? (byte)0x4c : (byte)0x42, CrLt);             // cmovl/b
                 CmovCrBit(signed ? (byte)0x4f : (byte)0x47, CrGt);             // cmovg/a
                 StoreCrFieldDl(field);
+                comparisonFlagsAt = length;
+                comparisonSigned = signed;
                 return true;
             }
             LoadEax(op.Ra);
@@ -1084,47 +1106,8 @@ namespace PX86.GCEmulator.Gekko
             EmitRamMapValidation(store, slow);
             if (store) Bytes(0x41, 0x2b, 0x11); // offset = EA - map.vBase
 
-            // The GPR bank and RAM use the same host word order. Copy
-            // four registers per move pair, keeping the tail inside the
-            // bank. EDX already holds the address even if LMW replaces RA.
-            for (int register = op.Rd; register < 32; register++)
-            {
-                int offset = (register - op.Rd) * 4;
-                if (register <= 28)
-                {
-                    if (store)
-                    {
-                        Bytes(0xf3, 0x0f, 0x6f, 0x41, (byte)(register * 4));
-                        Bytes(0xf3, 0x41, 0x0f, 0x7f); GroupRamOperand(offset);
-                    }
-                    else
-                    {
-                        Bytes(0xf3, 0x41, 0x0f, 0x6f); GroupRamOperand(offset);
-                        Bytes(0xf3, 0x0f, 0x7f, 0x41, (byte)(register * 4));
-                    }
-                    register += 3;
-                    continue;
-                }
-                if (store)
-                {
-                    Bytes(0x8b, 0x41, (byte)(register * 4)); // mov eax,[GPR]
-                    Bytes(0x41, 0x89); GroupRamOperand(offset); // mov [r10+rdx+d],eax
-                }
-                else
-                {
-                    Bytes(0x41, 0x8b); GroupRamOperand(offset); // mov eax,[r10+rdx+d]
-                    Bytes(0x89, 0x41, (byte)(register * 4)); // mov [GPR],eax
-                }
-            }
-            if (store)
-            {
-                MarkExecutableWrite(byteCount);
-                Bytes(0x66, 0x41, 0x83, 0x79, 30, 0); // main RAM stamp once per page
-                int otherBacking = Near(0x85);
-                Bytes(0x89, 0xd0); Bytes(0xc1, 0xe8, 12);
-                Bytes(0x49, 0x89, 0x34, 0xc4); // mov [r12+rax*8],rsi (pinned stamps/epoch)
-                Patch(otherBacking, length);
-            }
+            EmitMultipleMoves(in op, 0);
+            if (store) EmitGxStamp();
             int resume = length;
 
             DeferStub(misaligned, () =>
@@ -1164,6 +1147,7 @@ namespace PX86.GCEmulator.Gekko
                 int moreCold = Near(0x85); Patch(moreCold, coldLoop);
                 RestoreRegisterBank();
                 RestoreMemoryMappings();
+                if (store) ExitAfterCodeWrite(pc, retiredBefore);
                 int back = LongJump(); Patch(back, resume);
                 Patch(fault, length);
                 Bytes(0x89, 0x83); Dword(JITx86_Gekko.ErrorOffset);
@@ -1171,8 +1155,44 @@ namespace PX86.GCEmulator.Gekko
                 ImmEax(unchecked((int)pc));
                 ExitChain();
             });
-            if (store) ExitAfterCodeWrite(pc, retiredBefore);
             return true;
+        }
+
+        private void EmitMultipleMoves(in Assembly.ICacheEntry op, int at)
+        {
+            bool store = op.Index == Assembly.OpIndexes.ASM_STMW;
+            // The GPR bank and RAM use the same host word order. Copy
+            // four registers per move pair, keeping the tail inside the
+            // bank. EDX already holds the address even if LMW replaces RA.
+            for (int register = op.Rd; register < 32; register++)
+            {
+                int offset = at + (register - op.Rd) * 4;
+                if (register <= 28)
+                {
+                    if (store)
+                    {
+                        Bytes(0xf3, 0x0f, 0x6f, 0x41, (byte)(register * 4));
+                        Bytes(0xf3, 0x41, 0x0f, 0x7f); GroupRamOperand(offset);
+                    }
+                    else
+                    {
+                        Bytes(0xf3, 0x41, 0x0f, 0x6f); GroupRamOperand(offset);
+                        Bytes(0xf3, 0x0f, 0x7f, 0x41, (byte)(register * 4));
+                    }
+                    register += 3;
+                    continue;
+                }
+                if (store)
+                {
+                    Bytes(0x8b, 0x41, (byte)(register * 4)); // mov eax,[GPR]
+                    Bytes(0x41, 0x89); GroupRamOperand(offset); // mov [r10+rdx+d],eax
+                }
+                else
+                {
+                    Bytes(0x41, 0x8b); GroupRamOperand(offset); // mov eax,[r10+rdx+d]
+                    Bytes(0x89, 0x41, (byte)(register * 4)); // mov [GPR],eax
+                }
+            }
         }
 
         // The first seven aligned STWs of a GX gather burst are pure writes

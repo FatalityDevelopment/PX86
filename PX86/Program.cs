@@ -14,9 +14,13 @@ internal static class Program
     {
         ProgramFolder.Init();
         if (args.Length != 0 && args[0] == UpdateInstall.Option) return UpdateInstall.Install(args);
+        if (args.Length != 0 && args[0].ToLowerInvariant() is ("-identify" or "--identify")) return Identify(args);
+        if (args.Length != 0 && args[0].ToLowerInvariant() is ("-serial" or "--serial")) return Serial(args);
         const string usage = """
             PX86 [-noui | -ui] [-console <gb|gbc|gba|nes|nds|snes|ps1|ps2|n64|gc|xbox|genesis|saturn|dreamcast>]
                  [-game <path>] [-state <path>] [debugger options]
+            PX86 -identify <path>
+            PX86 -serial [system] <path>
 
             -noui       Keep all PX86 windows hidden; skip the launcher UI.
             -console    Load and initialize only this console.
@@ -25,6 +29,10 @@ internal static class Program
             -render-size <name>        With -noui: the console's Render Size for this run, by its name in the
                         console's settings or the name's first word (UHD, 2x). Default: native.
             -window-size <W>x<H>       With -noui: the hidden window's size. Default: the console's own picture.
+            -identify <path>           Print the system a game is for (ps2, psp, xbox360, ...) and close. The path is
+                        a game file, a folder with a game's files or a disc drive. Exit code 1: unknown.
+            -serial [system] <path>    Print the serial in a game (SLUS-20002, MS-004, T-8109H, ...) and close. The system
+                        is one that -identify prints; without it, -identify finds it. Exit code 1: no serial.
             -help       Show usage without initializing the application.
 
             Environment: PX86_NO_UI, PX86_CONSOLE, PX86_GAME, PX86_STATE.
@@ -670,6 +678,42 @@ internal static class Program
         return result;
     }
 
+
+    private static int Identify(string[] args)
+    {
+        if (args.Length != 2 || !Path.Exists(args[1]) && !args[1].StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine(args.Length != 2 ? "-identify needs one path." : "Not found: " + args[1]);
+            return 2;
+        }
+        MediaSystem? system = MediaIdentifier.Identify(args[1]);
+        Console.WriteLine(system is { } known ? MediaIdentifier.NameOf(known) : "unknown");
+        return system == null ? 1 : 0;
+    }
+
+    private static int Serial(string[] args)
+    {
+        if (args.Length is not (2 or 3) || !Path.Exists(args[^1]) && !args[^1].StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine(args.Length is not (2 or 3) ? "-serial needs a path, or a system and a path." : "Not found: " + args[^1]);
+            return 2;
+        }
+        MediaSystem? system = null;
+        if (args.Length == 2) system = MediaIdentifier.Identify(args[1]);
+        else
+        {
+            foreach (MediaSystem known in Enum.GetValues<MediaSystem>())
+                if (MediaIdentifier.NameOf(known).Equals(args[1], StringComparison.OrdinalIgnoreCase)) system = known;
+            if (system == null)
+            {
+                Console.Error.WriteLine("Not a system: " + args[1]);
+                return 2;
+            }
+        }
+        string? serial = system is { } one ? GameIdentifier.Identify(one, args[^1]) : null;
+        Console.WriteLine(serial ?? "none");
+        return serial == null ? 1 : 0;
+    }
 
     private static (int Width, int Height) WindowSize(string value)
     {

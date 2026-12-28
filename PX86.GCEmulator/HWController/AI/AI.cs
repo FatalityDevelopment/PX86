@@ -49,6 +49,7 @@ namespace PX86.GCEmulator.HWController
             // The GameCube's audio divider is 1124, not the Wii's 1125.
             // 486 MHz / (9 * 1124) gives the actual nominal-48-kHz sample clock.
             ulong period = (control & 2) != 0 ? 10116UL : 15174UL;
+            if (SampleCycles + cycles < period) { SampleCycles += cycles; return 0; }
             ulong samples = cycles / period;
             SampleCycles += cycles % period;
             samples += SampleCycles / period;

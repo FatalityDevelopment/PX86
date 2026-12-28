@@ -1,20 +1,64 @@
+using PX86.GCEmulator.Memory;
+
 namespace PX86.GCEmulator.GX
 {
     public sealed unsafe partial class GCVulkan
     {
         // Shader compilation happens during Vulkan initialization, never during
         // FIFO decoding, draw recording, CPU execution, or GPU submission.
-        private int CompileDrawShader(int stage, bool dualSource, out byte[] spirv)
+        private int CompileDrawShader(int shader, out byte[] spirv)
         {
+            int stage = shader == DrawShaders ? 0 : 1;
+            bool dualSource = shader > DrawShaders;
             string source = stage == 0 ? DrawVertexSource : DrawFragmentSource
+                .Replace("//SHADER_LIMITS", DrawShaderLimits(dualSource ? 0 : shader))
                 .Replace("//STATE_SELECT", subgroupState ? SubgroupStateSelect : SharedStateSelect)
                 .Replace("//STATE_EXTENSION", subgroupState ? SubgroupStateExtension : "")
                 .Replace("//DUAL_SOURCE_OUTPUT", dualSource ? DualSourceOutput : SingleSourceOutput)
                 .Replace("//DUAL_SOURCE_WRITE", dualSource ? DualSourceWrite : "");
-            int result = ShaderCompiler.Compile(source, stage == 0 ? "gc_draw.vert" : dualSource ? "gc_draw_dual.frag" : "gc_draw.frag",
+            int result = ShaderCompiler.Compile(source, stage == 0 ? "gc_draw.vert" : dualSource ? "gc_draw_dual.frag" : $"gc_draw_{shader}.frag",
                 (ShaderKind)stage, true, out spirv, out string error);
             if (result < 0) ErrorContext = "GX shader compilation: " + error;
             return result;
+        }
+
+        // 0: everything, 1: depth only (no fragment shader), then pairs without/with alpha test:
+        // one untextured stage, 1, 2, 3, any number of stages.
+        private const int DrawShaders = 12, DepthOnlyShader = 1, DrawShaderShift = 24;
+        private const ulong DrawShaderBits = 15ul << DrawShaderShift;
+        private int drawShader;
+        private ulong drawShaderPE;
+
+        private static string DrawShaderLimits(int shader)
+        {
+            int group = shader >> 1;
+            string stages = group is 1 or 2 ? "1u" : group == 3 ? "2u" : group == 4 ? "3u" : "0u";
+            return $"const bool PLAIN = {(shader != 0 ? "true" : "false")}, TEXTURED = {(group != 1 ? "true" : "false")}, " +
+                $"TESTED = {(shader == 0 || (shader & 1) != 0 ? "true" : "false")}; const uint STAGES = {stages};";
+        }
+
+        private static int SelectDrawShader()
+        {
+            uint[] bp = RAM.GX_BP_REGS;
+            int tested = AlphaTestPasses(bp[0xF3]) ? 0 : 1;
+            if (tested == 0 && (bp[0x41] & 8) == 0 && ((bp[0x43] & 7) != 1 || (bp[0x41] & 16) == 0)) return DepthOnlyShader;
+            uint stages = ((bp[0] >> 10) & 15) + 1, textured = 0;
+            for (uint stage = 0; stage < stages; stage++)
+            {
+                uint color = bp[0xC0 + stage * 2], alpha = bp[0xC1 + stage * 2];
+                if (bp[0x10 + stage] != 0 || ((color >> 16) & 3) == 3 || ((alpha >> 16) & 3) == 3) return 0;
+                textured |= bp[0x28 + stage / 2] >> (int)((stage & 1) * 12) & 64;
+            }
+            int group = stages == 1 ? textured == 0 ? 1 : 2 : stages == 2 ? 3 : stages == 3 ? 4 : 5;
+            return group * 2 + tested;
+        }
+
+        // Without dynamic blending every blend has its own pipeline: only the general shader then.
+        private int PipelineShader(ulong key, int shader)
+        {
+            if ((key & DualSourceKey) != 0 || (key >> 16 & 3) != 0) return 0;
+            if (shader == DepthOnlyShader) return (key & 0xFFFF) == 0 ? shader : 0;
+            return dynamicBlend && (key & 2) == 0 ? shader : 0;
         }
 
         // Kept in C# so source-only PX86 builds do not need a project-file
@@ -594,8 +638,8 @@ namespace PX86.GCEmulator.GX
         //DUAL_SOURCE_OUTPUT
         layout(location=10) flat in uint stateSlot;
         uint stateBase;
-        
-        
+        //SHADER_LIMITS
+
         // Sampling is selected in the shader. No host-side per-vertex or per-pixel
         // indirect-texture work is performed by CP or Gekko.
         vec4 GXSample(uint map, vec2 uv)
@@ -737,7 +781,7 @@ namespace PX86.GCEmulator.GX
             R2 = tevInitial(initial1.x, initial1.y);
             R3 = tevInitial(initial1.z, initial1.w);
             uint colorDest=0u, alphaDest=0u;
-            uint stages = control.x & 31u;
+            uint stages = STAGES != 0u ? STAGES : control.x & 31u;
             indirectColors = uvec4(0u);
             uint indirectValid = 0u;
             ivec2 previousTexel = ivec2(0);
@@ -750,12 +794,12 @@ namespace PX86.GCEmulator.GX
                 // Every TEV stage begins with its generated texture coordinates in
                 // GX 7-fractional-bit fixed point. Indirect stages can accumulate the
                 // preceding stage's modified coordinates.
-                ivec2 baseTexel = (select & 128u) != 0u ? ivec2(round(GXTexel(select & 7u, source.x) * 128.0)) : ivec2(0);
+                ivec2 baseTexel = TEXTURED && (select & 128u) != 0u ? ivec2(round(GXTexel(select & 7u, source.x) * 128.0)) : ivec2(0);
                 uint indIndex = indCommand & 3u;
                 uint matrixIndex = (indCommand >> 9u) & 3u;
                 uint bumpSelector = (indCommand >> 7u) & 3u;
                 ivec2 offsetTexel = ivec2(0);
-                if ((select & 0x8000000u) != 0u)
+                if (!PLAIN && (select & 0x8000000u) != 0u)
                 {
                     if ((indirectValid & (1u << indIndex)) == 0u)
                     {
@@ -801,8 +845,8 @@ namespace PX86.GCEmulator.GX
                 }
                 uint wrapS = (indCommand >> 13u) & 7u;
                 uint wrapT = (indCommand >> 16u) & 7u;
-                ivec2 wrapped = ivec2(GXWrapCoord(baseTexel.x, wrapS), GXWrapCoord(baseTexel.y, wrapT));
-                if ((indCommand & (1u << 20u)) != 0u) previousTexel += wrapped + offsetTexel;
+                ivec2 wrapped = PLAIN ? baseTexel : ivec2(GXWrapCoord(baseTexel.x, wrapS), GXWrapCoord(baseTexel.y, wrapT));
+                if (!PLAIN && (indCommand & (1u << 20u)) != 0u) previousTexel += wrapped + offsetTexel;
                 else previousTexel = wrapped + offsetTexel;
                 previousTexel = (previousTexel << 8) >> 8;
                 ivec4 ras = raster < 2u ? ivec4(round(clamp(raster==0u ? raster0 : raster1, 0.0, 1.0)*255.0)) :
@@ -814,7 +858,7 @@ namespace PX86.GCEmulator.GX
                 int kalpha = int(source.w)>>16;
         
                 ivec4 textureColor = ivec4(255);
-                if ((select&64u)!=0u)
+                if (TEXTURED && (select&64u)!=0u)
                 {
                     vec2 uv = vec2(previousTexel) / (128.0 * GXSize(source.y));
                     vec4 sampled = GXSample((select>>3)&7u, uv);
@@ -826,7 +870,7 @@ namespace PX86.GCEmulator.GX
                 ivec3 c = tevColorInput((color>>4)&15u, textureColor, ras, kcolor)&255;
                 ivec3 d = tevColorInput(color&15u, textureColor, ras, kcolor);
                 ivec3 rgb;
-                if (((color>>16)&3u) == 3u)
+                if (!PLAIN && ((color>>16)&3u) == 3u)
                 {
                     uint mode = (color>>20)&3u;
                     bool comparisonEqual = (color&0x40000u)!=0u;
@@ -856,7 +900,7 @@ namespace PX86.GCEmulator.GX
                 int ac = tevAlphaInput((alpha>>7)&7u, textureColor, ras, kalpha)&255;
                 int ad = tevAlphaInput((alpha>>4)&7u, textureColor, ras, kalpha);
                 int resultAlpha;
-                if (((alpha>>16)&3u)==3u)
+                if (!PLAIN && ((alpha>>16)&3u)==3u)
                 {
                     uint mode = (alpha>>20)&3u;
                     int av = mode==3u ? aa : a.r + (mode>=1u ? a.g<<8 : 0) + (mode==2u ? a.b<<16 : 0);
@@ -879,7 +923,7 @@ namespace PX86.GCEmulator.GX
                 setRegisterAlpha(alphaDest, (alpha&0x80000u)!=0u ? clamp(resultAlpha,0,255) : clamp(resultAlpha,-1024,1023));
             }
             ivec4 result = ivec4(tevRegister(colorDest).rgb, tevRegister(alphaDest).a)&255;
-            if ((control.x & 0x20000u) != 0u)
+            if (TESTED && (control.x & 0x20000u) != 0u)
             {
                 // A comparison's three bits accept less, equal and greater.
                 uint test = control.y;

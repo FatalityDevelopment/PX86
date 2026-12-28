@@ -1,3 +1,6 @@
+using System.Numerics;
+using System.Runtime.Intrinsics;
+
 namespace PX86.XBOXEmulator.HWController
 {
     public sealed partial class APU
@@ -7,10 +10,10 @@ namespace PX86.XBOXEmulator.HWController
         private readonly uint[] frameVoices = new uint[256];
         private readonly byte[] frameLists = new byte[256];
         private readonly double[] mixBins = new double[32 * 32];
-        private readonly int[] adpcm = new int[64 * 2];
         private readonly uint[] routeBins = new uint[8];
         private readonly double[] routeGain = new double[8];
         private readonly double[] multipassSamples = new double[32];
+        private readonly double[] dryLeft = new double[32], dryRight = new double[32], wetLeft = new double[32], wetRight = new double[32];
         // Two state-variable integrator histories per voice/channel. The
         // digital filter is a floating-point model, not a bit-exact MCPX model.
         private readonly double[] filterI1 = new double[256 * 2], filterI2 = new double[256 * 2];
@@ -51,6 +54,8 @@ namespace PX86.XBOXEmulator.HWController
             }
             return 0;
         }
+        // Buffer page last translated, for the voice frame being mixed.
+        private ulong voicePage = ulong.MaxValue, voicePhysical;
         private int ReadVoiceData(bool stream, ulong address, int bytes, out uint value)
         {
             value = 0;
@@ -58,11 +63,13 @@ namespace PX86.XBOXEmulator.HWController
             // Buffer offsets are virtual to the VP, translated independently at
             // each 4 KiB boundary. No CPU virtual-address translation is involved.
             if (address + (uint)bytes > 0x100000000ul) return -2;
+            if (address >> 12 == voicePage && (address & 4095) + (uint)bytes <= 4096) return ReadRAM(voicePhysical + (address & 4095), bytes, out value);
             for (int i = 0; i < bytes;)
             {
                 ulong linear = address + (uint)i;
                 ulong entry = (ulong)registers[0x2030 / 4] + (linear >> 12) * 8;
                 if (ReadRAM(entry, 4, out uint page) < 0) return -2;
+                if (!PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) { voicePage = linear >> 12; voicePhysical = page & 0xFFFFF000u; }
                 int part = Math.Min(bytes - i, 4096 - (int)(linear & 4095));
                 if (ReadRAM((page & 0xFFFFF000u) + (linear & 4095), part, out uint data) < 0) return -2;
                 value |= data << (i * 8);
@@ -70,39 +77,77 @@ namespace PX86.XBOXEmulator.HWController
             }
             return 0;
         }
-        private int DecodeADPCM(bool stream, ulong address, int channels)
+        // Block each voice decoded last: its bytes, the samples decoded so far and where decoding stands.
+        private readonly byte[] adpcmBlock = new byte[256 * 72];
+        private readonly short[] adpcm = new short[256 * 128];
+        private readonly int[] adpcmChannels = new int[256], adpcmDecoded = new int[256];
+        private readonly int[] adpcmLast = new int[256 * 2], adpcmStepIndex = new int[256 * 2];
+        private static readonly int[] adpcmDelta = BuildADPCMDelta();
+        private static int[] BuildADPCMDelta()
+        {
+            var table = new int[adpcmStep.Length * 8];
+            for (int i = 0; i < table.Length; i++)
+            {
+                int step = adpcmStep[i >> 3];
+                table[i] = step / 8 + ((i & 1) != 0 ? step / 4 : 0) + ((i & 2) != 0 ? step / 2 : 0) + ((i & 4) != 0 ? step : 0);
+            }
+            return table;
+        }
+        private int ReadADPCM(uint voice, bool stream, ulong address, int channels)
         {
             int bytes = channels * 36;
-            for (int i = 0; i < bytes; i += 4)
-            {
-                if (ReadVoiceData(stream, address + (uint)i, 4, out uint word) < 0) return -2;
-                for (int n = 0; n < 4; n++) adpcmBytes[i + n] = (byte)(word >> (n * 8));
-            }
+            if (ReadVoiceData(stream, address, 4, out uint word) < 0) return -2;
+            ulong physical = stream ? address : voicePhysical + (address & 4095);
+            if (!PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive && physical + (uint)bytes <= Memory.RAM.SIZE_RAM &&
+                (stream || address >> 12 == voicePage && (address & 4095) + (uint)bytes <= 4096))
+                ((ReadOnlySpan<byte>)ram.MainRAM.Slice((int)physical, bytes)).CopyTo(adpcmBytes);
+            else
+                for (int i = 0; i < bytes; i += 4)
+                {
+                    if (i != 0 && ReadVoiceData(stream, address + (uint)i, 4, out word) < 0) return -2;
+                    for (int n = 0; n < 4; n++) adpcmBytes[i + n] = (byte)(word >> (n * 8));
+                }
+            Span<byte> block = adpcmBlock.AsSpan((int)voice * 72, bytes);
+            if (adpcmChannels[voice] == channels && block.SequenceEqual(adpcmBytes.AsSpan(0, bytes))) return 0;
+            adpcmBytes.AsSpan(0, bytes).CopyTo(block);
+            adpcmChannels[voice] = channels;
             // Xbox IMA blocks have a four-byte header per channel followed by
             // eight groups of four bytes per channel. The predictor is sample 0.
             for (int ch = 0; ch < channels; ch++)
             {
-                int header = ch * 4;
-                int predictor = (short)(adpcmBytes[header] | adpcmBytes[header + 1] << 8);
-                int index = adpcmBytes[header + 2];
+                int header = ch * 4, slot = (int)voice * 2 + ch;
+                int predictor = (short)(block[header] | block[header + 1] << 8);
                 // The decoder saturates the step index; a block that is not
                 // filled yet (stream data still arriving) must not stop the VP.
-                if (index >= adpcmStep.Length) index = adpcmStep.Length - 1;
-                adpcm[ch] = predictor;
-                for (int n = 0; n < 63; n++)
-                {
-                    int packed = adpcmBytes[4 * channels + (n / 8 * channels + ch) * 4 + (n & 7) / 2];
-                    int code = (packed >> ((n & 1) * 4)) & 15;
-                    int step = adpcmStep[index];
-                    int delta = step / 8 + ((code & 1) != 0 ? step / 4 : 0) + ((code & 2) != 0 ? step / 2 : 0) + ((code & 4) != 0 ? step : 0);
-                    predictor = Math.Clamp(predictor + ((code & 8) != 0 ? -delta : delta), -32768, 32767);
-                    index = Math.Clamp(index + adpcmIndex[code & 7], 0, 88);
-                    adpcm[(n + 1) * channels + ch] = predictor;
-                }
+                adpcmStepIndex[slot] = Math.Min((int)block[header + 2], adpcmStep.Length - 1);
+                adpcmLast[slot] = predictor;
+                adpcm[(int)voice * 128 + ch] = (short)predictor;
             }
+            adpcmDecoded[voice] = 1;
             return 0;
         }
-        private int VoiceSample(bool stream, ulong address, uint position, uint format, ref uint cachedBlock, out double left, out double right)
+        // Decodes the voice's block up to and including the given sample.
+        private void DecodeADPCM(uint voice, int channels, int last)
+        {
+            ReadOnlySpan<byte> data = adpcmBlock.AsSpan((int)voice * 72 + 4 * channels, 32 * channels);
+            Span<short> samples = adpcm.AsSpan((int)voice * 128, 128);
+            int first = adpcmDecoded[voice] - 1;
+            for (int ch = 0; ch < channels; ch++)
+            {
+                int slot = (int)voice * 2 + ch, predictor = adpcmLast[slot], index = adpcmStepIndex[slot];
+                for (int n = first; n < last; n++)
+                {
+                    int code = data[(n / 8 * channels + ch) * 4 + (n & 7) / 2] >> ((n & 1) * 4) & 15;
+                    int delta = adpcmDelta[index * 8 + (code & 7)], sign = -(code >> 3);
+                    predictor = Math.Clamp(predictor + ((delta ^ sign) - sign), -32768, 32767);
+                    index = Math.Clamp(index + adpcmIndex[code & 7], 0, 88);
+                    samples[(n + 1) * channels + ch] = (short)predictor;
+                }
+                adpcmLast[slot] = predictor; adpcmStepIndex[slot] = index;
+            }
+            adpcmDecoded[voice] = last + 1;
+        }
+        private int VoiceSample(uint voice, bool stream, ulong address, uint position, uint format, ref uint cachedBlock, out double left, out double right)
         {
             left = right = 0;
             int channels = (format & 0x08000000) != 0 ? 2 : 1;
@@ -114,10 +159,12 @@ namespace PX86.XBOXEmulator.HWController
                 uint block = position >> 6;
                 if (cachedBlock != block)
                 {
-                    if (DecodeADPCM(stream, address + block * (ulong)(36 * channels), channels) < 0) return -2;
+                    if (ReadADPCM(voice, stream, address + block * (ulong)(36 * channels), channels) < 0) return -2;
                     cachedBlock = block;
                 }
-                int i = (int)(position & 63) * channels;
+                int i = (int)(position & 63);
+                if (i >= adpcmDecoded[voice]) DecodeADPCM(voice, channels, i);
+                i = (int)voice * 128 + i * channels;
                 left = adpcm[i] / 32768.0;
                 right = channels == 2 ? adpcm[i + 1] / 32768.0 : left;
                 return 0;
@@ -191,19 +238,22 @@ namespace PX86.XBOXEmulator.HWController
             for (int v = 0; v < table.Length; v++) table[v] = Math.Pow(10, -(double)v / 1280.0);
             return table;
         }
+        private static ReadOnlySpan<byte> voiceWords => [0, 4, 0x18, 0x20, 0x24, 0x58, 0x5C, 0x7C, 0x34, 8, 12, 16, 20, 0x6C, 0x60, 0x64, 0x68];
         private int VoiceFrame(uint voice, uint list)
         {
             if (VoiceRead(voice, 0x54, out uint state) < 0) return -2;
             if ((state & 0x00200000) == 0 || (state & 0x00040000) != 0 || voiceLocked[voice]) return 0;
-            if (VoiceRead(voice, 0, out uint bins) < 0 || VoiceRead(voice, 4, out uint format) < 0 ||
-                VoiceRead(voice, 0x18, out uint misc) < 0 ||
-                VoiceRead(voice, 0x20, out uint baseAddress) < 0 || VoiceRead(voice, 0x24, out uint loopOffset) < 0 ||
-                VoiceRead(voice, 0x58, out uint current) < 0 || VoiceRead(voice, 0x5C, out uint end) < 0 ||
-                VoiceRead(voice, 0x7C, out uint pitchLink) < 0 || VoiceRead(voice, 0x34, out uint counts) < 0 ||
-                VoiceRead(voice, 8, out uint env0) < 0 || VoiceRead(voice, 12, out uint enva) < 0 ||
-                VoiceRead(voice, 16, out uint env1) < 0 || VoiceRead(voice, 20, out uint envf) < 0 ||
-                VoiceRead(voice, 0x6C, out uint release) < 0 || VoiceRead(voice, 0x60, out uint volA) < 0 ||
-                VoiceRead(voice, 0x64, out uint volB) < 0 || VoiceRead(voice, 0x68, out uint volC) < 0) return -2;
+            // The first read checked the voice number and the alignment.
+            ulong record = (ulong)registers[0x202C / 4] + voice * 128ul;
+            if (record + 128 > Memory.RAM.SIZE_RAM) return -2;
+            ReadOnlySpan<uint> words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(ram.MainRAM.Slice((int)record, 128));
+            if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive)
+                foreach (byte offset in voiceWords) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess((uint)record + offset, 4, false);
+            uint bins = words[0 / 4], format = words[4 / 4], misc = words[0x18 / 4], baseAddress = words[0x20 / 4];
+            uint loopOffset = words[0x24 / 4], current = words[0x58 / 4], end = words[0x5C / 4], pitchLink = words[0x7C / 4];
+            uint counts = words[0x34 / 4], env0 = words[8 / 4], enva = words[12 / 4], env1 = words[16 / 4];
+            uint envf = words[20 / 4], release = words[0x6C / 4], volA = words[0x60 / 4], volB = words[0x64 / 4];
+            uint volC = words[0x68 / 4];
             bool multipass = (format & 0x00200000) != 0;
             bool stereo = (format & 0x08000000) != 0;
             uint filterMode = (misc >> 16) & 3;
@@ -238,6 +288,7 @@ namespace PX86.XBOXEmulator.HWController
             uint pos = current & 0xFFFFFF, ebo = end & 0xFFFFFF, lbo = loopOffset & 0xFFFFFF;
             bool stream = (format & 0x01000000) != 0, loop = (format & 0x02000000) != 0;
             uint cachedBlock = uint.MaxValue;
+            voicePage = ulong.MaxValue;
             ulong address = baseAddress & 0xFFFFFF;
             uint ratio = (uint)Math.Clamp(Math.Round(Math.Pow(2, ((short)(pitchLink >> 16) + (sbyte)(env0 >> 24) * 32 * filterEnvelope) / 4096.0) * 65536), 1, uint.MaxValue);
             uint phase = pitchPhase[voice];
@@ -274,6 +325,7 @@ namespace PX86.XBOXEmulator.HWController
             // The interpolation partner decoded for one output sample is the
             // next one's current sample while the source data stays the same.
             uint memoPos = uint.MaxValue; ulong memoAddress = 0; double memoLeft = 0, memoRight = 0;
+            int mixed = 0;
             for (int sample = 0; sample < 32 && !done; sample++)
             {
                 if (!multipass && stream && !segmentReady)
@@ -313,14 +365,14 @@ namespace PX86.XBOXEmulator.HWController
                 {
                     if (pos > ebo) return -2;
                     if (pos == memoPos && address == memoAddress) { left = memoLeft; right = memoRight; }
-                    else if (VoiceSample(stream, address, pos, format, ref cachedBlock, out left, out right) < 0) return -2;
+                    else if (VoiceSample(voice, stream, address, pos, format, ref cachedBlock, out left, out right) < 0) return -2;
                     // The fractional pitch accumulator previously selected only
                     // the integer sample, producing staircase distortion.
                     // Do not read outside a streaming descriptor or sample range.
                     if (phase != 0 && (pos < ebo || (!stream && loop && lbo <= ebo)))
                     {
                         uint following = pos < ebo ? pos + 1 : lbo;
-                        if (VoiceSample(stream, address, following, format, ref cachedBlock, out double nextLeft, out double nextRight) < 0) return -2;
+                        if (VoiceSample(voice, stream, address, following, format, ref cachedBlock, out double nextLeft, out double nextRight) < 0) return -2;
                         memoPos = following; memoAddress = address; memoLeft = nextLeft; memoRight = nextRight;
                         double fraction = phase / 65536.0;
                         left += (nextLeft - left) * fraction;
@@ -334,17 +386,8 @@ namespace PX86.XBOXEmulator.HWController
                 }
                 double earLeft = left, earRight = right;
                 if (spatial && hrtfHandle != 0xFFFF) HrtfSample(voice, left, right, out earLeft, out earRight);
-                for (int output = 0; output < 8; output++)
-                {
-                    if (routeGain[output] == 0) continue;
-                    // The first four 3D routes are the spatial output, front and
-                    // rear of the left ear, then of the right (HRTF_SUBMIXES names
-                    // front left, rear left, front right, rear right). The other
-                    // programmed sends retain their unfiltered source.
-                    double value = spatial && output < 4 ? (output < 2 ? earLeft : earRight) :
-                        ((output & 1) == 0 ? left : right);
-                    mixBins[routeBins[output] * 32 + sample] += value * routeGain[output];
-                }
+                dryLeft[sample] = left; dryRight[sample] = right; wetLeft[sample] = earLeft; wetRight[sample] = earRight;
+                mixed = sample + 1;
                 // Mix-bin input is already at the VP frame rate; it has no
                 // guest PCM cursor, sample buffer end, or scatter/gather list.
                 if (multipass) continue;
@@ -371,6 +414,21 @@ namespace PX86.XBOXEmulator.HWController
                 }
                 else { pos = ebo; done = true; }
             }
+            for (int output = 0; output < 8; output++)
+            {
+                double level = routeGain[output];
+                if (level == 0) continue;
+                // The first four 3D routes are the spatial output, front and
+                // rear of the left ear, then of the right (HRTF_SUBMIXES names
+                // front left, rear left, front right, rear right). The other
+                // programmed sends retain their unfiltered source.
+                ReadOnlySpan<double> source = (spatial && output < 4 ? (output < 2 ? wetLeft : wetRight) : (output & 1) == 0 ? dryLeft : dryRight).AsSpan(0, mixed);
+                Span<double> bin = mixBins.AsSpan((int)routeBins[output] * 32, mixed);
+                int i = 0;
+                for (; i <= mixed - Vector<double>.Count; i += Vector<double>.Count)
+                    (new Vector<double>(bin.Slice(i)) + new Vector<double>(source.Slice(i)) * level).CopyTo(bin.Slice(i));
+                for (; i < mixed; i++) bin[i] += source[i] * level;
+            }
             pitchPhase[voice] = phase;
             if (VoiceWrite(voice, 0x34, uint.MaxValue, ec | fc << 16) < 0 ||
                 VoiceWrite(voice, 0x58, uint.MaxValue, pos | el << 24) < 0 ||
@@ -378,7 +436,7 @@ namespace PX86.XBOXEmulator.HWController
                 VoiceWrite(voice, 0x54, 0xFF100000, ea << 28 | ef << 24) < 0) return -2;
             return done ? VoiceOff(voice) : 0;
         }
-        private int MixFrame()
+        private unsafe int MixFrame()
         {
             // Resolve the voice lists before advancing any sample positions.
             // An idle-voice trap suspends this frame before DSP submission;
@@ -495,7 +553,25 @@ namespace PX86.XBOXEmulator.HWController
             }
             bool metrics = SystemMetrics.Enabled;
             int nonzero = 0, peak = 0;
-            for (int i = 0; i < mixBins.Length; i++)
+            int first = 0;
+            uint* mix = metrics ? null : gp.DataSpan(0, 0x1400, (uint)mixBins.Length);
+            if (mix != null)
+            {
+                // Adding 1.5 * 2^52 rounds to the nearest whole number, ties to even, and leaves it in the low bits.
+                var scale = Vector128.Create(8388608.0);
+                var bias = Vector128.Create(6755399441055744.0);
+                var least = Vector128.Create(-8388608.0);
+                var most = Vector128.Create(8388607.0);
+                var low = Vector128.Create(0xFFFFFFu);
+                fixed (double* bins = mixBins)
+                    for (; first < mixBins.Length; first += 4)
+                    {
+                        var a = Vector128.Min(Vector128.Max(Vector128.Load(bins + first) * scale, least), most) + bias;
+                        var b = Vector128.Min(Vector128.Max(Vector128.Load(bins + first + 2) * scale, least), most) + bias;
+                        (Vector128.Narrow(Vector128.AsUInt64(a), Vector128.AsUInt64(b)) & low).Store(mix + first);
+                    }
+            }
+            for (int i = first; i < mixBins.Length; i++)
             {
                 double scaled = Math.Round(mixBins[i] * 8388608);
                 int sample = (int)Math.Clamp(scaled, -8388608, 8388607);

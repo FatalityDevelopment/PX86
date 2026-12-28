@@ -1,15 +1,18 @@
 # PX86 {version}
 
-Fourteen consoles in one application, for 64-bit Windows 10 and 11.
+Multiple consoles in one application, for 64-bit Windows 10 and 11.
 
 Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
-- Updates: PX86 now installs updates by itself. See Updates shows what changed, Install Updates downloads and installs the new version and starts PX86 again
-- Fixed: Restart PX86 in System Settings closed PX86 and did not start it again
-- Fixed: showing the game in a connected debugger slowed games down and caused stutter, most of all on laptops and older PCs
-- PlayStation 2: less work for the graphics card and the processor at high render sizes, up to 30% faster in some scenes at 4K
+- Games are recognized by what is in the file, not by its extension, and Add Folder puts each one on its own console
+- Titles and covers are looked up by the serial in the game, now also for Xbox, Super Nintendo and Game Boy Color; the file name is the last resort
+- Adding a folder again adds only the new games and says how many already existed
+- Executable files found in a folder are listed, and only the ones you choose are added
+- When the file of a game is missing, PX86 asks for it before starting: Locate finds it again, and save states, saved data and patches stay with the game
+- Xbox: much less work for the graphics card, most of all at high render sizes, and less work for the processor
+- GameCube: less work for the processor, games run about 3 to 10% faster, and up to 30% less work for the graphics card at high render sizes
 
 The full list is in `ChangeLog.txt`, which comes with PX86, and with every version on [px86.net](https://px86.net/changelog.html).
 

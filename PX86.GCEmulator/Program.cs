@@ -138,7 +138,7 @@ namespace PX86.GCEmulator
             renderer = new GX.GCVulkan(graphics);
             renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
             HWController.HWController.gx = renderer;
-            if (ShaderBuild.Of("GAMECUBE", 13, renderer.Init) >= 0) return true;
+            if (ShaderBuild.Of("GAMECUBE", 14, renderer.Init) >= 0) return true;
             error = "GameCube Vulkan initialization failed: " + renderer.ErrorContext;
             ReleaseRenderer();
             return false;
@@ -273,7 +273,7 @@ namespace PX86.GCEmulator
 
         public bool LoadGame(string file)
         {
-            if (Path.GetExtension(file).Equals(".dol", StringComparison.OrdinalIgnoreCase))
+            if (GameFile.KindOf(file) == GameFileKind.Executable)
                 return LoadFile(file);
             if (!initialized || running)
             {
@@ -533,7 +533,7 @@ namespace PX86.GCEmulator
             running = false;
             // Another disc than the one that was started, or none while Fast Boot needs one.
             string disc = mountedDiscPath.Length == 0 && fastBoot ? gameFile : mountedDiscPath;
-            if (disc.Length != 0 && !Path.GetExtension(gameFile).Equals(".dol", StringComparison.OrdinalIgnoreCase) &&
+            if (disc.Length != 0 && GameFile.KindOf(gameFile) != GameFileKind.Executable &&
                 (disc != gameFile || mountedDiscPath.Length == 0) && !LoadGame(disc))
                 return Processor.HardwareUnavailable;
             return StartConsole(fastBoot);

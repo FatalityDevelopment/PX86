@@ -54,10 +54,11 @@ namespace PX86.XBOXEmulator.HWController
             if (++levelAt == LookAhead) levelAt = 0;
             double framePeak = Math.Max(Math.Abs(gainedLeft), Math.Abs(gainedRight));
             const int ring = LookAhead + 1;
-            while (peakCount != 0 && peakValue[(peakHead + peakCount - 1) % ring] <= framePeak) peakCount--;
-            int tail = (peakHead + peakCount) % ring;
+            while (peakCount != 0 && peakValue[peakHead + peakCount - 1 is int last && last >= ring ? last - ring : last] <= framePeak) peakCount--;
+            int tail = peakHead + peakCount;
+            if (tail >= ring) tail -= ring;
             peakFrame[tail] = levelFrame; peakValue[tail] = framePeak; peakCount++;
-            if (peakFrame[peakHead] <= levelFrame - LookAhead) { peakHead = (peakHead + 1) % ring; peakCount--; }
+            if (peakFrame[peakHead] <= levelFrame - LookAhead) { if (++peakHead == ring) peakHead = 0; peakCount--; }
             levelFrame++;
             double peak = peakValue[peakHead];
             double wantedLimit = peak > LimitCeiling ? LimitCeiling / peak : 1.0;

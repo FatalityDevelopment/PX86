@@ -4,11 +4,11 @@ namespace PX86.XBOXEmulator.HWController
     {
         // PGRAPH MMIO, context cache and indexed internal register storage.
         // The backing state is distinct from PFIFO and PRAMIN.
-        private readonly uint[] graphContext = new uint[0x2000 / 4];
+        private readonly uint[] graphContext = GC.AllocateArray<uint>(0x2000 / 4, pinned: true);
         // Subchannel whose object context is in graphContext 0x14C-0x15C (-1: recopy).
         private int contextSubchannel = -1;
         private readonly uint[] graphTileRDI = new uint[0xB0 / 4];
-        private readonly uint[] graphConstants = new uint[192 * 4];
+        private readonly uint[] graphConstants = GC.AllocateArray<uint>(192 * 4, pinned: true);
         private readonly uint[] graphProgram = new uint[136 * 4];
         private readonly uint[] graphRDI3D = new uint[15];
         private uint graphRDIE0, graphRDIDF;
@@ -32,7 +32,7 @@ namespace PX86.XBOXEmulator.HWController
         private void ResetPGRAPH()
         {
             Array.Clear(graphContext); Array.Clear(graphTileRDI); contextSubchannel = -1;
-            Array.Clear(graphConstants); Array.Clear(graphProgram); Array.Clear(graphRDI3D);
+            Array.Clear(graphConstants); Array.Clear(graphProgram); constantsChanged = programChanged = true; Array.Clear(graphRDI3D);
             graphRDIE0 = graphRDIDF = 0;
             graphFIFO = graphTable = graphPointer = graphPending = graphEnable = 0;
             graphTrapAddress = graphTrapData = 0;
@@ -92,7 +92,7 @@ namespace PX86.XBOXEmulator.HWController
             switch (select)
             {
                 case 0x17 when address / 4 < graphConstants.Length:
-                    graphConstants[(address / 4) ^ 3] = (graphConstants[(address / 4) ^ 3] & ~mask) | value; break;
+                    graphConstants[(address / 4) ^ 3] = (graphConstants[(address / 4) ^ 3] & ~mask) | value; constantsChanged = true; break;
                 case 0xEA when address / 4 < graphTileRDI.Length:
                     graphTileRDI[address / 4] = (graphTileRDI[address / 4] & ~mask) | value; break;
                 case 0x3D when address / 4 < graphRDI3D.Length:
@@ -124,6 +124,7 @@ namespace PX86.XBOXEmulator.HWController
                 ResetKelvinState();
                 if ((user & 1) != 0)
                     for (int i = 0; i < graphConstants.Length; i++) graphConstants[i ^ 3] = pramin[(address + constantOffset) / 4 + i];
+                    constantsChanged = true;
             }
             if ((command & 2) != 0)
             {
@@ -378,13 +379,13 @@ namespace PX86.XBOXEmulator.HWController
                 case >= 0xB00 and < 0xB80:
                     uint programLoad = graphContext[0xFC4 / 4] & 0xFF;
                     if (programLoad >= 136) return -2;
-                    graphProgram[programLoad * 4 + ((method >> 2) & 3)] = data;
+                    graphProgram[programLoad * 4 + ((method >> 2) & 3)] = data; programChanged = true;
                     if ((method & 0xC) == 0xC) graphContext[0xFC4 / 4] = (graphContext[0xFC4 / 4] & ~0xFFu) | (programLoad + 1);
                     return 0;
                 case >= 0xB80 and < 0xC00:
                     uint constantLoad = (graphContext[0xFC4 / 4] >> 8) & 0xFF;
                     if (constantLoad >= 192) return -2;
-                    graphConstants[constantLoad * 4 + ((method >> 2) & 3)] = data;
+                    graphConstants[constantLoad * 4 + ((method >> 2) & 3)] = data; constantsChanged = true;
                     if ((method & 0xC) == 0xC) graphContext[0xFC4 / 4] = (graphContext[0xFC4 / 4] & ~0xFF00u) | ((constantLoad + 1) << 8);
                     return 0;
                 default: return KelvinStateMethod(method, data, channel);

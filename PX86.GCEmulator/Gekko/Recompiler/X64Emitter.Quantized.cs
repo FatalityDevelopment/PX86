@@ -287,6 +287,7 @@ namespace PX86.GCEmulator.Gekko
             uint proven = psqProven | (pairedSectionEnabled ? 0x20000000u : 0);
             if ((hid2 & ~proven) == 0) return;
             LoadSpecialEax(920);
+            eaxSource = -1;
             Bytes(0xf7, 0xd0);                                      // not eax
             Imm(0xa9, unchecked((int)hid2));                        // test eax,mask
             int disabled = Near(0x85);                              // the fault is out of line
@@ -294,6 +295,7 @@ namespace PX86.GCEmulator.Gekko
             psqProven |= hid2;
         }
 
+        private int quantizedHost;
         private bool EmitQuantized(ref Assembly.ICacheEntry op, uint pc, int retiredBefore)
         {
             bool store, indexed, update, one;
@@ -324,6 +326,7 @@ namespace PX86.GCEmulator.Gekko
             // address in EDX and share one quantized transfer.
             bool inRun = fpRunActive;
             splitPairEdge = -1;
+            quantizedHost = -1;
             List<int> genericEdges = ((store ? gqrValue : gqrValue >> 16) & 7) >= 4
                 ? EmitQuantizedIntegerFast(ref op, store, indexed, update, one, gqrIndex, gqrValue, inRun)
                 : EmitQuantizedFloatFast(ref op, store, indexed, update, one, gqrIndex, pc);
@@ -332,15 +335,17 @@ namespace PX86.GCEmulator.Gekko
             int continuation = length;
             ulong metadata = SlowMetadata(pc, retiredBefore, gqrIndex | (one ? 8 : 0), op.Rd, store, update, op.Ra);
             int handler = store ? HandlerQuantizedStore : HandlerQuantizedLoad;
-            DeferStub(genericEdges, () => EmitSlowStub(metadata, continuation, handler));
+            int host = quantizedHost, target = op.Rd;
+            DeferStub(genericEdges, () => EmitSlowStubReload(metadata, continuation, handler, host, target));
             if (splitPairEdge >= 0)
             {
                 Assembly.ICacheEntry pair = op;
                 DeferStub(splitPairEdge, () =>
                 {
                     List<int> slow = EmitQuantizedIntegerFast(ref pair, store, indexed, update, one, gqrIndex, gqrValue, inRun, split: true);
+                    ReloadHostFpr(host, target);
                     int back = LongJump(); Patch(back, continuation);
-                    DeferStub(slow, () => EmitSlowStub(metadata, continuation, handler));
+                    DeferStub(slow, () => EmitSlowStubReload(metadata, continuation, handler, host, target));
                 });
             }
             return true;

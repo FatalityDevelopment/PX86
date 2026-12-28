@@ -244,7 +244,7 @@ namespace PX86.PS2Emulator.HWController
         {
             sheet = null;
             start = 0;
-            if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase))
+            if (GameFile.KindOf(path) == GameFileKind.Cue)
             {
                 sheet = CueSheet.Open(path);
                 CueSheet.Track track = sheet.Tracks[0];

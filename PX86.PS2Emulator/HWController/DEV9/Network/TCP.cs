@@ -468,7 +468,7 @@ namespace PX86.PS2Emulator.HWController
                     socket.Blocking = false;
                     try
                     {
-                        socket.Connect(new IPEndPoint(IPv4.ReadAddress(Key.RemoteIp, Key.RemoteIpOffset), Key.RemotePort));
+                        socket.Connect(new IPEndPoint(IPv4.ReadAddress(Key.RemoteIp, Key.RemoteIpOffset), NetworkSettings.RePort(Key.RemotePort)));
                         CompleteConnect();
                     }
                     catch (SocketException ex) when (SocketUtil.IsConnectPending(ex))

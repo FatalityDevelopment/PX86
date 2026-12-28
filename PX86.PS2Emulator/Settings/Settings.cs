@@ -238,6 +238,8 @@ namespace PX86.Menus.ConsoleSettings
             Section("DEV9");
             Toggle("dev9_network_enabled","Network Adapter");
             Note("Internal DNS is set up for every console in System Settings, under Network.");
+            Button("Network Configuration","Configure",() => OpenNetworkConfigurator(new PX86.PS2Emulator.NetworkCards(Value)),() => !PX86.PS2Emulator.Program.InUse);
+            Note("Close the game to change the network configurations on the memory cards.",() => PX86.PS2Emulator.Program.InUse);
             Choice("dev9_hdd_mode","Hard Drive Mode","Folder Mode",["Folder Mode", "Image Mode"]);
             PathChoice("dev9_hdd_path","Hard Drive","dev9_hdd_mode",defaultFolder: "HardDrives");
             Dropdown("dev9_hdd_size","Hard Drive Size","40 GB",DiskSizes,enabled: () => Is("dev9_hdd_mode","Folder Mode"),width: 80);

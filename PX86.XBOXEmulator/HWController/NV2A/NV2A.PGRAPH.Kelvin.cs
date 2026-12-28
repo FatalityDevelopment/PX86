@@ -13,25 +13,25 @@ namespace PX86.XBOXEmulator.HWController
         private KelvinDMA kelvinVertexA, kelvinVertexB, kelvinReportDMA;
         private readonly uint[] kelvinVertexOffsets = new uint[16];
         private readonly uint[] kelvinVertexFormats = new uint[16];
-        private readonly uint[] kelvinLightA = new uint[26 * 4];
-        private readonly uint[] kelvinLightB = new uint[51 * 4];
-        private readonly uint[] kelvinLightRange = new uint[8];
-        private readonly uint[] kelvinLightHalfVector = new uint[8 * 3];
-        private readonly uint[] kelvinLightDirection = new uint[8 * 3];
-        private readonly uint[] kelvinLightFalloff = new uint[8 * 3];
-        private readonly uint[] kelvinLightSpot = new uint[8 * 4];
-        private readonly uint[] kelvinLightPosition = new uint[8 * 3];
-        private readonly uint[] kelvinLightAttenuation = new uint[8 * 3];
-        private readonly uint[] kelvinTextureMatrixEnable = new uint[4];
-        private readonly uint[] kelvinPointParams = new uint[8];
-        private readonly uint[] kelvinSpecular = new uint[12];
-        private readonly uint[] kelvinTransformInput = new uint[4];
+        private readonly uint[] kelvinLightA = GC.AllocateArray<uint>(26 * 4, pinned: true);
+        private readonly uint[] kelvinLightB = GC.AllocateArray<uint>(51 * 4, pinned: true);
+        private readonly uint[] kelvinLightRange = GC.AllocateArray<uint>(8, pinned: true);
+        private readonly uint[] kelvinLightHalfVector = GC.AllocateArray<uint>(8 * 3, pinned: true);
+        private readonly uint[] kelvinLightDirection = GC.AllocateArray<uint>(8 * 3, pinned: true);
+        private readonly uint[] kelvinLightFalloff = GC.AllocateArray<uint>(8 * 3, pinned: true);
+        private readonly uint[] kelvinLightSpot = GC.AllocateArray<uint>(8 * 4, pinned: true);
+        private readonly uint[] kelvinLightPosition = GC.AllocateArray<uint>(8 * 3, pinned: true);
+        private readonly uint[] kelvinLightAttenuation = GC.AllocateArray<uint>(8 * 3, pinned: true);
+        private readonly uint[] kelvinTextureMatrixEnable = GC.AllocateArray<uint>(4, pinned: true);
+        private readonly uint[] kelvinPointParams = GC.AllocateArray<uint>(8, pinned: true);
+        private readonly uint[] kelvinSpecular = GC.AllocateArray<uint>(12, pinned: true);
+        private readonly uint[] kelvinTransformInput = GC.AllocateArray<uint>(4, pinned: true);
         private bool kelvinProgramWrite, kelvinZPassEnable;
         private uint kelvinPrimitive, kelvinZPassCount;
-        private readonly uint[] kelvinPolygonStipple = new uint[32];
+        private readonly uint[] kelvinPolygonStipple = GC.AllocateArray<uint>(32, pinned: true);
         // Additional vector banks in the Kelvin lighting context.
-        private readonly uint[] kelvinLightContext46 = new uint[3];
-        private readonly uint[] kelvinLightContext49 = new uint[3];
+        private readonly uint[] kelvinLightContext46 = GC.AllocateArray<uint>(3, pinned: true);
+        private readonly uint[] kelvinLightContext49 = GC.AllocateArray<uint>(3, pinned: true);
 
         internal uint KelvinStippleRow(uint row) => kelvinPolygonStipple[row];
         internal uint KelvinLightingContext46(uint component) => kelvinLightContext46[component];
@@ -342,26 +342,26 @@ namespace PX86.XBOXEmulator.HWController
                     graphContext[0x198C / 4] = data & 0x1FF;
                     return 0;
                 case >= 0x440 and < 0x480:
-                    graphConstants[0x4 * 4 + (method - 0x440) / 4] = data;
+                    graphConstants[0x4 * 4 + (method - 0x440) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0x480 and < 0x580:
                     uint matrixWord480 = (method - 0x480) / 4;
-                    graphConstants[0x8 * 4 + (matrixWord480 / 16) * 32 + matrixWord480 % 16] = data;
+                    graphConstants[0x8 * 4 + (matrixWord480 / 16) * 32 + matrixWord480 % 16] = data; constantsChanged = true;
                     return 0;
                 case >= 0x580 and < 0x680:
                     uint matrixWord580 = (method - 0x580) / 4;
-                    graphConstants[0xC * 4 + (matrixWord580 / 16) * 32 + matrixWord580 % 16] = data;
+                    graphConstants[0xC * 4 + (matrixWord580 / 16) * 32 + matrixWord580 % 16] = data; constantsChanged = true;
                     return 0;
                 case >= 0x680 and < 0x6C0:
-                    graphConstants[0x0 * 4 + (method - 0x680) / 4] = data;
+                    graphConstants[0x0 * 4 + (method - 0x680) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0x6C0 and < 0x7C0:
                     uint matrixWord6C0 = (method - 0x6C0) / 4;
-                    graphConstants[0x44 * 4 + (matrixWord6C0 / 16) * 32 + matrixWord6C0 % 16] = data;
+                    graphConstants[0x44 * 4 + (matrixWord6C0 / 16) * 32 + matrixWord6C0 % 16] = data; constantsChanged = true;
                     return 0;
                 case >= 0x840 and < 0x940:
                     uint matrixWord840 = (method - 0x840) / 4;
-                    graphConstants[0x40 * 4 + (matrixWord840 / 16) * 32 + matrixWord840 % 16] = data;
+                    graphConstants[0x40 * 4 + (matrixWord840 / 16) * 32 + matrixWord840 % 16] = data; constantsChanged = true;
                     return 0;
                 case >= 0x9C0 and < 0x9CC:
                     uint fogWord = (method - 0x9C0) / 4;
@@ -372,7 +372,7 @@ namespace PX86.XBOXEmulator.HWController
                     KelvinField(0xFB4, 0x100000, 20, data);
                     return 0;
                 case >= 0x9D0 and < 0x9E0:
-                    graphConstants[0x39 * 4 + (method - 0x9D0) / 4] = data;
+                    graphConstants[0x39 * 4 + (method - 0x9D0) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0x9E0 and < 0x9F8:
                     kelvinSpecular[(method - 0x9E0) / 4] = data;
@@ -388,13 +388,13 @@ namespace PX86.XBOXEmulator.HWController
                     kelvinLightA[0x11 * 4 + (method - 0xA10) / 4] = data;
                     return 0;
                 case >= 0xA20 and < 0xA30:
-                    graphConstants[0x3B * 4 + (method - 0xA20) / 4] = data;
+                    graphConstants[0x3B * 4 + (method - 0xA20) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0xA30 and < 0xA50:
                     kelvinPointParams[(method - 0xA30) / 4] = data;
                     return 0;
                 case >= 0xA50 and < 0xA60:
-                    graphConstants[0x38 * 4 + (method - 0xA50) / 4] = data;
+                    graphConstants[0x38 * 4 + (method - 0xA50) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0xA60 and < 0xA80:
                     graphContext[(0x1880 + method - 0xA60) / 4] = data;
@@ -412,7 +412,7 @@ namespace PX86.XBOXEmulator.HWController
                     graphContext[(0x1870 + method - 0xAE0) / 4] = data;
                     return 0;
                 case >= 0xAF0 and < 0xB00:
-                    graphConstants[0x3A * 4 + (method - 0xAF0) / 4] = data;
+                    graphConstants[0x3A * 4 + (method - 0xAF0) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0xC00 and < 0xE00:
                     uint lightC00 = (method - 0xC00) / 64;

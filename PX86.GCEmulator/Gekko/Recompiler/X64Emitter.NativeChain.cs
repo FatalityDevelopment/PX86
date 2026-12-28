@@ -22,6 +22,33 @@ namespace PX86.GCEmulator.Gekko
         private void StoreChainInt(int offset, int value) { Bytes(0xC7, 0x83); Dword(offset); Dword(value); }
         private void StoreChainByte(int offset, byte value) { Bytes(0xC6, 0x83); Dword(offset); Byte(value); }
 
+        private const int ChainXmmOffset = 0x30, ChainFrameBytes = ChainXmmOffset + HostFprs * 16 + 8;
+        internal int ChainPrologueBytes { get; private set; }
+        private void MoveChainXmm(int index, bool store)
+        {
+            // movaps [rsp+disp32],xmm / movaps xmm,[rsp+disp32]: always 9 bytes with a REX prefix
+            int xmm = FirstHostFpr + index;
+            Bytes(xmm >= 8 ? (byte)0x44 : (byte)0x40, 0x0f, store ? (byte)0x29 : (byte)0x28, (byte)(0x84 | (xmm & 7) << 3), 0x24);
+            Dword(ChainXmmOffset + index * 16);
+        }
+        // Windows unwind information of exactly the prologue above.
+        internal static byte[] ChainUnwind(int prologueBytes)
+        {
+            List<byte> codes = new();
+            void Code(int offset, int operation) { codes.Add((byte)offset); codes.Add((byte)operation); }
+            void Slot(int value) { codes.Add((byte)value); codes.Add((byte)(value >> 8)); }
+            for (int i = HostFprs - 1; i >= 0; i--)
+            {
+                Code(prologueBytes - (HostFprs - 1 - i) * 9, (FirstHostFpr + i) << 4 | 8);   // XMM saved at
+                Slot((ChainXmmOffset + i * 16) / 16);
+            }
+            Code(prologueBytes - HostFprs * 9, 1);                                             // stack space
+            Slot(ChainFrameBytes / 8);
+            ReadOnlySpan<byte> pushes = [12, 0x70, 11, 0x60, 10, 0x50, 9, 0xF0, 7, 0xE0, 5, 0xD0, 3, 0xC0, 1, 0x30];
+            foreach (byte value in pushes) codes.Add(value);
+            return [1, (byte)prologueBytes, (byte)(codes.Count / 2), 0, .. codes];
+        }
+
         internal byte[] EmitRunX86Chain(Gekko cpu, out int linkOffset, out int resolveOffset)
         {
             // One native frame for the entire Gekko execution slice. R13/R14
@@ -33,7 +60,9 @@ namespace PX86.GCEmulator.Gekko
             // RBP holds a block's cached guest GPR (loaded by each head).
             // All are preserved by Win64 callbacks; no per-op helper is needed.
             Bytes(0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-                  0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28);
+                  0x55, 0x56, 0x57, 0x48, 0x81, 0xEC); Dword(ChainFrameBytes);
+            for (int i = 0; i < HostFprs; i++) MoveChainXmm(i, store: true);
+            ChainPrologueBytes = length;
             MovRbxImmediate((long)cpu.runState);
             // Host MXCSR and the guest FP-run MXCSR for this slice.
             EmitChainFpEntry();
@@ -332,6 +361,11 @@ namespace PX86.GCEmulator.Gekko
             Bytes(0xFF, 0xD0);
             ReadChainEax(JITx86_Gekko.PCOffset);
             WriteChainEax(JITx86_Gekko.Layout.BaseAddress);
+            // The next slice starts with this PC's cache entry.
+            Bytes(0x2B, 0x83); Dword(JITx86_Gekko.JitVirtualBaseOffset);
+            Bytes(0xC1, 0xE0, JITx86_Gekko.JitEntryShift - 2);
+            Bytes(0x48, 0x03, 0x83); Dword(JITx86_Gekko.JitInstructionCacheOffset);
+            Bytes(0x0F, 0x18, 0x08);                                 // prefetcht0 [rax]
             StoreChainInt(JITx86_Gekko.Layout.GlobalIndex, 0);
             StoreChainByte(JITx86_Gekko.Layout.MappingValid, 0);
             Bytes(0x48, 0x63, 0x83); Dword(JITx86_Gekko.ErrorOffset);
@@ -343,7 +377,9 @@ namespace PX86.GCEmulator.Gekko
             ReadChainRax(JITx86_Gekko.Layout.Cycles);
             Bytes(0x48, 0x2B, 0x83); Dword(JITx86_Gekko.SliceStartOffset);
             Patch(failed, length);
-            Bytes(0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0x5D, 0x41, 0x5F,
+            for (int i = 0; i < HostFprs; i++) MoveChainXmm(i, store: false);
+            Bytes(0x48, 0x81, 0xC4); Dword(ChainFrameBytes);
+            Bytes(0x5F, 0x5E, 0x5D, 0x41, 0x5F,
                   0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);
             return Code.ToArray();
         }

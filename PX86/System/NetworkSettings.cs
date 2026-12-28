@@ -14,6 +14,19 @@ namespace PX86
         private static readonly string FilePath = Path.Combine(AppContext.BaseDirectory, "Devices", "Network", "NetOverride.cfg");
         private static readonly string[] AddressKeys = ["ps2_ip", "sub_mask", "gateway"];
 
+        internal const string DnsPortKey = "network_dns_port", DnsPortEnabledKey = "network_dns_port_enabled";
+        private const int StandardDnsPort = 53;
+        private static volatile int dnsPort = SavedDnsPort();
+
+        // Where the consoles' DNS requests go: port 53, or the one of DNS Re-Port.
+        public static int DnsPort => dnsPort;
+        public static ushort RePort(ushort port) => port == StandardDnsPort ? (ushort)dnsPort : port;
+
+        internal static void LoadOptions() => dnsPort = SavedDnsPort();
+
+        private static int SavedDnsPort() => Settings.GetString(DnsPortEnabledKey) == "1" &&
+            ushort.TryParse(Settings.GetString(DnsPortKey), out ushort port) && port != 0 ? port : StandardDnsPort;
+
         public readonly struct AddressOverride
         {
             public readonly string Address;

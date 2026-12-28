@@ -49,6 +49,7 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0xf3, 0x41, 0x0f, 0x7e, 0x04, 0x12); // movq xmm0,[RAM]
                     EmitWidenPair();
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr); // movupd [FPR],xmm0
+                    quantizedHost = KeepFpr(0, op.Rd, pair: true);
                 }
                 else
                 {
@@ -59,6 +60,7 @@ namespace PX86.GCEmulator.Gekko
                     // separate ps0/ps1 stores stall the wider host load.
                     Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr); // movupd [FPR],xmm0
+                    quantizedHost = KeepFpr(0, op.Rd, pair: true);
                 }
             }
             else
@@ -99,7 +101,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x66, 0x0f, 0x6f, 0xd1);
                 return;
             }
-            Bytes(0xf3, 0x0f, 0x6f, 0x81); Dword(fpr);         // movdqu xmm0,[FPR]: x0,x1
+            LoadFprPair(0, (fpr - 128) >> 4);                  // x0,x1
             EmitPairedSingleBits();
         }
         private void EmitPairedSingleBits()
@@ -269,8 +271,7 @@ namespace PX86.GCEmulator.Gekko
             bool flagCompare = runFlags && !precheck && System.Runtime.Intrinsics.X86.Sse41.IsSupported;
             if (precheck)
             {
-                if (!one) { Bytes(0x66, 0x0f, 0x10, 0x81); Dword(fpr); } // movupd xmm0,[FPR]
-                else { Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(fpr); }      // movsd xmm0,[FPR.ps0]
+                if (!one) LoadFprPair(0, op.Rd); else EmitFprXmm(0, op.Rd);
                 Bytes(0x66, 0x0f, 0x28, 0xc8);                       // movapd xmm1,xmm0
                 Bytes(0x66, 0x0f, 0x54, 0x0d); RipConstant(QuantAbsConstant);          // andpd xmm1,|.|
                 if (scale >= 0)
@@ -323,6 +324,7 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0xf3, 0x0f, 0xe6, 0xc0);                   // cvtdq2pd xmm0,xmm0
                     if (scale != 0) { Bytes(0x66, 0x0f, 0x59, 0x05); RipConstant(QuantScaleConstant(-scale)); } // mulpd
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);       // movupd [FPR],xmm0
+                    quantizedHost = KeepFpr(0, op.Rd, pair: true);
                 }
                 else
                 {
@@ -334,6 +336,7 @@ namespace PX86.GCEmulator.Gekko
                     // Integer-typed W loads have the same complete-FPR result.
                     Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
                     Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);       // movupd [FPR],xmm0
+                    quantizedHost = KeepFpr(0, op.Rd, pair: true);
                 }
             }
             else
@@ -347,8 +350,7 @@ namespace PX86.GCEmulator.Gekko
                 else if (runFlags && !precheck) StmxcsrRbx(MxcsrSavedOffset);
                 if (!precheck)
                 {
-                    if (!one) { Bytes(0x66, 0x0f, 0x10, 0x81); Dword(fpr); } // movupd xmm0,[FPR]
-                    else { Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(fpr); }      // movsd xmm0,[FPR.ps0]
+                    if (!one) LoadFprPair(0, op.Rd); else EmitFprXmm(0, op.Rd);
                 }
                 if (scale != 0) { Bytes(0x66, 0x0f, 0x59, 0x05); RipConstant(QuantScaleConstant(scale)); } // mulpd
                 Bytes(0x66, 0x0f, 0x5f, 0x05); RipConstant(QuantMinConstant(type)); // maxpd: NaN -> min

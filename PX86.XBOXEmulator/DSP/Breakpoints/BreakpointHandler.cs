@@ -24,7 +24,8 @@ namespace PX86.XBOXEmulator.DSP
         internal BreakpointEntry* BreakpointResume;
         // Requests from other threads; the emulation thread applies them (it owns the traces).
         private readonly ConcurrentQueue<(int Index, byte Type, byte Flags)> breakpointRequests = new();
-        internal bool BreakpointRequestsPending => !breakpointRequests.IsEmpty || Tracing != traceWanted;
+        private volatile int breakpointRequestCount;
+        internal bool BreakpointRequestsPending => breakpointRequestCount != 0 || Tracing != traceWanted;
 
         internal BreakpointEntry* BreakpointAt(uint word) => word < (uint)p.Length ? Breakpoints + word : null;
 
@@ -180,6 +181,7 @@ namespace PX86.XBOXEmulator.DSP
         {
             if (word >= (uint)p.Length) return false;
             breakpointRequests.Enqueue(((int)word, breakType, breakFlags));
+            Interlocked.Increment(ref breakpointRequestCount);
             return true;
         }
 
@@ -189,6 +191,7 @@ namespace PX86.XBOXEmulator.DSP
             if (Tracing != traceWanted) ApplyTrace();
             while (breakpointRequests.TryDequeue(out var request))
             {
+                Interlocked.Decrement(ref breakpointRequestCount);
                 BreakpointEntry* breakpoint = Breakpoints + request.Index;
                 BreakpointCount += (request.Type != 0 ? 1 : 0) - (breakpoint->OpType != 0 ? 1 : 0);
                 breakpoint->OpType = request.Type;
@@ -205,7 +208,7 @@ namespace PX86.XBOXEmulator.DSP
         {
             BreakpointCount = Tracing ? TraceBias : 0;
             BreakpointResume = null;
-            breakpointRequests.Clear();
+            while (breakpointRequests.TryDequeue(out _)) Interlocked.Decrement(ref breakpointRequestCount);
         }
     }
 }

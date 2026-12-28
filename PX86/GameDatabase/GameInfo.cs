@@ -1,7 +1,6 @@
 namespace PX86.GameDatabase
 {
-    // A resolved media file. A null console is reserved for executables whose
-    // target system cannot be determined from the file alone.
+    // A resolved media file.
     public sealed class GameInfo
     {
         public byte? ConsoleType { get; init; }

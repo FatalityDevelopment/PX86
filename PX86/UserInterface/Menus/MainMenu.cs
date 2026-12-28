@@ -124,6 +124,8 @@ namespace PX86.Menus
         private int importedGameCount;
         private int importedArtworkCount;
         private int skippedGameCount;
+        private int existingGameCount;
+        private int pickedGameCount;
         private Task<bool>? savingLibrary;
         private string savingLibraryPath = string.Empty;
         private string saveSuccess = string.Empty;
@@ -219,11 +221,30 @@ namespace PX86.Menus
         private readonly ConcurrentDictionary<Consoles, bool> manuallyInsertedDiscs = new();
         private Consoles? pendingManualInsert;
         private string lastDiscPath = string.Empty;
-        private enum DiscConfirmation { None, FastBoot, FullBoot, BootBios }
+        private enum DiscConfirmation { None, FastBoot, FullBoot, BootBios, MissingFile, Notice, AddPrograms }
         private DiscConfirmation discConfirmation;
         private string requestedDiscPath = string.Empty;
         private string requestedDiscTitle = string.Empty;
         private int discDialogHover;
+        private string noticeTitle = string.Empty;
+        private string noticeText = string.Empty;
+        // Does what needed the missing file, with the one that was located.
+        private Action<string>? missingFileFound;
+
+        private (UIRect Bounds, string Caption, int Choice)[] DiscDialogButtons => discConfirmation switch
+        {
+            DiscConfirmation.Notice => [(DiscNoBounds, "OK", 1)],
+            DiscConfirmation.MissingFile => [(new UIRect(224, 270, 83, 32), "Locate", 1), (new UIRect(332, 270, 83, 32), "Cancel", 3)],
+            DiscConfirmation.AddPrograms => [(new UIRect(224, 350, 83, 32), "Add", 1), (new UIRect(332, 350, 83, 32), "Cancel", 3)],
+            _ => [(DiscYesBounds, "Yes", 1), (DiscNoBounds, "No", 2), (DiscCancelBounds, "Cancel", 3)]
+        };
+
+        private int DiscDialogChoiceAt(UIRenderContext canvas, int x, int y)
+        {
+            foreach (var button in DiscDialogButtons)
+                if (canvas.HitTest(button.Bounds, x, y)) return button.Choice;
+            return 0;
+        }
         private readonly Queue<(string Command, string File, string Title)> discCommands = new();
         private bool discSequenceActive;
         private Consoles discSequenceConsole;
@@ -521,11 +542,13 @@ namespace PX86.Menus
                 UpdateButtons();
             }
 
-            if (chosenGamesWait && CanImportGames())
+            if (chosenGames.Count + chosenPrograms.Count != 0 && CanImportGames())
             {
-                chosenGamesWait = false;
-                string[] paths = chosenGames.Keys.ToArray();
-                BeginGameImport(() => paths, $"Identifying games (0/{paths.Length})");
+                HashSet<string> ask = new(chosenPrograms.Except(chosenGames, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+                string[] paths = [.. chosenGames, .. ask];
+                chosenGames.Clear();
+                chosenPrograms.Clear();
+                BeginGameImport(() => GameDB.WithoutTracks(paths), $"Identifying games (0/{paths.Length})", true, ask.Contains);
             }
 
             if (importingGame?.IsCompleted == true)
@@ -534,19 +557,14 @@ namespace PX86.Menus
                 importingGame = null;
                 if (completed.IsCompletedSuccessfully)
                 {
-                    byte activeType = consoles[selectedConsole].ConsoleType;
-                    completed.Result.Sort((a, b) =>
-                    {
-                        int left = ImportConsole(a) is { } first && first != activeType ? first : -1;
-                        int right = ImportConsole(b) is { } second && second != activeType ? second : -1;
-                        return left.CompareTo(right);
-                    });
-                    foreach (GameInfo game in completed.Result)
-                        pendingImports.Enqueue(game);
+                    skippedGameCount = Math.Max(0, pickedGameCount - existingGameCount - completed.Result.Count);
+                    HoldPrograms(completed.Result);
+                    QueueImports(completed.Result);
                     if (pendingImports.Count == 0)
                     {
-                        status = "No supported games found.";
+                        status = programs.Length != 0 ? string.Empty : existingGameCount == 0 ? "No supported games found." : "No new games found.";
                         importActive = false;
+                        ShowImportedGames();
                     }
                 }
                 else
@@ -564,9 +582,10 @@ namespace PX86.Menus
                 savingLibrary == null)
             {
                 importActive = false;
-                importCompletedSeconds = 1.0;
+                importCompletedSeconds = existingGameCount == 0 && programs.Length == 0 ? 1.0 : 0;
                 Volatile.Write(ref importPercent, 100);
                 Volatile.Write(ref importStage, "Import complete");
+                ShowImportedGames();
             }
             else if (!importActive && importCompletedSeconds > 0)
             {
@@ -784,24 +803,86 @@ namespace PX86.Menus
 
         private void DrawDiscConfirmation(UIRenderContext canvas)
         {
+            if (discConfirmation == DiscConfirmation.AddPrograms)
+            {
+                DrawPrograms(canvas);
+                return;
+            }
             canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 125);
             canvas.BlurBackdrop(DiscDialogBounds);
             canvas.Tint(DiscDialogBounds, Background, 210);
             canvas.Tint(new UIRect(105, 145, 430, 38), SelectedPanel, 48);
             canvas.DrawLine(116, 189, 524, 189, Divider);
-            canvas.DrawText("DISC IN TRAY", new UIRect(132, 151, 376, 30), 16, true, MainText);
-            string message = discConfirmation == DiscConfirmation.BootBios
+            canvas.DrawText(discConfirmation switch { DiscConfirmation.MissingFile => "MISSING FILE", DiscConfirmation.Notice => noticeTitle, _ => "DISC IN TRAY" }, new UIRect(132, 151, 376, 30), 16, true, MainText);
+            string message = discConfirmation == DiscConfirmation.Notice ? noticeText
+                : discConfirmation == DiscConfirmation.MissingFile ? $"The file of '{requestedDiscTitle}' is missing:\n{requestedDiscPath}"
+                : discConfirmation == DiscConfirmation.BootBios
                 ? "A game disc is currently inserted, do you wish to eject first to start the BIOS?"
                 : $"Selected disc for {(discConfirmation == DiscConfirmation.FastBoot ? "Fast" : "Full")} boot is not the same inserted disc. Do you wish to swap discs?";
             canvas.DrawParagraph(message, new UIRect(126, 202, 389, 57), 13, MainText);
-            UIRect[] buttons = [DiscYesBounds, DiscNoBounds, DiscCancelBounds];
-            string[] captions = ["Yes", "No", "Cancel"];
-            for (int index = 0; index < buttons.Length; index++)
+            foreach (var (bounds, caption, choice) in DiscDialogButtons)
             {
-                bool hovered = discDialogHover == index + 1;
-                if (hovered) canvas.Tint(buttons[index], Accent, 85);
-                canvas.DrawText(captions[index], buttons[index], 14, hovered, hovered ? MainText : SecondaryText);
+                bool hovered = discDialogHover == choice;
+                if (hovered) canvas.Tint(bounds, Accent, 85);
+                canvas.DrawText(caption, bounds, 14, hovered, hovered ? MainText : SecondaryText);
             }
+        }
+
+        private void ShowNotice(string title, string text)
+        {
+            noticeTitle = title;
+            noticeText = text;
+            OpenDiscConfirmation(DiscConfirmation.Notice);
+        }
+
+        internal static string AddedText(int added, int existing) =>
+            $"{added} {(added == 1 ? "game" : "games")} added, {existing} already existed.";
+
+        // Asks for the file of a game that is gone. False: it is there.
+        private bool FileMissing(string path, string title, Action<string> found)
+        {
+            if (path.Length == 0 || Path.Exists(path)) return false;
+            missingFileFound = found;
+            OpenDiscConfirmation(DiscConfirmation.MissingFile, path, title);
+            return true;
+        }
+
+        private void LocateMissingFile(string missing)
+        {
+            Action<string>? found = missingFileFound;
+            missingFileFound = null;
+            var console = consoles[selectedConsole];
+            if (PX86.UserInterface.PickMovedFile(console, missing) is { } file) UseMovedFile(missing, file, found);
+        }
+
+        private void UseMovedFile(string missing, string file, Action<string>? found)
+        {
+            const string Title = "MISSING FILE";
+            var console = consoles[selectedConsole];
+            int index = Array.FindIndex(gameLibrary.Games, game => string.Equals(game.FilePath, missing, StringComparison.OrdinalIgnoreCase));
+            GameInfo? game = GameDB.IdentifyGameFile(file);
+            if (game?.ConsoleType != console.ConsoleType || index >= 0 && game.MediaType != gameLibrary.Games[index].MediaType)
+            {
+                ShowNotice(Title, $"'{Path.GetFileName(file)}' is not a {console.Name} game that can take its place.");
+                return;
+            }
+            if (index >= 0)
+            {
+                if (!gameLibrary.MoveGame(console.Name, missing, file))
+                {
+                    ShowNotice(Title, $"'{Path.GetFileName(file)}' is already in the library as another game.");
+                    return;
+                }
+                SortLibraryEntries();
+                SelectionChanged();
+                selectedGame = Math.Max(0, Array.FindIndex(games, entry => string.Equals(entry.FilePath, file, StringComparison.OrdinalIgnoreCase)));
+                displayedGame = detailedScrollTarget = selectedGame;
+                gameOffset = Math.Clamp(selectedGame - visibleListRows / 2, 0, Math.Max(0, games.Length - visibleListRows));
+                quickGameKey = string.Empty;
+                SaveMenuSettings();
+                SaveGameLibrary("Game file located.", "Game file located, but saving the library failed.");
+            }
+            found?.Invoke(file);
         }
 
         private void OpenDiscConfirmation(DiscConfirmation confirmation, string path = "", string title = "")
@@ -818,6 +899,21 @@ namespace PX86.Menus
             DiscConfirmation confirmation = discConfirmation;
             discConfirmation = DiscConfirmation.None;
             discDialogHover = 0;
+            if (confirmation is DiscConfirmation.Notice or DiscConfirmation.AddPrograms)
+            {
+                if (confirmation == DiscConfirmation.AddPrograms) ClosePrograms(choice == 1);
+                UpdateButtons();
+                return;
+            }
+            if (confirmation == DiscConfirmation.MissingFile)
+            {
+                string missing = requestedDiscPath;
+                requestedDiscPath = requestedDiscTitle = string.Empty;
+                if (choice == 1) LocateMissingFile(missing);
+                else missingFileFound = null;
+                UpdateButtons();
+                return;
+            }
             if (choice == 1)
             {
                 if (confirmation == DiscConfirmation.BootBios)
@@ -863,6 +959,10 @@ namespace PX86.Menus
         private void BeginDiscSequence(params (string Command, string File, string Title)[] commands)
         {
             if (discSequenceActive) return;
+            // Before the first step: it may eject another disc.
+            foreach (var step in commands)
+                if (FileMissing(step.File, step.Title, found => BeginDiscSequence(Array.ConvertAll(commands,
+                        command => command.File == step.File ? (command.Command, found, command.Title) : command)))) return;
             discCommands.Clear();
             discSequenceConsole = (Consoles)consoles[selectedConsole].ConsoleType;
             foreach (var command in commands)
@@ -957,16 +1057,21 @@ namespace PX86.Menus
 
         private static void DrawSettingsCheckbox(UIRenderContext canvas, UIRect bounds, bool checkedValue, string caption, bool available = true)
         {
-            UIRect square = new(bounds.X + 2, bounds.Y + 5, 16, 16);
-            uint border = canvas.NeutralColors ? (available ? 0x00D8D8D8u : 0x00777777u) : (available ? 0x00D7BFA6u : 0x0075685Eu);
-            canvas.Fill(square, canvas.NeutralColors ? 0x00242424u : (available ? 0x002B211Bu : 0x003B3530u));
-            canvas.DrawLine(square.X, square.Y, square.X + 15, square.Y, border);
-            canvas.DrawLine(square.X, square.Y + 15, square.X + 15, square.Y + 15, border);
-            canvas.DrawLine(square.X, square.Y, square.X, square.Y + 15, border);
-            canvas.DrawLine(square.X + 15, square.Y, square.X + 15, square.Y + 15, border);
-            if (available && checkedValue) canvas.DrawText("✓", square, 13, true, MainText);
+            DrawCheckSquare(canvas, new UIRect(bounds.X + 2, bounds.Y + 5, 16, 16), checkedValue, available);
             if (caption.Length > 0)
                 canvas.DrawText(caption, new UIRect(bounds.X + 24, bounds.Y, bounds.Width - 24, bounds.Height), 12, false, available ? MainText : MutedText, true);
+        }
+
+        private static void DrawCheckSquare(UIRenderContext canvas, UIRect square, bool checkedValue, bool available = true)
+        {
+            float edge = square.Width - 1;
+            uint border = canvas.NeutralColors ? (available ? 0x00D8D8D8u : 0x00777777u) : (available ? 0x00D7BFA6u : 0x0075685Eu);
+            canvas.Fill(square, canvas.NeutralColors ? 0x00242424u : (available ? 0x002B211Bu : 0x003B3530u));
+            canvas.DrawLine(square.X, square.Y, square.X + edge, square.Y, border);
+            canvas.DrawLine(square.X, square.Y + edge, square.X + edge, square.Y + edge, border);
+            canvas.DrawLine(square.X, square.Y, square.X, square.Y + edge, border);
+            canvas.DrawLine(square.X + edge, square.Y, square.X + edge, square.Y + edge, border);
+            if (available && checkedValue) canvas.DrawText("✓", square, square.Width < 16 ? 10 : 13, true, MainText);
         }
 
         // Keep the tiny selection mark in the unused margin, without obscuring artwork.
@@ -1822,9 +1927,7 @@ namespace PX86.Menus
 
             if (discConfirmation != DiscConfirmation.None)
             {
-                if (canvas.HitTest(DiscYesBounds, x, y)) CompleteDiscConfirmation(1);
-                else if (canvas.HitTest(DiscNoBounds, x, y)) CompleteDiscConfirmation(2);
-                else if (canvas.HitTest(DiscCancelBounds, x, y)) CompleteDiscConfirmation(3);
+                if (DiscDialogChoiceAt(canvas, x, y) is > 0 and int choice) CompleteDiscConfirmation(choice);
                 return true;
             }
             if (pendingDeleteIndex >= 0)
@@ -2031,6 +2134,11 @@ namespace PX86.Menus
         public override bool OnPointerMove(UIRenderContext canvas, int x, int y)
         {
             if (settingsTransition > 0 && settingsTransition < 1) return false;
+            if (draggingProgramScrollbar)
+            {
+                ScrollProgramsTo(canvas, y);
+                return true;
+            }
             if (editingPatches) return PatchPointerMove(canvas, x, y);
             if (editingGameSettings) return false;
             if (pendingDeleteIndex >= 0 || importingGame != null) return false;
@@ -2073,9 +2181,7 @@ namespace PX86.Menus
         {
             if (discConfirmation != DiscConfirmation.None)
             {
-                int hover = canvas.HitTest(DiscYesBounds, x, y) ? 1 :
-                    canvas.HitTest(DiscNoBounds, x, y) ? 2 :
-                    canvas.HitTest(DiscCancelBounds, x, y) ? 3 : 0;
+                int hover = DiscDialogChoiceAt(canvas, x, y);
                 if (discDialogHover == hover) return false;
                 discDialogHover = hover;
                 return true;
@@ -2150,6 +2256,11 @@ namespace PX86.Menus
         public override bool OnPointerUp(UIRenderContext canvas, int x, int y)
         {
             EndPatchDrag();
+            if (draggingProgramScrollbar)
+            {
+                draggingProgramScrollbar = false;
+                return true;
+            }
             if (settingsTransition > 0 && settingsTransition < 1) return true;
             if (editingGameSettings) return true;
             if (importingGame != null) return true;
@@ -2278,6 +2389,11 @@ namespace PX86.Menus
 
         public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps)
         {
+            if (discConfirmation != DiscConfirmation.None)
+            {
+                if (discConfirmation == DiscConfirmation.AddPrograms) ScrollPrograms(-steps * 3);
+                return true;
+            }
             if (quickSlotsOpen && (canvas.HitTest(QuickSlotDropdownBounds(), x, y) ||
                 canvas.HitTest(quickSlotSelector.Bounds, x, y)))
             {
@@ -2616,9 +2732,8 @@ namespace PX86.Menus
                 searchFocused = searchSelectAll = false;
             if (discConfirmation != DiscConfirmation.None)
             {
-                if (canvas.HitTest(DiscYesBounds, x, y)) CompleteDiscConfirmation(1);
-                else if (canvas.HitTest(DiscNoBounds, x, y)) CompleteDiscConfirmation(2);
-                else if (canvas.HitTest(DiscCancelBounds, x, y)) CompleteDiscConfirmation(3);
+                if (DiscDialogChoiceAt(canvas, x, y) is > 0 and int choice) CompleteDiscConfirmation(choice);
+                else if (discConfirmation == DiscConfirmation.AddPrograms) PressPrograms(canvas, x, y);
                 return true;
             }
             if (pendingDeleteIndex >= 0)
@@ -2652,8 +2767,8 @@ namespace PX86.Menus
 
         public override bool IsOverlayInteractiveAt(UIRenderContext canvas, int x, int y)
             => discConfirmation != DiscConfirmation.None &&
-                (canvas.HitTest(DiscYesBounds, x, y) || canvas.HitTest(DiscNoBounds, x, y) ||
-                 canvas.HitTest(DiscCancelBounds, x, y)) ||
+                DiscDialogChoiceAt(canvas, x, y) != 0 ||
+                discConfirmation == DiscConfirmation.AddPrograms && (canvas.HitTest(ProgramAllBounds, x, y) || canvas.HitTest(ProgramListBounds, x, y) || canvas.HitTest(ProgramScrollBounds, x, y)) ||
                 quickSlotsOpen && canvas.HitTest(QuickSlotDropdownBounds(), x, y);
 
         private void UpdateButtons(bool refreshCheckedArtwork = true)
@@ -2831,7 +2946,7 @@ namespace PX86.Menus
             if (!CanImportGames()) return;
             searchFocused = false;
             string[] paths = PX86.UserInterface.PickLibraryFiles(consoles[selectedConsole]);
-            if (paths.Length != 0) BeginGameImport(() => paths, $"Identifying games (0/{paths.Length})");
+            if (paths.Length != 0) BeginGameImport(() => GameDB.WithoutTracks(paths), $"Identifying games (0/{paths.Length})", true);
         }
 
         // Every game in a folder and its subfolders. Each goes to its own console, as with files.
@@ -2840,47 +2955,70 @@ namespace PX86.Menus
             if (!CanImportGames()) return;
             searchFocused = false;
             if (PX86.UserInterface.PickSettingsFolder("a folder with games") is not { } folder) return;
-            byte chosen = consoles[selectedConsole].ConsoleType;
-            byte[] present = Array.ConvertAll(Array.FindAll(consoles, console => console.Enabled), console => console.ConsoleType);
-            BeginGameImport(() => GameDB.GameFilesIn(folder, chosen, present), "Looking for games");
+            BeginGameImport(() => GameDB.GameFilesIn(folder), "Looking for games", ask: _ => true, folder: folder);
         }
 
-        // Games First Boot chose, each for its console. They wait for the library to open.
-        private readonly Dictionary<string, byte> chosenGames = new(StringComparer.OrdinalIgnoreCase);
-        private bool chosenGamesWait;
-        internal void ImportGames(IEnumerable<(Consoles Console, string Path)> chosen)
+        // Games First Boot chose. They wait for the library to open.
+        private readonly HashSet<string> chosenGames = new(StringComparer.OrdinalIgnoreCase), chosenPrograms = new(StringComparer.OrdinalIgnoreCase);
+        internal void ImportGames(IEnumerable<(Consoles Console, string Path)> chosen, IEnumerable<string> found)
         {
-            if (!importActive && !chosenGamesWait) chosenGames.Clear();
-            foreach (var (console, path) in chosen)
-            {
-                chosenGames[path] = (byte)console;
-                chosenGamesWait = true;
-            }
+            foreach (var (_, path) in chosen) chosenGames.Add(path);
+            chosenPrograms.UnionWith(found);
         }
-
-        // The console of a file that does not tell it itself: the one it was chosen for.
-        private byte? ImportConsole(GameInfo game) =>
-            game.ConsoleType ?? (chosenGames.TryGetValue(game.FilePath, out byte console) ? console : null);
 
         private bool CanImportGames() => ConsoleAvailable() && savingLibrary == null &&
             importingGame == null && refreshingArtwork == null && pendingImports.Count == 0;
 
-        private void BeginGameImport(Func<string[]> find, string stage)
+        // The open console first: every other one has its library loaded.
+        private void QueueImports(List<GameInfo> found)
+        {
+            byte activeType = consoles[selectedConsole].ConsoleType;
+            foreach (GameInfo game in found.OrderBy(game => game.ConsoleType is { } type && type != activeType ? type : -1)) pendingImports.Enqueue(game);
+        }
+
+        private void StartImportCounts(string stage)
         {
             importedGameCount = 0;
             importedArtworkCount = 0;
             skippedGameCount = 0;
+            existingGameCount = 0;
+            pickedGameCount = 0;
             importActive = true;
             importCompletedSeconds = 0;
             Volatile.Write(ref importPercent, 0);
             Volatile.Write(ref importStage, stage);
-            importingGame = Task.Run(() => GameDB.ResolveGameFilesAsync(find(), default, (percent, stage) =>
+        }
+
+        // picked: the files were chosen one by one, so those that are no games are counted.
+        // ask: the executables among them that are only added after asking.
+        private void BeginGameImport(Func<string[]> find, string stage, bool picked = false, Predicate<string>? ask = null, string folder = "")
+        {
+            StartImportCounts(stage);
+            programs = [];
+            askAbout = ask;
+            askFolder = folder;
+            HashSet<string> known = new(StringComparer.OrdinalIgnoreCase);
+            foreach (GameLibrary library in allGameLibraries)
+                foreach (GameEntry game in library.Games ?? []) known.Add(GameLibrary.NormalizeFilePath(game.FilePath));
+            importingGame = Task.Run(() =>
             {
-                Volatile.Write(ref importPercent, percent);
-                Volatile.Write(ref importStage, stage);
-            }));
+                string[] files = find(), added = Array.FindAll(files, file => !known.Contains(GameLibrary.NormalizeFilePath(file)));
+                Volatile.Write(ref existingGameCount, files.Length - added.Length);
+                if (picked) Volatile.Write(ref pickedGameCount, files.Length);
+                return GameDB.ResolveGameFilesAsync(added, default, (percent, stage) =>
+                {
+                    Volatile.Write(ref importPercent, percent);
+                    Volatile.Write(ref importStage, stage);
+                });
+            });
             status = stage;
             UpdateButtons();
+        }
+
+        private void ShowImportedGames()
+        {
+            if (programs.Length != 0) OpenDiscConfirmation(DiscConfirmation.AddPrograms);
+            else if (existingGameCount != 0) ShowNotice("ADD GAMES", AddedText(importedGameCount, existingGameCount));
         }
 
         private void CompleteGameImport()
@@ -2895,7 +3033,7 @@ namespace PX86.Menus
             while (pendingImports.Count > 0)
             {
                 GameInfo game = pendingImports.Peek();
-                byte consoleType = ImportConsole(game) ?? currentConsole;
+                byte consoleType = game.ConsoleType ?? currentConsole;
                 int target = Array.FindIndex(consoles, console => console.Enabled && console.ConsoleType == consoleType);
                 if (target < 0)
                 {
@@ -2921,7 +3059,8 @@ namespace PX86.Menus
                 Volatile.Write(ref importPercent, 95 + Math.Min(4, importedGameCount / 25));
                 Volatile.Write(ref importStage, $"Adding to library ({importedGameCount} added, {pendingImports.Count} remaining)");
                 batch ??= new GameLibrary.ImportBatch(gameLibrary.Games ?? []);
-                if (batch.AddOrUpdate(game))
+                if (batch.Contains(game.FilePath)) existingGameCount++;
+                else if (batch.Add(game))
                 {
                     added++;
                     importedGameCount++;
@@ -3401,11 +3540,7 @@ namespace PX86.Menus
                 case "insert_game":
                     if (discInserted)
                         SendRunnerMessage("eject_game", string.Empty, string.Empty);
-                    else if (selectedDisc && SendRunnerMessage("insert_game", game!.Value.FilePath, game.Value.Name))
-                    {
-                        manuallyInsertedDiscs[type] = true;
-                        pendingManualInsert = type;
-                    }
+                    else if (selectedDisc) InsertDisc(type, game!.Value.FilePath, game.Value.Name);
                     return;
 
                 case "swap_game":
@@ -3463,6 +3598,13 @@ namespace PX86.Menus
             SendRunnerMessage(command, game.Value.FilePath, game.Value.Name);
         }
 
+        private void InsertDisc(Consoles type, string path, string title)
+        {
+            if (FileMissing(path, title, found => InsertDisc(type, found, title)) || !SendRunnerMessage("insert_game", path, title)) return;
+            manuallyInsertedDiscs[type] = true;
+            pendingManualInsert = type;
+        }
+
         private bool SendRunnerMessage(string command, string filePath, string gameTitle)
         {
             if (command != "boot_bios" && command != "eject_game" && string.IsNullOrWhiteSpace(filePath))
@@ -3470,6 +3612,8 @@ namespace PX86.Menus
                 status = "No file selected.";
                 return false;
             }
+
+            if (FileMissing(filePath, gameTitle, found => SendRunnerMessage(command, found, gameTitle))) return false;
 
             // The UI owns the producer side of the host-core mailbox.
             // The emulator takes a stable snapshot and clears UI_MSG_READY after consumption.

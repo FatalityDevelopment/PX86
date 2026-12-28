@@ -49,26 +49,39 @@ namespace PX86.GCEmulator.Gekko
                 {
                     // Immediate count: CA = negative source with nonzero
                     // shifted-out bits. No count register is needed.
-                    uint lost = (1u << op.SH) - 1;
+                    uint lost = ((1u << op.SH) - 1) | 0x80000000;
                     LoadEax(op.Rd);
                     Bytes(0x41, 0x89, 0xc1);                 // mov r9d,eax (original)
                     if (op.SH != 0) Bytes(0xc1, 0xf8, op.SH); // sar eax,SH
-                    Bytes(0x45, 0x31, 0xc0);                 // xor r8d,r8d
-                    Bytes(0x41, 0xf7, 0xc1); Dword(unchecked((int)lost)); // test r9d,lost
-                    Bytes(0x41, 0x0f, 0x95, 0xc0);           // setnz r8b
-                    Bytes(0x41, 0xc1, 0xe9, 31);             // shr r9d,31 (sign)
-                    Bytes(0x45, 0x21, 0xc8);                 // and r8d,r9d
-                    Bytes(0x41, 0xc1, 0xe0, 29);             // shl r8d,29: XER.CA
-                    LoadEdx(160 + Gekko.XER);
-                    Bytes(0x81, 0xe2); Dword(unchecked((int)~Gekko.XER_CA));
-                    Bytes(0x44, 0x09, 0xc2); // or edx,r8d
-                    StoreEdx(160 + Gekko.XER);
+                    Bytes(0x41, 0x81, 0xe1); Dword(unchecked((int)lost)); // and r9d,sign|lost
+                    Bytes(0x41, 0x81, 0xc1); Dword(0x7fffffff);           // add r9d,2^31-1: carry when both are set
+                    CaptureCarry(false);
                     StoreEax(op.Ra);
                     if (op.Record != 0) RecordCr0();
                     return true;
                 }
                 case Assembly.OpIndexes.ASM_SRAW:
                 {
+                    if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+                    {
+                        // The sign fills bits 63..32, so counts up to 63 need no clamp.
+                        LoadEdx(op.Rb);
+                        LoadEax(op.Rd);
+                        Bytes(0x4c, 0x63, 0xc8);                   // movsxd r9,eax
+                        Bytes(0xc4, 0xc2, 0xea, 0xf7, 0xc1);       // sarx rax,r9,rdx
+                        Bytes(0xc4, 0x62, 0xe9, 0xf7, 0xc0);       // shlx r8,rax,rdx
+                        Bytes(0x45, 0x31, 0xd2);                   // xor r10d,r10d
+                        Bytes(0x4d, 0x39, 0xc8);                   // cmp r8,r9
+                        Bytes(0x41, 0x0f, 0x95, 0xc2);             // setne r10b: bits lost
+                        Bytes(0x49, 0xc1, 0xe9, 63);               // shr r9,63
+                        Bytes(0x45, 0x21, 0xd1);                   // and r9d,r10d
+                        Bytes(0x41, 0xf7, 0xd9);                   // neg r9d: carry when set
+                        CaptureCarry(false);
+                        Bytes(0x89, 0xc0);                         // mov eax,eax
+                        StoreEax(op.Ra);
+                        if (op.Record != 0) RecordCr0();
+                        return true;
+                    }
                     // Preserve original source and register-shift before any
                     // architectural destination is changed. Clamped arithmetic
                     // shift and XER.CA match the 32-bit PowerPC rule.
@@ -112,6 +125,21 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_SLW:
                 case Assembly.OpIndexes.ASM_SRW:
                 {
+                    if (System.Runtime.Intrinsics.X86.Bmi2.X64.IsSupported)
+                    {
+                        // 64-bit shifts: a count of 32..63 leaves zero in the low word.
+                        LoadEdx(op.Rb);
+                        LoadEax(op.Rd);
+                        if (op.Index == Assembly.OpIndexes.ASM_SLW)
+                        {
+                            Bytes(0xc4, 0xe2, 0xe9, 0xf7, 0xc0);   // shlx rax,rax,rdx
+                            Bytes(0x89, 0xc0);                     // mov eax,eax
+                        }
+                        else Bytes(0xc4, 0xe2, 0xeb, 0xf7, 0xc0);  // shrx rax,rax,rdx
+                        StoreEax(op.Ra);
+                        if (op.Record != 0) RecordCr0();
+                        return true;
+                    }
                     LoadEax(op.Rd);
                     SaveBankR11();
                     Byte(0x8b); GprSource(1, op.Rb); // mov ecx,[rcx+RB]

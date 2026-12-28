@@ -49,6 +49,7 @@ namespace PX86.Menus
         {
             get
             {
+                if (discConfirmation == DiscConfirmation.AddPrograms) return (ProgramAllTarget, 0);
                 if (discConfirmation != DiscConfirmation.None) return (DiscDialogTarget, 1);
                 if (pendingDeleteIndex >= 0) return (DeleteDialogTarget, 2);
                 if (quickSlotsOpen) return (SlotTarget, Math.Max(0, Array.FindIndex(quickSlots, slot => slot.Slot == quickSlot)));
@@ -68,9 +69,9 @@ namespace PX86.Menus
             if (!LibrarySettled || importingGame != null) return;
             if (discConfirmation != DiscConfirmation.None)
             {
-                targets.Add(new UITarget(DiscDialogTarget, 1, DiscYesBounds, ownHover));
-                targets.Add(new UITarget(DiscDialogTarget, 2, DiscNoBounds, ownHover));
-                targets.Add(new UITarget(DiscDialogTarget, 3, DiscCancelBounds, ownHover));
+                foreach (var button in DiscDialogButtons)
+                    targets.Add(new UITarget(DiscDialogTarget, button.Choice, button.Bounds, ownHover));
+                if (discConfirmation == DiscConfirmation.AddPrograms) CollectProgramTargets(targets);
                 return;
             }
             if (pendingDeleteIndex >= 0)
@@ -202,6 +203,7 @@ namespace PX86.Menus
         {
             if (ReferenceEquals(owner, GameTarget) || ReferenceEquals(owner, GameCheckTarget))
                 ShowSelectedGame();
+            else if (ReferenceEquals(owner, ProgramTarget)) ShowProgram(part);
             else if (ReferenceEquals(owner, SlotTarget))
                 quickSlotScroll = Math.Clamp(Math.Clamp(quickSlotScroll, part - QuickSlotVisibleRows + 1, part),
                     0, Math.Max(0, quickSlots.Length - QuickSlotVisibleRows));
@@ -219,6 +221,7 @@ namespace PX86.Menus
         internal override bool OnNavigate(UITarget focus, NavigationCommand command)
         {
             bool select = command == NavigationCommand.Select;
+            if (discConfirmation == DiscConfirmation.AddPrograms) return NavigatePrograms(focus, command);
             if (command is NavigationCommand.NextArea or NavigationCommand.PreviousArea)
                 return !NavigationModal && !editingGameSettings && FocusArea(AreaOf(focus.Owner), command == NavigationCommand.NextArea ? 1 : AreaCount - 1);
             // Exit, the stream and Settings sit side by side above the consoles.

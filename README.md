@@ -5,7 +5,7 @@
 <h1 align="center">PX86 Emulator<br><sub>Play Natively</sub></h1>
 
 <p align="center">
-  <strong>Fourteen consoles in one application, with one library, one set of controls and one interface.</strong>
+  <strong>Multiple consoles in one application, with one library, one set of controls and one interface.</strong>
 </p>
 
 <p align="center">
@@ -182,7 +182,7 @@ Then start `PX86\bin\Release\net10.0\PX86.exe`. The BIOS files are not in this r
 ### Play
 
 1. Pick a console in the carousel.
-2. Choose **Add** and select your games, or **Add Folder** to add every game in a folder and its subfolders.
+2. Choose **Add** and select your games, or **Add Folder** to add every game in a folder and its subfolders. Executable files found there are listed, and only the ones you choose are added.
 3. Select a game and choose **Play** or **Play (Fast Boot)**.
 
 ### Default shortcuts

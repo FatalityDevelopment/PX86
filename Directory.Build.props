@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
-    <!-- The version people see. A release has the same one: tag v1.0.2b. -->
-    <ReleaseVersion>1.0.2b</ReleaseVersion>
+    <!-- The version people see. A release has the same one: tag v1.0.2c. -->
+    <ReleaseVersion>1.0.2c</ReleaseVersion>
     <!-- The same in plain numbers, which is all that Windows takes for a file. -->
     <Version>1.0.2</Version>
     <InformationalVersion>$(ReleaseVersion)</InformationalVersion>

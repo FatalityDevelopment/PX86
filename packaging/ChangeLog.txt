@@ -3,6 +3,77 @@ https://px86.net/
 
 
 ================================================================================
+ VERSION 1.0.2c
+================================================================================
+
+ADDED
+
+  Game library
+    - A game whose file is gone is noticed before the console starts. PX86
+      asks for the file: Locate opens the file selection, puts the new place
+      in the library and starts the game. Its play time, save states, saved
+      data and patches stay with it, also under a new file name.
+    - Adding games again, or a folder that was added before, adds only what
+      is new and says how many games were added and how many already existed.
+
+  Command line
+    - PX86.exe -identify <path> prints which system a game is for and
+      closes. It knows 59 systems, also those PX86 does not run. The path
+      is a game file, a folder with a game's files or a disc drive. Only
+      what is in the file counts, not its name.
+    - PX86.exe -serial <path> prints the serial its manufacturer gave a game,
+      read from the game, and closes.
+
+  PlayStation 2
+    - Console Settings, DEV9, Network Configuration: the network
+      configurations on both memory cards can be added, changed and deleted
+      without starting a game. One made with a different BIOS can only be
+      deleted. Close the game first to use it.
+
+  Network
+    - System Settings, Network, DNS Re-Port sends the DNS requests of games to
+      another port than 53, for a router or provider that answers them by
+      itself. Off by default, with port 5300. The DNS server has to answer on
+      that port.
+
+CHANGED
+
+  Game library
+    - Add, Add Folder and the setup pages look at what is in a file to find
+      its console. The file extension no longer matters, also not when the
+      game is started, and files that are no games are left out.
+    - Add Folder no longer adds executable files by itself. It lists the ones
+      it finds, and only those left selected are added.
+    - Titles and covers are looked up by the serial in the game. Xbox, Super
+      Nintendo and Game Boy Color games now use theirs too, so more games are
+      recognized, also translated ones. The file name is the last resort.
+
+  Shaders
+    - Saved shaders carry the revision of the shader compiler that made them.
+      Those made by another one are thrown away and built again, so every
+      console builds its shaders once more at its first start.
+
+  Xbox
+    - Much less work for the graphics card, most of all at high render sizes.
+      Surfaces with several textures, fog, reflections and full-screen effects
+      are drawn with far fewer instructions. The picture is the same.
+    - Less work for the processor: commands for the graphics chip that only
+      set values, compressed sound, mixing of voices and the data transfers
+      of the sound processor. Scenes limited by the processor run about 13
+      to 23% faster. Picture and sound are the same.
+
+  GameCube
+    - Less work for the processor: floating-point values stay in its registers
+      between instructions, and shifts and carries take fewer steps. Several
+      memory accesses to the same place look up its address only once. Games
+      run about 3 to 10% faster.
+    - Less work for the graphics card, up to 30% at the largest render size.
+      Simple surfaces are drawn with fewer instructions, and nothing is
+      calculated for what only fills the depth buffer. The picture is the
+      same.
+
+
+================================================================================
  VERSION 1.0.2b
 ================================================================================
 

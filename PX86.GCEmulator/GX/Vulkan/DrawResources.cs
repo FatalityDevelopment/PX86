@@ -72,7 +72,8 @@ namespace PX86.GCEmulator.GX
         private VkDescriptorPool drawPool;
         private VkDescriptorSetLayout drawSetLayout;
         private VkPipelineLayout drawPipelineLayout;
-        private VkShaderModule drawVertexShader, drawFragmentShader, drawDualSourceShader;
+        private VkShaderModule drawVertexShader, drawDualSourceShader;
+        private readonly VkShaderModule[] drawFragmentShaders = new VkShaderModule[DrawShaders];
         // Pipeline key bit: the blend reads source alpha from dual-source output 1.
         private const ulong DualSourceKey = 1ul << 20;
         // Pipeline key bit: PE constant alpha replaces the EFB alpha written.
@@ -621,19 +622,26 @@ namespace PX86.GCEmulator.GX
                 writes[3] = pageMapWrite;
                 api.vkUpdateDescriptorSets(4, writes, 0, null);
             }
-            // Vertex, fragment, and (when supported) the dual-source fragment variant.
-            for (int variant = 0; variant < (dualSourceBlend ? 3 : 2); variant++)
+            // The fragment shaders, then the vertex shader and (when supported) the dual-source one.
+            var shaders = new byte[DrawShaders + (dualSourceBlend ? 2 : 1)][];
+            int failed = 0;
+            ShaderBuild.Run(shaders.Length, Environment.ProcessorCount, 1, i =>
             {
-                string resource = variant == 0 ? "Draw.vert.spv" : variant == 1 ? "Draw.frag.spv" : "Draw.frag (dual source)";
-                int compiled = CompileDrawShader(variant == 0 ? 0 : 1, variant == 2, out byte[] bytes);
-                if (compiled < 0) return compiled;
+                if (i == DepthOnlyShader || (i < DrawShaders && i != 0 && !dynamicBlend)) return;
+                if (CompileDrawShader(i, out shaders[i]) < 0) Interlocked.Exchange(ref failed, 1);
+            });
+            if (failed != 0) return -2;
+            for (int variant = 0; variant < shaders.Length; variant++)
+            {
+                byte[] bytes = shaders[variant];
+                if (bytes == null) continue;
                 fixed (byte* code = bytes)
                 {
                     var module = new VkShaderModuleCreateInfo { codeSize = (nuint)bytes.Length, pCode = (uint*)code };
                     created = api.vkCreateShaderModule(in module, out VkShaderModule shader);
-                    if (created != VkResult.Success) { ErrorContext = $"GX shader {resource}: {created}."; return -2; }
-                    if (variant == 0) drawVertexShader = shader;
-                    else if (variant == 1) drawFragmentShader = shader;
+                    if (created != VkResult.Success) { ErrorContext = $"GX shader {variant}: {created}."; return -2; }
+                    if (variant == DrawShaders) drawVertexShader = shader;
+                    else if (variant < DrawShaders) drawFragmentShaders[variant] = shader;
                     else drawDualSourceShader = shader;
                 }
             }
@@ -704,9 +712,11 @@ namespace PX86.GCEmulator.GX
         private void ReleaseDrawShaders()
         {
             if (drawVertexShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawVertexShader);
-            if (drawFragmentShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawFragmentShader);
+            foreach (VkShaderModule shader in drawFragmentShaders)
+                if (shader != VkShaderModule.Null) api.vkDestroyShaderModule(shader);
+            Array.Clear(drawFragmentShaders);
             if (drawDualSourceShader != VkShaderModule.Null) api.vkDestroyShaderModule(drawDualSourceShader);
-            drawVertexShader = drawFragmentShader = drawDualSourceShader = VkShaderModule.Null;
+            drawVertexShader = drawDualSourceShader = VkShaderModule.Null;
         }
 
         private void ReleaseDraw()

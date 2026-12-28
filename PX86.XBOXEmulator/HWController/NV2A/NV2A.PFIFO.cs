@@ -671,6 +671,19 @@ namespace PX86.XBOXEmulator.HWController
                             if (safeEnd == 0 && PendingSurfaceWrite(fetch))
                             { SurfaceBlocked = true; SurfaceBarrierMethod = 0x2000; break; }
                         }
+                        uint bound = graphContext[0x148 / 4] >> 13 & 7, current = pfifo[PUSH1 / 4] & 31;
+                        if (contextSubchannel == (int)bound && (graphContext[0x14C / 4] & 255) == 0x97 && safeEnd != 0 && !otherChannels &&
+                            (graphContext[0x144 / 4] & 0x10000) != 0 && ((graphContext[0x148 / 4] >> 24) & 31) == current &&
+                            (graphContext[0x1E0 / 4 + bound] & 0xFFF0000F) == 0 &&
+                            !notifierPending && !notifierCompletion && !PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive)
+                        {
+                            ulong stop = Math.Min(Math.Min((ulong)limit + 1, PX86.XBOXEmulator.Memory.RAM.SIZE_RAM - address), safeEnd - address);
+                            uint put = pfifo[DMA_PUT / 4];
+                            if (put > get) stop = Math.Min(stop, put);
+                            uint taken = RunStateWords((uint*)(memory + fetch), Math.Min((uint)(stop - get) / 4, (uint)(wordBudget - n)), bound, current,
+                                (pfifo[DMA_FETCH / 4] & 0x80000000) != 0);
+                            if (taken != 0) { n += (int)taken - 1; continue; }
+                        }
                         uint word = *(uint*)(memory + address + get), next = get + 4;
                         if ((pfifo[DMA_FETCH / 4] & 0x80000000) != 0) word = SwapFIFO(word);
                         uint state = pfifo[DMA_STATE / 4];
@@ -742,6 +755,7 @@ namespace PX86.XBOXEmulator.HWController
                                     uint load = constants ? (graphContext[0xFC4 / 4] >> 8) & 0xFF : graphContext[0xFC4 / 4] & 0xFF;
                                     uint limitLoad = constants ? 192u : 136u, m = method + 4, done = 0, last = 0;
                                     uint[] registers = constants ? graphConstants : graphProgram;
+                                    if (constants) constantsChanged = true; else programChanged = true;
                                     for (; done < run && load < limitLoad; done++, m += 4)
                                     {
                                         last = swap ? SwapFIFO(source[done]) : source[done];

@@ -12,7 +12,6 @@ namespace PX86.GameDatabase
     public static partial class GameDB
     {
         public static GameInfo? ResolveGameISO(string path) => ResolveGameISOAsync(path).GetAwaiter().GetResult();
-        public static GameInfo? ResolveGameROM(string path) => ResolveGameROMAsync(path).GetAwaiter().GetResult();
 
         public static async Task<GameInfo?> ResolveGameFileAsync(string path, CancellationToken cancellationToken = default)
         {
@@ -88,72 +87,57 @@ namespace PX86.GameDatabase
             return games;
         }
 
-        private static async Task<GameInfo?> IdentifyGameFileAsync(string path, CancellationToken cancellationToken, bool hash = true)
+        private static async Task<GameInfo?> IdentifyGameFileAsync(string path, CancellationToken cancellationToken, bool lookup = true)
         {
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) ||
+                MediaIdentifier.Identify(path) is not { } system || ConsoleOf(system) is not { } console) return null;
 
-            string extension = Path.GetExtension(path);
-            if (extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".cue", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".gdi", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".chd", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".bin", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".img", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".gcm", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".rvz", StringComparison.OrdinalIgnoreCase) ||
-                extension.Equals(".xiso", StringComparison.OrdinalIgnoreCase))
+            // A disc or cartridge also has to be stored in a way that the console here can open.
+            if (GameFile.KindOf(path) != GameFileKind.Executable)
             {
-                GameInfo? disc = IdentifyGameISO(path);
-                if (disc != null || extension.Equals(".chd", StringComparison.OrdinalIgnoreCase)) return disc;
+                string serial = lookup ? GameIdentifier.Identify(system, path) ?? string.Empty : string.Empty;
+                GameInfo? game = console is Consoles.PS1 or Consoles.PS2 or Consoles.Xbox or Consoles.GameCube or Consoles.Saturn or Consoles.Dreamcast
+                    ? IdentifyGameISO(path, serial) : await IdentifyGameROMAsync(path, console, serial, cancellationToken, lookup).ConfigureAwait(false);
+                return game?.ConsoleType == (byte)console ? game : null;
             }
 
-            GameInfo? rom = await IdentifyGameROMAsync(path, cancellationToken, hash).ConfigureAwait(false);
-            if (rom != null) return rom;
-
-            if (!IsExecutableExtension(extension)) return null;
-
-            byte? console = null;
-            byte[] header = new byte[0x100];
-            int count;
+            // An ELF can also be a module that does not start by itself.
+            byte[] header = new byte[18];
             try
             {
                 using FileStream file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                count = (int)Math.Min(file.Length, header.Length);
-                file.ReadExactly(header.AsSpan(0, count));
+                file.ReadExactly(header);
             }
-            catch (IOException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
-
-            if (count >= 8 && header.AsSpan(0, 8).SequenceEqual("PS-X EXE"u8)) console = (byte)Consoles.PS1;
-            else if (count >= 4 && header.AsSpan(0, 4).SequenceEqual("XBEH"u8)) console = (byte)Consoles.Xbox;
-            else if (count >= 0x100 && extension.Equals(".dol", StringComparison.OrdinalIgnoreCase) && LooksLikeDol(header))
-                console = (byte)Consoles.GameCube;
-            else if (count >= 20 && header.AsSpan(0, 4).SequenceEqual(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F' }))
-            {
-                // ELF identifies an executable, but the processor alone cannot distinguish every console.
-                if (!extension.Equals(".elf", StringComparison.OrdinalIgnoreCase)) return null;
-            }
-            else return null;
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+            if (header.AsSpan().StartsWith("\u007fELF"u8) && header[16] != 2) return null;
 
             return new GameInfo
             {
-                ConsoleType = console, MediaType = 1, FilePath = path,
+                ConsoleType = (byte)console, MediaType = 1, FilePath = path,
                 Title = Path.GetFileNameWithoutExtension(path)
             };
         }
 
-        private static bool IsExecutableExtension(string extension) =>
-            extension.Equals(".elf", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".xbe", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".dol", StringComparison.OrdinalIgnoreCase);
+        // The console here that a file is for, by its contents. Null: another system, or nothing says so.
+        internal static Consoles? ConsoleOf(string path) => MediaIdentifier.Identify(path) is { } system ? ConsoleOf(system) : null;
 
-        private static bool LooksLikeDol(byte[] header)
+        private static Consoles? ConsoleOf(MediaSystem system) => system switch
         {
-            // DOL has nonzero text/data offsets and their sizes in its fixed-size header.
-            uint firstOffset = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0, 4));
-            uint firstSize = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(0x90, 4));
-            return firstOffset >= 0x100 && firstSize > 0 && firstSize <= 64 * 1024 * 1024;
-        }
+            MediaSystem.PS1 => Consoles.PS1,
+            MediaSystem.PS2 => Consoles.PS2,
+            MediaSystem.Xbox => Consoles.Xbox,
+            MediaSystem.GameCube => Consoles.GameCube,
+            MediaSystem.GB => Consoles.GameBoy,
+            MediaSystem.GBC => Consoles.GameBoyColor,
+            MediaSystem.GBA => Consoles.GBA,
+            MediaSystem.SNES => Consoles.SNES,
+            MediaSystem.NES => Consoles.NES,
+            MediaSystem.N64 => Consoles.N64,
+            MediaSystem.NDS => Consoles.NDS,
+            MediaSystem.Genesis => Consoles.Sega,
+            MediaSystem.Saturn => Consoles.Saturn,
+            MediaSystem.Dreamcast => Consoles.Dreamcast,
+            _ => null
+        };
     }
 }

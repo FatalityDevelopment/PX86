@@ -22,15 +22,15 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_ADDME:
                 case Assembly.OpIndexes.ASM_ADDZE:
                     updateCarry = op.Index != Assembly.OpIndexes.ASM_ADD;
-                    LoadEax(op.Ra);
-                    if (op.Index is Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_ADDC or Assembly.OpIndexes.ASM_ADDE)
-                        LoadR9d(op.Rb);
+                    bool registers = op.Index is Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_ADDC or Assembly.OpIndexes.ASM_ADDE;
+                    bool swap = registers && eaxSource == op.Rb;
+                    LoadEax(swap ? op.Rb : op.Ra);
                     if (op.Index is Assembly.OpIndexes.ASM_ADDE or Assembly.OpIndexes.ASM_ADDME or Assembly.OpIndexes.ASM_ADDZE)
                         LoadPowerPcCarry();
                     if (op.Index is Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_ADDC)
-                        Bytes(0x44, 0x01, 0xc8);               // add eax,r9d
+                    { Byte(0x03); GprSource(0, swap ? op.Ra : op.Rb); }   // add eax,GPR
                     else if (op.Index == Assembly.OpIndexes.ASM_ADDE)
-                        Bytes(0x44, 0x11, 0xc8);               // adc eax,r9d
+                    { Byte(0x13); GprSource(0, swap ? op.Ra : op.Rb); }   // adc eax,GPR
                     else
                         Bytes(0x83, 0xd0, op.Index == Assembly.OpIndexes.ASM_ADDME ? (byte)0xff : (byte)0x00);
                     break;
@@ -41,6 +41,7 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_SUBFME:
                 case Assembly.OpIndexes.ASM_SUBFZE:
                     subtract = true;
+                    LoadR9d(op.Ra);
                     updateCarry = op.Index != Assembly.OpIndexes.ASM_SUBF;
                     if (op.Index is Assembly.OpIndexes.ASM_SUBF or Assembly.OpIndexes.ASM_SUBFC or Assembly.OpIndexes.ASM_SUBFE)
                         LoadEax(op.Rb);
@@ -48,7 +49,6 @@ namespace PX86.GCEmulator.Gekko
                         ImmEax(-1);
                     else
                         ZeroEax();
-                    LoadR9d(op.Ra);
                     if (op.Index is Assembly.OpIndexes.ASM_SUBFE or Assembly.OpIndexes.ASM_SUBFME or Assembly.OpIndexes.ASM_SUBFZE)
                     {
                         LoadPowerPcCarry();
@@ -91,6 +91,7 @@ namespace PX86.GCEmulator.Gekko
         private void CapturePowerPcArithmeticFlags(bool carry, bool subtract, bool overflow)
         {
             if (!carry && !overflow) return;
+            if (!overflow) { CaptureCarry(subtract); return; }
 
             // setcc does not alter EFLAGS; capture both flags before any
             // register operations which would overwrite them.

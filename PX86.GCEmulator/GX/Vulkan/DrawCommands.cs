@@ -84,6 +84,9 @@ namespace PX86.GCEmulator.GX
                         return Gekko.Gekko.HardwareUnavailable;
                 }
                 if (indexCount == 0) return 0;
+                // Neither color, alpha nor depth is written.
+                if ((RAM.GX_BP_REGS[0x41] & 8) == 0 && (format != 1 || (RAM.GX_BP_REGS[0x41] & 16) == 0) &&
+                    (RAM.GX_BP_REGS[0x40] & 17) != 17 && gpuEfbFormat == format && !EfbChanged) return 0;
                 // Lines/points wider than one pixel (SU_LPSIZE, 1/6 pixel units)
                 // are expanded into quads by the vertex shader.
                 uint expandMode = 0;
@@ -159,12 +162,17 @@ namespace PX86.GCEmulator.GX
                     }
                     // Only blend state, EFB alpha storage and host topology select
                     // a pipeline. Unchanged inputs retain the previous selection.
-                    uint pipelineState = (RAM.GX_BP_REGS[0x41] & 0xFFFF) |
+                    if (drawShaderPE != HWController.PE.RenderStateRevision)
+                    {
+                        drawShader = SelectDrawShader();
+                        drawShaderPE = HWController.PE.RenderStateRevision;
+                    }
+                    uint pipelineState = (uint)(topology == 0 ? drawShader : 0) << 20 | (RAM.GX_BP_REGS[0x41] & 0xFFFF) |
                         (topology << 16) | (format == 1 ? 1u << 18 : 0) | ((RAM.GX_BP_REGS[0x42] & 0x100) << 11);
                     if (pipeline == VkPipeline.Null || pipelineState != lastPipelineState)
                     {
                         long pipelineStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                        int pipelineResult = CreateDrawPipeline(topology, out pipeline);
+                        int pipelineResult = CreateDrawPipeline(topology, topology == 0 ? drawShader : 0, out pipeline);
                         if (pipelineStart != 0) SystemMetrics.GxPipelineLookupTicks += System.Diagnostics.Stopwatch.GetTimestamp() - pipelineStart;
                         if (pipelineResult < 0) return pipelineResult;
                         lastPipelineState = pipelineState;
@@ -287,7 +295,7 @@ namespace PX86.GCEmulator.GX
                         if ((lastPipelineKey & DualSourceKey) != 0) drawLastBlend = uint.MaxValue;
                     }
                     if (dynamicBlend && (lastPipelineKey & DualSourceKey) == 0 &&
-                        (!drawGraphicsStateValid || drawLastBlend != (uint)lastPipelineKey))
+                        (!drawGraphicsStateValid || drawLastBlend != ((uint)lastPipelineKey & 0xFFFFFF)))
                     {
                         EmitPendingDraws();
                         VkBool32 enabled = drawBlend.blendEnable;
@@ -304,7 +312,7 @@ namespace PX86.GCEmulator.GX
                         api.vkCmdSetColorBlendEnableEXT(drawCommand, 0, 1, &enabled);
                         api.vkCmdSetColorBlendEquationEXT(drawCommand, 0, 1, &equation);
                         api.vkCmdSetColorWriteMaskEXT(drawCommand, 0, 1, &mask);
-                        drawLastBlend = (uint)lastPipelineKey;
+                        drawLastBlend = (uint)lastPipelineKey & 0xFFFFFF;
                     }
                     if (!drawGraphicsStateValid)
                     {

@@ -157,7 +157,12 @@ namespace PX86.GCEmulator.Gekko
                 gqrFails.Add(Near(0x85));
             }
             // EDX = base + floor.
-            if (IsCached(ra))
+            if (retiredBefore != 0 && eaxResult == ra && !IsFloatingAccess(in ops[first]))
+            {
+                Bytes(0x89, 0xc2);                                      // mov edx,eax
+                EmitAddEdx(floor);
+            }
+            else if (IsCached(ra))
             {
                 if (floor == 0) Bytes(0x89, 0xea);                          // mov edx,ebp
                 else if (floor is >= -128 and <= 127) Bytes(0x8d, 0x55, (byte)floor); // lea edx,[rbp+floor]
@@ -252,24 +257,48 @@ namespace PX86.GCEmulator.Gekko
                     fp ? HandlerFloatingMemory : HandlerIntegerMemory));
             }
             var captured = groupOps.ToArray();
+            var members = ops.AsSpan(first, n).ToArray();
+            bool inRun = fpRunActive;
+            ulong kept = FreshHostFprs();
             gqrFails.Add(outside);
             gqrFails.Add(tagMiss);
             DeferStub(gqrFails, () =>
             {
-                foreach (var (displacement, rd, single, metadata, handler) in captured)
+                for (int k = 0; k < captured.Length; k++)
                 {
+                    var (displacement, rd, single, metadata, handler) = captured[k];
                     if (single) EmitStoreSingleBits(rd);                 // EAX: the converted single
                     Bytes(0x8b, 0x51, (byte)(ra * 4));                   // mov edx,[GPR RA]
                     EmitAddEdx(displacement);
-                    int continuation = length + 12;                      // lea r11 (7) + jmp (5)
-                    EmitSlowStub(metadata, continuation, handler);
+                    // R10 for this access alone, or the slow handler.
+                    int record = slowRecords.Count, width = GroupAccess(in members[k], out _);
+                    EmitSlowStub(metadata, 0, HandlerSlotMiss + handler);
+                    int access = length;
+                    slotMode = true;
+                    if (single) { Bytes(0x41, 0x89); GroupRamOperand(0); }
+                    else
+                    {
+                        bool run = fpRunActive;
+                        fpRunActive = inRun;
+                        EmitGroupMemberAccess(in members[k], 0, ra, floor, store, 0, 0);
+                        fpRunActive = run;
+                    }
+                    slotMode = false;
+                    slowRecords[record] = slowRecords[record] with
+                        { Continuation = length, Access = access, Coded = (byte)(width == 1 ? 3 : width == 2 ? 2 : 0) };
                 }
                 if (lastLoad >= 0) Bytes(0x8b, 0x41, (byte)(lastLoad * 4)); // EAX = the last loaded GPR
+                ReloadHostFprs(kept);
                 int back = LongJump(); Patch(back, done);
             });
             // Compile-time facts after the group, as its per-op code leaves them.
+            uint written = 0;
             for (int k = 0; k < n; k++)
+            {
                 if (!store && !IsFloatingAccess(in ops[first + k])) constantGprs &= ~(1u << ops[first + k].Rd);
+                written |= JITx86_Gekko.FprWrites(in ops[first + k]);
+            }
+            SettleHostFprs(written);
             eaxSource = -1;
             eaxResult = lastLoad;
             cr0ResultInEax = false;
@@ -295,6 +324,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x66, 0x0f, 0x14, 0x0d); RipConstant(QuantScaleConstant(0));
             }
             Bytes(0x66, 0x0f, 0x11, 0x89); Dword(target);
+            int host = KeepFpr(1, rd, pair: true);
             if (secondAt >= 0) groupOffsets[secondAt] = length;
             if (four)
             {
@@ -308,10 +338,12 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x0f, 0x5a, 0xc8);
                 if (!four) return;
                 Bytes(0x66, 0x0f, 0x11, 0x89); Dword(target);
+                if (host >= 0) EmitMovaps(host, 1);
                 Bytes(0x0f, 0x12, 0xc0);
                 Bytes(0x0f, 0x5a, 0xc0);
             }, resume));
             Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + secondRd * 16);
+            KeepFpr(0, secondRd, pair: true);
         }
 
         // One member's data move, the translation in R10 (and, adjacent
@@ -352,6 +384,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x49, 0x8b); GroupRamOperand(offset);                   // mov rax,[r10+rdx+d]
                 Bytes(0x48, 0xc1, 0xc0, 32);                                   // rol rax,32
                 Bytes(0x48, 0x89, 0x81); Dword(128 + op.Rd * 16);
+                KeepFprRax(op.Rd);
             }
             else if (op.Index == Assembly.OpIndexes.ASM_STFD)
             {
@@ -478,9 +511,67 @@ namespace PX86.GCEmulator.Gekko
             Assembly.OpIndexes.ASM_PSQ_ST or Assembly.OpIndexes.ASM_PSQ_STU or Assembly.OpIndexes.ASM_PSQ_STX or Assembly.OpIndexes.ASM_PSQ_STUX;
 
         internal bool IsWidePairedLoad(in Assembly.ICacheEntry op, in Assembly.ICacheEntry next) =>
-            op.Index == Assembly.OpIndexes.ASM_PSQ_L && next.Index == op.Index && next.W == op.W && next.GQR == op.GQR &&
+            op.Index == Assembly.OpIndexes.ASM_PSQ_L && next.Index == op.Index && next.Ra == op.Ra && next.W == op.W && next.GQR == op.GQR &&
             GroupDisplacement(in next) == GroupDisplacement(in op) + (op.W == 0 ? 8 : 4) &&
             System.Runtime.Intrinsics.X86.Avx.IsSupported;
+
+        // The address register of each instruction as an older value plus a constant.
+        private int[] addressRoots = new int[2048], addressBiases = new int[2048], slotDisplacements = new int[2048];
+        private readonly int[] gprRoots = new int[32], gprBiases = new int[32];
+        internal void TrackAddresses(Assembly.ICacheEntry[] ops, int first, int limit)
+        {
+            if (addressRoots.Length <= limit)
+            {
+                Array.Resize(ref addressRoots, ops.Length);
+                Array.Resize(ref addressBiases, ops.Length);
+                Array.Resize(ref slotDisplacements, ops.Length);
+            }
+            int roots = 32;
+            for (int r = 0; r < 32; r++) { gprRoots[r] = r; gprBiases[r] = 0; }
+            for (int i = first; i <= limit; i++)
+            {
+                ref readonly Assembly.ICacheEntry op = ref ops[i];
+                int ra = op.Ra, primary = (int)(op.Raw32 >> 26);
+                addressRoots[i] = gprRoots[ra];
+                addressBiases[i] = gprBiases[ra];
+                int target = -1, root = 0, bias = 0;
+                if (primary is 12 or 13 or 14 or 15 && (ra != 0 || primary < 14))
+                {
+                    target = op.Rd;
+                    root = gprRoots[ra];
+                    bias = unchecked(gprBiases[ra] + (primary == 15 ? op.Displacement << 16 : op.Displacement));
+                }
+                else if (op.Index == Assembly.OpIndexes.ASM_OR && op.Rd == op.Rb)
+                {
+                    target = ra;
+                    root = gprRoots[op.Rd];
+                    bias = gprBiases[op.Rd];
+                }
+                else if (ra != 0 && primary is 33 or 35 or 37 or 39 or 41 or 43 or 45 or 49 or 51 or 53 or 55 or 57 or 61)
+                {
+                    target = ra;
+                    root = gprRoots[ra];
+                    bias = unchecked(gprBiases[ra] + (primary >= 57 ? (short)(op.Immediate << 4) >> 4 : op.Displacement));
+                }
+                for (uint writes = JITx86_Gekko.GprWrites(in op); writes != 0; writes &= writes - 1)
+                {
+                    int r = System.Numerics.BitOperations.TrailingZeroCount(writes);
+                    gprRoots[r] = roots++;
+                    gprBiases[r] = 0;
+                }
+                if (target >= 0) { gprRoots[target] = root; gprBiases[target] = bias; }
+            }
+        }
+
+        private static bool IsMultipleAccess(in Assembly.ICacheEntry op) =>
+            op.Index is Assembly.OpIndexes.ASM_LMW or Assembly.OpIndexes.ASM_STMW;
+        // As GroupAccess, with the instructions only a slot group takes.
+        private int SlotAccess(in Assembly.ICacheEntry op, out bool store)
+        {
+            store = op.Index is Assembly.OpIndexes.ASM_STWU or Assembly.OpIndexes.ASM_STMW;
+            if (op.Index == Assembly.OpIndexes.ASM_STWU) return 4;
+            return IsMultipleAccess(in op) ? (32 - op.Rd) * 4 : GroupAccess(in op, out store);
+        }
 
         // Members (indices) of a slot group headed by ops[first]; false when an
         // adjacent group serves them as well or there are too few. ops[last]
@@ -491,39 +582,41 @@ namespace PX86.GCEmulator.Gekko
             members.Clear();
             floor = span = 0;
             ref readonly Assembly.ICacheEntry head = ref ops[first];
-            int size = GroupAccess(in head, out anyStore);
+            int size = SlotAccess(in head, out anyStore);
             int ra = head.Ra;
             if (size == 0 || ra == 0 || (constantGprs & (1u << ra)) != 0) return false;
-            if (!anyStore && head.Rd == ra && !IsFloatingAccess(in head)) return false;
             int headDisplacement = GroupDisplacement(in head);
             if ((headDisplacement & (System.Math.Min(size, 4) - 1)) != 0) return false;
             int low = headDisplacement & ~3, high = headDisplacement + size;
             // (Every false return leaves members empty: the caller tests it.)
             bool separated = false, words = size >= 4, previousStore = anyStore;
-            int here = 1;
+            int here = 1, root = addressRoots[first];
             uint changedGqrs = 0;
             members.Add(first);
+            slotDisplacements[first] = headDisplacement;
             limit = System.Math.Min(limit, first + MaxSlotDistance);
             for (int j = first + 1; j <= limit && members.Count < MaxMemoryGroup; j++)
             {
                 ref readonly Assembly.ICacheEntry op = ref ops[j];
-                int width = GroupAccess(in op, out bool isStore);
-                if (width != 0 && op.Ra == ra && slotOf[j] < 0 && !(IsPairedAccess(in op) && (changedGqrs & (1u << op.GQR)) != 0))
+                int width = SlotAccess(in op, out bool isStore);
+                if (width != 0 && op.Ra != 0 && addressRoots[j] == root && slotOf[j] < 0 && !(IsPairedAccess(in op) && (changedGqrs & (1u << op.GQR)) != 0))
                 {
-                    int displacement = GroupDisplacement(in op);
+                    long distance = (long)addressBiases[j] - addressBiases[first] + GroupDisplacement(in op);
+                    int displacement = (int)System.Math.Clamp(distance, -0x100000, 0x100000);
                     int nextLow = System.Math.Min(low, displacement & ~3);
                     int nextHigh = System.Math.Max(high, displacement + width);
                     if (nextHigh - nextLow <= MaxGroupSpan && (displacement & (System.Math.Min(width, 4) - 1)) == 0)
                     {
                         low = nextLow; high = nextHigh;
-                        if (j != members[^1] + 1 || isStore != previousStore) separated = true;
+                        if (j != members[^1] + 1 || isStore != previousStore || op.Ra != ra || GroupAccess(in op, out _) == 0 ||
+                            GroupAccess(in ops[members[^1]], out _) == 0) separated = true;
                         previousStore = isStore;
                         members.Add(j);
+                        slotDisplacements[j] = displacement;
                         if (j <= last) here++;
                         anyStore |= isStore;
                         words |= width >= 4;
                     }
-                    if (!isStore && op.Rd == ra && !IsFloatingAccess(in op)) break;   // later code sees a new base
                     continue;
                 }
                 // A GQR restore does not change the mapping. Only a later
@@ -534,7 +627,7 @@ namespace PX86.GCEmulator.Gekko
                     continue;
                 }
                 if (op.Index == Assembly.OpIndexes.ASM_BC && op.LK == 0) continue;
-                if (!IsSingleAccess(in op) && !IsRegisterOnly(in op) || (JITx86_Gekko.GprWrites(in op) & (1u << ra)) != 0) break;
+                if (!IsSingleAccess(in op) && !IsRegisterOnly(in op) && !IsMultipleAccess(in op)) break;
             }
             // The header costs less than one member saves. A halfword pointer
             // is often not word aligned, so halfwords alone do not form one.
@@ -551,12 +644,15 @@ namespace PX86.GCEmulator.Gekko
             // The first member's FP guards come first: a failed header enters
             // that member's own translation, which must not skip them.
             ref readonly Assembly.ICacheEntry head = ref ops[members[0]];
+            int begin = length;
+            if (fpRunActive && EndsFpRun(in head)) EndFpRun();
             if (IsFloatingAccess(in head))
             {
                 EmitFpUnitEnabled(pcs[members[0]], retiredBefore);
                 if (head.Index == Assembly.OpIndexes.ASM_LFS) EmitPseGuard(pcs[members[0]], retiredBefore);
                 if (IsPairedAccess(in head)) EmitPsqGuard(PsqImmediateHid2, pcs[members[0]], retiredBefore);
             }
+            bool eaxKept = length == begin && retiredBefore != 0 && eaxResult == ra;
             var fails = new List<int>();
             uint loadsTested = 0, storesTested = 0;
             foreach (int j in members)
@@ -571,7 +667,12 @@ namespace PX86.GCEmulator.Gekko
                 fails.Add(Near(0x85));
             }
             // EDX = base + floor, 4-aligned, and the span inside its page.
-            if (IsCached(ra))
+            if (eaxKept)
+            {
+                Bytes(0x89, 0xc2);                                      // mov edx,eax
+                EmitAddEdx(floor);
+            }
+            else if (IsCached(ra))
             {
                 if (floor == 0) Bytes(0x89, 0xea);                          // mov edx,ebp
                 else if (floor is >= -128 and <= 127) Bytes(0x8d, 0x55, (byte)floor); // lea edx,[rbp+floor]
@@ -613,7 +714,9 @@ namespace PX86.GCEmulator.Gekko
             ref readonly Assembly.ICacheEntry op = ref ops[j];
             uint pc = pcs[j];
             int ra = op.Ra;
-            int width = GroupAccess(in op, out bool store);
+            int width = SlotAccess(in op, out bool store);
+            bool multiple = IsMultipleAccess(in op), update = op.Index == Assembly.OpIndexes.ASM_STWU;
+            if (fpRunActive && EndsFpRun(in op)) EndFpRun();
             bool paired = IsPairedAccess(in op);
             List<int>? headFails = slotHeaderFails;
             slotHeaderFails = null;
@@ -636,7 +739,33 @@ namespace PX86.GCEmulator.Gekko
                 }
             }
             int access = length;
-            int displacement = GroupDisplacement(in op);
+            int displacement = GroupDisplacement(in op), at = slotDisplacements[j] - floor;
+            if (multiple)
+            {
+                slotMode = true;
+                EmitMultipleMoves(in op, at);
+                slotMode = false;
+                int resume = length;
+                Assembly.ICacheEntry whole = op;
+                bool clear = headFails != null;
+                deferredStubs.Add((access, [], () =>
+                {
+                    foreach (int edge in cold) Patch(edge, length);
+                    if (clear) EmitClearSlot(slot);
+                    eaxSource = -1;
+                    EmitMultipleMemory(ref whole, pc, retiredBefore);
+                    Patch(LongJump(), resume);
+                }));
+                uint written = JITx86_Gekko.GprWrites(in op);
+                if (CachedGpr >= 0 && (written & (1u << CachedGpr)) != 0) LoadCachedGpr();
+                SettleHostFprs(0);
+                constantGprs &= ~written;
+                slotLink = null;
+                eaxSource = eaxResult = -1;
+                cr0ResultInEax = false;
+                comparisonCrInEdx = false;
+                return;
+            }
             // The member before stored the same FPR: EAX still holds the converted word.
             bool sameSingle = chained && op.Index == Assembly.OpIndexes.ASM_STFS &&
                 ops[j - 1].Index == op.Index && ops[j - 1].Rd == op.Rd;
@@ -648,26 +777,28 @@ namespace PX86.GCEmulator.Gekko
                 ops[j - 1].Index == Assembly.OpIndexes.ASM_STW && ops[j - 1].Ra == ra &&
                 ops[j - 1].Displacement == op.Displacement + 4)
             {
-                int offset = op.Displacement - floor;
+                int offset = at;
                 Bytes(0x41, 0x8b); GroupRamOperand(offset);              // mov eax,[r10+offset]
                 Bytes(0x48, 0xc1, 0xe0, 32);                            // shl rax,32
                 Bytes(0x49, 0x89, 0xc3);                                // mov r11,rax
                 Bytes(0x41, 0x8b); GroupRamOperand(offset + 4);
                 Bytes(0x4c, 0x09, 0xd8);                                // or rax,r11
                 Bytes(0x48, 0x89, 0x81); Dword(128 + op.Rd * 16);
+                KeepFprRax(op.Rd);
             }
-            else if (pair) EmitWidePairedLoad(op.Rd, ops[j + 1].Rd, displacement - floor, op.W == 0, -1);
+            else if (pair) EmitWidePairedLoad(op.Rd, ops[j + 1].Rd, at, op.W == 0, -1);
+            else if (update) EmitStoreUpdate(in op, at);
             else if (op.Index == Assembly.OpIndexes.ASM_STFS && singleStoreFpr == op.Rd && singleStorePc == pc)
             {
                 Bytes(0x66, 0x0f, 0x7e, 0xd8);                          // movd eax,xmm3
-                Bytes(0x41, 0x89); GroupRamOperand(displacement - floor);
+                Bytes(0x41, 0x89); GroupRamOperand(at);
             }
-            else if (sameSingle) { Bytes(0x41, 0x89); GroupRamOperand(displacement - floor); }
+            else if (sameSingle) { Bytes(0x41, 0x89); GroupRamOperand(at); }
             else
-                EmitGroupMemberAccess(in op, displacement - floor, ra, floor, store, pc, retiredBefore);
+                EmitGroupMemberAccess(in op, at, ra, floor, store, pc, retiredBefore);
             slotMode = false;
             int done = length;
-            bool integerLoad = !store && !IsFloatingAccess(in op), reload = integerLoad && IsCached(op.Rd);
+            bool integerLoad = !store && !IsFloatingAccess(in op), reload = integerLoad && IsCached(op.Rd) || update && IsCached(ra);
             if (reload) LoadCachedGpr();
             SlotLink link = new();
             slotLink = link; slotLinkSlot = slot; slotLinkAt = length;
@@ -690,7 +821,7 @@ namespace PX86.GCEmulator.Gekko
                     Assembly.OpIndexes.ASM_LFD or Assembly.OpIndexes.ASM_STFD => 64,
                     _ => 32,
                 };
-                metadata = SlowMetadata(pc, retiredBefore, bits, op.Rd, store, false, ra);
+                metadata = SlowMetadata(pc, retiredBefore, bits, op.Rd, store, update, ra);
                 handler = IsFloatingAccess(in op) ? HandlerFloatingMemory : HandlerIntegerMemory;
             }
             Assembly.ICacheEntry member = op;
@@ -704,9 +835,11 @@ namespace PX86.GCEmulator.Gekko
                 secondDisplacement = GroupDisplacement(in second);
                 secondRd = second.Rd;
             }
+            ulong kept = FreshHostFprs();
+            SettleHostFprs(JITx86_Gekko.FprWrites(in op) | (pair ? JITx86_Gekko.FprWrites(in ops[j + 1]) : 0));
             bool clearSlot = headFails != null;
             int swap = width == 1 ? 3 : width == 2 ? 2 : 0;
-            int coded = (displacement - floor) ^ swap;
+            int coded = at ^ swap;
             deferredStubs.Add((access, [], () =>
             {
                 if (cold.Count == 0) return;
@@ -725,11 +858,12 @@ namespace PX86.GCEmulator.Gekko
                     slotMode = true;
                     if (single) { Bytes(0x41, 0x89); GroupRamOperand(coded); }
                     else if (pair) EmitWidePairedLoad(rd, secondRd, coded, four, -1);
+                    else if (update) EmitStoreUpdate(in member, at);
                     else
                     {
                         bool run = fpRunActive;
                         fpRunActive = inRun;
-                        EmitGroupMemberAccess(in member, displacement - floor, ra, floor, store, pc, retiredBefore);
+                        EmitGroupMemberAccess(in member, at, ra, floor, store, pc, retiredBefore);
                         fpRunActive = run;
                     }
                     slotMode = false;
@@ -744,23 +878,35 @@ namespace PX86.GCEmulator.Gekko
                     record = slowRecords.Count;
                     EmitSlowStub(secondMetadata, done, handler);
                 }
-                if (link.Next != null)
+                if (link.Next != null || kept != 0)
                 {
                     slowRecords[record] = slowRecords[record] with { Continuation = length };
                     Continue();
                 }
                 void Continue()
                 {
+                    ReloadHostFprs(kept);
                     if (link.Next == null) { Patch(LongJump(), done); return; }
                     if (reload) LoadCachedGpr();
                     link.Next.Add(LongJump());
                 }
             }));
-            if (integerLoad) constantGprs &= ~(1u << op.Rd);
+            constantGprs &= ~JITx86_Gekko.GprWrites(in op);
             eaxSource = -1;
             eaxResult = integerLoad ? op.Rd : -1; // on every path, the slow handler's too
             cr0ResultInEax = false;
             comparisonCrInEdx = false;
+        }
+
+        // STWU by the slot's address; the cached GPR is loaded again after it.
+        private void EmitStoreUpdate(in Assembly.ICacheEntry op, int offset)
+        {
+            if (IsCached(op.Rd)) Bytes(0x89, 0xe8);                      // mov eax,ebp
+            else Bytes(0x8b, 0x41, (byte)(op.Rd * 4));                   // mov eax,[GPR RS]
+            Bytes(0x41, 0x89); GroupRamOperand(offset);
+            if (op.Rd != op.Ra) Bytes(0x8b, 0x41, (byte)(op.Ra * 4));    // mov eax,[GPR RA]
+            Imm(0x05, op.Displacement);                                  // add eax,D
+            Bytes(0x89, 0x41, (byte)(op.Ra * 4));
         }
 
         private void EmitAddEdx(int value)
@@ -810,6 +956,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);               // movupd [FPR],xmm0
             }
             else { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr); }
+            int host = KeepFpr(0, rd, pse);
             int resumeAt = length;
             void NanOrInfinity()
             {
@@ -819,6 +966,7 @@ namespace PX86.GCEmulator.Gekko
                 JumpToHandler(pse ? HandlerLoadSinglePse : HandlerLoadSingle);
                 Patch(rebuild, length);
                 EmitGroupRetranslate(ra, floor, false, slot);
+                ReloadHostFpr(host, rd);
                 int back = LongJump(); Patch(back, resumeAt);
             }
             if (fpRunActive)
@@ -860,6 +1008,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x66, 0x0f, 0x14, 0x05); RipConstant(QuantScaleConstant(0)); // ps1 = 1.0
                 Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);               // movupd [FPR],xmm0
             }
+            KeepFpr(0, rd, pair: true);
         }
 
         // EAX = single bits of the double at [FPR offset] as a float-typed

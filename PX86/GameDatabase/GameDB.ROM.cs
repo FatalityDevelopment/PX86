@@ -12,30 +12,14 @@ namespace PX86.GameDatabase
     {
         private const int HeaderSize = 0x10200;
         private const long LargestHashedROM = 64 * 1024 * 1024;
-        private static readonly byte[] GameBoyLogo =
-        [
-            0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83,
-            0x00, 0x0C, 0x00, 0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
-            0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63,
-            0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E
-        ];
-
-        public static async Task<GameInfo?> ResolveGameROMAsync(string path, CancellationToken cancellationToken = default)
-        {
-            GameInfo? identified = await IdentifyGameROMAsync(path, cancellationToken).ConfigureAwait(false);
-            return identified == null ? null : await ResolveGameMetadataAsync(identified, cancellationToken).ConfigureAwait(false);
-        }
-
-        private static async Task<GameInfo?> IdentifyGameROMAsync(string path, CancellationToken cancellationToken, bool withHash = true)
+        private static async Task<GameInfo?> IdentifyGameROMAsync(string path, Consoles type, string serial, CancellationToken cancellationToken, bool withHash = true)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
             string console;
-            string serial = string.Empty;
             string region = string.Empty;
             string title = Path.GetFileNameWithoutExtension(path);
             string headerTitle = string.Empty;
-            string extension = Path.GetExtension(path);
             byte[] header = new byte[HeaderSize];
             int length;
             long fileLength;
@@ -51,62 +35,40 @@ namespace PX86.GameDatabase
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
 
-            if (extension.Equals(".nds", StringComparison.OrdinalIgnoreCase))
+            switch (type)
             {
-                if (!IsNintendoDS(header, length, fileLength)) return null;
-                console = "NDS";
-                serial = ReadTitle(header, 0x0C, 4);
-                headerTitle = ReadTitle(header, 0, 12);
-                region = NintendoRegion(serial);
-            }
-            else if (length >= 0x200 && header.AsSpan(0x100, 4).SequenceEqual("SEGA"u8))
-            {
-                console = "GENESIS";
-                serial = ReadTitle(header, 0x180, 14);
-                headerTitle = ReadTitle(header, 0x150, 48);
-                region = ReadTitle(header, 0x1F0, 16);
-            }
-            else if (header.AsSpan(0, 4).SequenceEqual("NES\x1A"u8))
-            {
-                console = "NES";
-            }
-            else if (header.AsSpan(0, 4).SequenceEqual("FDS\x1A"u8))
-            {
-                console = "NES";
-            }
-            else if (IsGameBoy(header, length))
-            {
-                console = (header[0x143] & 0x80) != 0 ? "GBC" : "GB";
-                string name = ReadTitle(header, 0x134, (header[0x143] & 0x80) != 0 ? 11 : 16);
-                if (name.Length > 0) headerTitle = name;
-            }
-            else if (IsGameBoyAdvance(header, length))
-            {
-                console = "GBA";
-                serial = ReadTitle(header, 0xAC, 4);
-                string name = ReadTitle(header, 0xA0, 12);
-                if (name.Length > 0) headerTitle = name;
-                region = NintendoRegion(serial);
-            }
-            else if (IsNintendo64(header))
-            {
-                console = "N64";
-                // N64 ROM formats differ in byte order; hash the supplied bytes unchanged.
-                serial = ReadTitle(header, 0x3B, 4);
-                region = NintendoRegion(serial);
-            }
-            else if ((extension.Equals(".sfc", StringComparison.OrdinalIgnoreCase) ||
-                      extension.Equals(".smc", StringComparison.OrdinalIgnoreCase) ||
-                      extension.Equals(".fig", StringComparison.OrdinalIgnoreCase) ||
-                      extension.Equals(".swc", StringComparison.OrdinalIgnoreCase)) &&
-                     TryReadSuperNintendoHeader(header, length, out string snesTitle, out region))
-            {
-                console = "SNES";
-                if (snesTitle.Length > 0) headerTitle = snesTitle;
-            }
-            else
-            {
-                return null;
+                case Consoles.NDS when length >= 0x200:
+                    console = "NDS";
+                    headerTitle = ReadTitle(header, 0, 12);
+                    region = NintendoRegion(serial);
+                    break;
+                case Consoles.Sega when length >= 0x200 && header.AsSpan(0x100, 4).SequenceEqual("SEGA"u8):
+                    console = "GENESIS";
+                    headerTitle = ReadTitle(header, 0x150, 48);
+                    region = ReadTitle(header, 0x1F0, 16);
+                    break;
+                case Consoles.NES when header.AsSpan(0, 4).SequenceEqual("NES\x1A"u8) || header.AsSpan(0, 4).SequenceEqual("FDS\x1A"u8):
+                    console = "NES";
+                    break;
+                case Consoles.GameBoy or Consoles.GameBoyColor when length > 0x150:
+                    console = type == Consoles.GameBoyColor ? "GBC" : "GB";
+                    headerTitle = ReadTitle(header, 0x134, type == Consoles.GameBoyColor ? 11 : 16);
+                    break;
+                case Consoles.GBA when length > 0xC0:
+                    console = "GBA";
+                    headerTitle = ReadTitle(header, 0xA0, 12);
+                    region = NintendoRegion(serial);
+                    break;
+                case Consoles.N64:
+                    console = "N64";
+                    // N64 ROM formats differ in byte order; hash the supplied bytes unchanged.
+                    region = NintendoRegion(serial);
+                    break;
+                case Consoles.SNES:
+                    console = "SNES";
+                    if (TryReadSuperNintendoHeader(header, length, out string snesTitle, out region)) headerTitle = snesTitle;
+                    break;
+                default: return null;
             }
 
             byte? consoleType = ConsoleId(console);
@@ -148,38 +110,6 @@ namespace PX86.GameDatabase
                 ConsoleType = consoleType.Value, Console = console, MediaType = 2, FilePath = path,
                 Title = title, LookupTitle = headerTitle, Serial = serial, Region = region, Hashes = hashes
             };
-        }
-
-        private static bool IsGameBoy(byte[] header, int length)
-        {
-            return length > 0x150 && header.AsSpan(0x104, GameBoyLogo.Length).SequenceEqual(GameBoyLogo);
-        }
-
-        private static bool IsGameBoyAdvance(byte[] header, int length)
-        {
-            return length > 0xC0 && header[0xB2] == 0x96 &&
-                   header[4] == 0x24 && header[5] == 0xFF &&
-                   header[6] == 0xAE && header[7] == 0x51;
-        }
-
-        private static unsafe bool IsNintendoDS(byte[] header, int length, long fileLength)
-        {
-            if (length < 0x200) return false;
-            fixed (byte* p = header)
-            {
-                uint arm9Offset = *(uint*)(p + 0x20);
-                uint arm9Size = *(uint*)(p + 0x2C);
-                uint arm7Offset = *(uint*)(p + 0x30);
-                uint arm7Size = *(uint*)(p + 0x3C);
-                return arm9Offset >= 0x200 && arm9Size != 0 && (ulong)arm9Offset + arm9Size <= (ulong)fileLength &&
-                       arm7Offset >= 0x200 && arm7Size != 0 && (ulong)arm7Offset + arm7Size <= (ulong)fileLength;
-            }
-        }
-
-        private static bool IsNintendo64(byte[] header)
-        {
-            uint magic = BinaryPrimitives.ReadUInt32BigEndian(header);
-            return magic is 0x80371240 or 0x40123780 or 0x37804012;
         }
 
         private static bool TryReadSuperNintendoHeader(byte[] rom, int length, out string title, out string region)

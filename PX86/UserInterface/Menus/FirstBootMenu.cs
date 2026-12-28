@@ -158,6 +158,9 @@ namespace PX86.Menus
         // The games to add, each with its console.
         private readonly List<(Consoles Console, string Path)> games = [];
         internal IReadOnlyList<(Consoles Console, string Path)> Games => games;
+        // Executables that Add Folder came across. The library asks about them.
+        private readonly HashSet<string> programs = new(StringComparer.OrdinalIgnoreCase);
+        internal IReadOnlyCollection<string> Programs => programs;
 
         // The consoles of the Game Library step in the order of the library, and the one that is open.
         internal (Consoles Type, string Name)[] LibraryConsoles { get; private set; } = [];
@@ -168,10 +171,13 @@ namespace PX86.Menus
         internal void PickGames()
         {
             var (type, name) = LibraryConsoles[LibraryConsole];
-            AddGames(type, UserInterface.PickLibraryFiles(new ConsoleLibrary.ConsoleEntry { ConsoleType = (byte)type, Name = name }));
+            string[] files = UserInterface.PickLibraryFiles(new ConsoleLibrary.ConsoleEntry { ConsoleType = (byte)type, Name = name });
+            if (files.Length != 0) Search(_ => GameDB.WithoutTracks(files), false);
         }
-        // The search through a folder goes on beside the page. Stopping it keeps what was found.
-        private Task<List<(byte Console, string Path)>>? search;
+
+        // The search goes on beside the page. Stopping it keeps what was found.
+        private Task<List<(byte Console, string Path, bool Program)>>? search;
+        private bool searchingFolder;
         private CancellationTokenSource? searchStop;
         private int searchFound;
         internal bool Searching => search != null;
@@ -180,17 +186,18 @@ namespace PX86.Menus
         internal void PickFolder()
         {
             if (search != null) { searchStop!.Cancel(); return; }
-            byte chosen = (byte)LibraryConsoles[LibraryConsole].Type;
-            if (UserInterface.PickSettingsFolder("a folder with games") is { } folder) SearchFolder(folder, chosen);
+            if (UserInterface.PickSettingsFolder("a folder with games") is { } folder) SearchFolder(folder);
         }
 
-        internal void SearchFolder(string folder, byte chosen)
+        internal void SearchFolder(string folder) => Search(stop => GameDB.GameFilesIn(folder, stop), true);
+
+        private void Search(Func<CancellationToken, string[]> files, bool folder)
         {
-            byte[] present = Array.ConvertAll(LibraryConsoles, console => (byte)console.Type);
+            searchingFolder = folder;
             searchFound = 0;
             Status = "";
             CancellationToken stop = (searchStop = new()).Token;
-            search = Task.Run(() => GameDB.IdentifyConsolesAsync(GameDB.GameFilesIn(folder, chosen, present, stop), chosen, stop, count => Volatile.Write(ref searchFound, count)));
+            search = Task.Run(() => GameDB.IdentifyConsolesAsync(files(stop), stop, count => Volatile.Write(ref searchFound, count)));
         }
 
         internal void PollSearch()
@@ -199,12 +206,25 @@ namespace PX86.Menus
             search = null;
             searchStop!.Dispose();
             var found = done.IsCompletedSuccessfully ? done.Result : [];
+            int asked = 0;
+            if (searchingFolder)
+            {
+                string[] executables = found.Where(game => game.Program && Array.Exists(LibraryConsoles, item => (byte)item.Type == game.Console) &&
+                    !games.Exists(chosen => string.Equals(chosen.Path, game.Path, StringComparison.OrdinalIgnoreCase))).Select(game => game.Path).ToArray();
+                programs.UnionWith(executables);
+                asked = executables.Length;
+                found.RemoveAll(game => executables.Contains(game.Path));
+            }
+            int before = games.Count, usable = found.Count(game => Array.Exists(LibraryConsoles, item => (byte)item.Type == game.Console));
             foreach (var console in found.GroupBy(game => (Consoles)game.Console).Where(group => Array.Exists(LibraryConsoles, item => item.Type == group.Key)))
                 AddGames(console.Key, console.Select(game => game.Path).ToArray());
             // Show a console that got some.
             if (found.Count != 0 && !found.Exists(game => (Consoles)game.Console == LibraryConsoles[LibraryConsole].Type))
                 LibraryConsole = Math.Max(0, Array.FindIndex(LibraryConsoles, item => found.Exists(game => (Consoles)game.Console == item.Type)));
-            if (found.Count == 0) Status = "No games were found in that folder.";
+            string added = usable > games.Count - before ? MainMenu.AddedText(games.Count - before, usable - (games.Count - before)) + " " : "";
+            if (asked != 0) Status = added + $"{asked} executable {(asked == 1 ? "file" : "files")} found. The library asks which to add.";
+            else if (usable == 0) Status = "No games for the consoles here were found.";
+            else if (added.Length != 0) Status = added.TrimEnd();
         }
 
         internal void RemoveGames() => games.RemoveAll(game => game.Console == LibraryConsoles[LibraryConsole].Type);
@@ -480,7 +500,7 @@ namespace PX86.Menus
         private readonly MenuFog fog = new();
         private readonly Action openLibrary;
         private readonly Action<int, int, bool> applyDisplay;
-        private readonly Action<IEnumerable<(Consoles Console, string Path)>> addGames;
+        private readonly Action<IEnumerable<(Consoles Console, string Path)>, IEnumerable<string>> addGames;
         private int hovered = -1, pressed = -1;
 
         // Set by Settings for its next opening: then there is a setup to keep.
@@ -494,7 +514,7 @@ namespace PX86.Menus
         internal FirstBootPage Page => page;
 
         internal FirstBootMenu(StartupSplash splash, Action openLibrary, Action<int, int, bool> applyDisplay,
-            Action<IEnumerable<(Consoles Console, string Path)>> addGames) : base(PageName, "First Boot")
+            Action<IEnumerable<(Consoles Console, string Path)>, IEnumerable<string>> addGames) : base(PageName, "First Boot")
         {
             this.splash = splash;
             this.openLibrary = openLibrary;
@@ -587,7 +607,7 @@ namespace PX86.Menus
             if (!page.Only && defaultsFrom < 0 && !page.Finish()) return false;
             FirstBootPage.Done();
             // Use Defaults still adds the chosen games.
-            addGames(page.Games);
+            addGames(page.Games, page.Programs);
             return saved = true;
         }
 

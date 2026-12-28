@@ -234,6 +234,7 @@ public sealed unsafe partial class NV2A
         StateData.Read(r, graphTileRDI);
         StateData.Read(r, graphConstants);
         StateData.Read(r, graphProgram);
+        constantsChanged = programChanged = true;
         StateData.Read(r, graphRDI3D);
         graphRDIE0 = StateData.ReadValue<uint>(r);
         graphRDIDF = StateData.ReadValue<uint>(r);

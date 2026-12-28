@@ -14,7 +14,8 @@ namespace PX86
         public bool Mount(string path, bool allowGdi)
         {
             if (path.Length == 0) { Dispose(); return true; }
-            if (System.IO.Path.GetExtension(path).Equals(".chd", StringComparison.OrdinalIgnoreCase))
+            GameFileKind kind = GameFile.KindOf(path);
+            if (kind == GameFileKind.Chd)
             {
                 var image = new CHDImage();
                 if (image.Open(path, allowGdi) < 0)
@@ -37,9 +38,9 @@ namespace PX86
             try
             {
                 path = System.IO.Path.GetFullPath(path);
-                switch (System.IO.Path.GetExtension(path).ToLowerInvariant())
+                switch (kind)
                 {
-                    case ".cue":
+                    case GameFileKind.Cue:
                     {
                         CueSheet cue = CueSheet.Open(path);
                         foreach (var t in cue.Tracks)
@@ -47,16 +48,20 @@ namespace PX86
                                 t.Mode == "MODE2/2352" ? 24 : 16, t.Audio, t.Path, (long)t.Index0 * 2352));
                         break;
                     }
-                    case ".iso":
+                    case GameFileKind.Image:
                     {
+                        byte[] first = new byte[16];
+                        using (FileStream image = new(path, FileMode.Open, FileAccess.Read, FileShare.Read)) image.ReadAtLeast(first, first.Length, false);
+                        bool raw = GameFile.IsRawSector(first);
+                        int size = raw ? 2352 : 2048;
                         long length = new FileInfo(path).Length;
-                        if (length <= 0 || length % 2048 != 0 || length / 2048 > int.MaxValue)
-                            throw new InvalidDataException("Invalid ISO length.");
-                        int count = (int)(length / 2048);
-                        tracks.Add(new Track(1, 0, 0, count, count, 2048, 0, false, path, 0));
+                        if (length <= 0 || length % size != 0 || length / size > int.MaxValue)
+                            throw new InvalidDataException("Invalid disc image length.");
+                        int count = (int)(length / size);
+                        tracks.Add(new Track(1, 0, 0, count, count, size, !raw ? 0 : first[15] == 2 ? 24 : 16, false, path, 0));
                         break;
                     }
-                    case ".gdi" when allowGdi:
+                    case GameFileKind.Gdi when allowGdi:
                     {
                         string[] lines = File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
                         if (lines.Length < 2 || !int.TryParse(lines[0].Trim(), out int count) || count != lines.Length - 1 || count > 99)

@@ -47,7 +47,7 @@ internal static partial class Cdp
         path = Path.GetFullPath(path);
         if (!File.Exists(path) && !Directory.Exists(path)) throw new RpcError(5, "Game not found");
         Consoles type = request.System.Length != 0 ? SystemType(request.System)
-            : CdpLaunch.ConsoleForGameFile(path) ?? throw RpcError.Invalid("This game's system is not clear from its file type: give system");
+            : CdpLaunch.ConsoleForGameFile(path) ?? throw RpcError.Invalid("This game's system is not clear from its file: give system");
         // A run started with -console registers that console alone (see ListSystems): refuse
         // before the running game is stopped.
         if (!GameConsole.GrpcTargets.Any(entry => entry.Type == type))

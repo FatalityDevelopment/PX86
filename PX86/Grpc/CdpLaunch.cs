@@ -38,15 +38,14 @@ public static class CdpLaunch
         return true;
     }
 
-    // A game given as a bare path becomes the launch game; its console follows from the file type
-    // when only one console opens it.
+    // A game given as a bare path becomes the launch game; its console follows from the file.
     public static void SelectGame(ref string gameFile, ref Consoles? console)
     {
         if (game.Length == 0) return;
         if (gameFile.Length != 0) throw new ArgumentException("Give the game once: as -game or as a bare path.");
         gameFile = game;
         console ??= ConsoleForGameFile(gameFile) ??
-            throw new ArgumentException("This game's console is not clear from its file type: give -console.");
+            throw new ArgumentException("This game's console is not clear from its file: give -console.");
     }
 
     private static string Value(string[] args, ref int i)
@@ -62,9 +61,10 @@ public static class CdpLaunch
         return int.TryParse(value, out int port) && port is >= 0 and <= 65535 ? port : null;
     }
 
-    // The one console whose game files have this file's extension; null when none or several do.
+    // By what is in the file. When nothing in it says so, the one console whose game files have its extension.
     internal static Consoles? ConsoleForGameFile(string path)
     {
+        if (GameDatabase.GameDB.ConsoleOf(path) is { } console) return console;
         string extension = Path.GetExtension(path).ToLowerInvariant();
         // A .bin is a cartridge or a CD of several consoles.
         if (extension is "" or ".bin") return null;

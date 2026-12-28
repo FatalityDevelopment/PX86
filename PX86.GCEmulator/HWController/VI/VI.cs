@@ -62,8 +62,8 @@ namespace PX86.GCEmulator.HWController
             uint sampleCycles = (RAM.HW_REGS[CLOCK] & 0x00010000) != 0 ? 18u : 36u;
             ulong halfCycles = (ulong)halfWidth * sampleCycles;
             // Programming timing mid-field can shorten a half-line/frame.
-            HalfLineCycles %= halfCycles;
-            HalfLine %= frameLines;
+            if (HalfLineCycles >= halfCycles) HalfLineCycles %= halfCycles;
+            if (HalfLine >= frameLines) HalfLine %= frameLines;
             bool pending = false;
             while (cycles != 0)
             {
@@ -76,8 +76,10 @@ namespace PX86.GCEmulator.HWController
                     uint v = (interrupt >> 16) & 0x7FF;
                     if (h != 0 && v != 0)
                     {
-                        uint targetLine = (v - 1) * 2 + (h - 1) / halfWidth;
-                        ulong targetCycle = (ulong)((h - 1) % halfWidth) * sampleCycles;
+                        uint line = 0, dot = h - 1;
+                        if (dot >= halfWidth) (line, dot) = Math.DivRem(dot, halfWidth);
+                        uint targetLine = (v - 1) * 2 + line;
+                        ulong targetCycle = (ulong)dot * sampleCycles;
                         if (targetLine == HalfLine && targetCycle >= HalfLineCycles && targetCycle < end)
                             interrupt |= 0x80000000;
                     }
@@ -97,7 +99,7 @@ namespace PX86.GCEmulator.HWController
                     if (HalfLine == frameLines) HalfLine = 0;
                 }
             }
-            uint horizontal = (uint)(HalfLineCycles / sampleCycles) + (HalfLine & 1) * halfWidth + 1;
+            uint horizontal = (uint)HalfLineCycles / sampleCycles + (HalfLine & 1) * halfWidth + 1;
             RAM.HW_REGS[BEAM] = ((HalfLine / 2 + 1) << 16) | horizontal;
             if (pending) PI.SetInterrupt(PI.IRQ.VI);
             else PI.ClearInterrupt(PI.IRQ.VI);

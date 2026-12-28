@@ -45,7 +45,8 @@ namespace PX86
                 return;
             }
 
-            if (System.IO.Path.GetExtension(PathName).Equals(".chd", StringComparison.OrdinalIgnoreCase))
+            GameFileKind kind = GameFile.KindOf(PathName);
+            if (kind == GameFileKind.Chd)
             {
                 if (!allowCHD) throw new InvalidDataException("CHD is not supported by this console.");
                 var image = new CHDImage();
@@ -74,7 +75,7 @@ namespace PX86
             }
 
             CueSheet.Track? cueTrack = null;
-            if (System.IO.Path.GetExtension(PathName).Equals(".cue", StringComparison.OrdinalIgnoreCase))
+            if (kind == GameFileKind.Cue)
             {
                 var cue = CueSheet.Open(PathName);
                 cueTrack = cue.Tracks[0];

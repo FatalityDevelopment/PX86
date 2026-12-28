@@ -97,7 +97,7 @@ namespace PX86.PS2Emulator.HWController
             socketMappings.Clear();
         }
 
-        private void Inject(ushort guestPort, byte[] guestIp, IPEndPoint source, byte[] payload, int length)
+        private void Inject(ushort guestPort, byte[] guestIp, IPEndPoint source, ushort sourcePort, byte[] payload, int length)
         {
             if (source.AddressFamily != AddressFamily.InterNetwork || length < 0 || length > 1472 || IPv4.IsZeroAddress(guestIp, 0))
                 return;
@@ -124,7 +124,7 @@ namespace PX86.PS2Emulator.HWController
             IPv4.WriteBE16(frame, ip + 10, IPv4.Checksum(frame, ip, 20));
 
             const int udp = ip + 20;
-            IPv4.WriteBE16(frame, udp, (ushort)source.Port);
+            IPv4.WriteBE16(frame, udp, sourcePort);
             IPv4.WriteBE16(frame, udp + 2, guestPort);
             IPv4.WriteBE16(frame, udp + 4, (ushort)(8 + length));
             IPv4.WriteBE16(frame, udp + 6, 0);
@@ -137,7 +137,7 @@ namespace PX86.PS2Emulator.HWController
             IPv4.WriteBE16(frame, udp + 6, checksum);
 
             if (Dev9.DEBUG_DEV9)
-                ConsoleOutput.PrintLine(ConsoleColor.DarkMagenta, $"[DEV9 UDP RX] {source.Address}:{source.Port} -> {IPv4.FormatAddress(guestIp, 0)}:{guestPort} bytes={length}");
+                ConsoleOutput.PrintLine(ConsoleColor.DarkMagenta, $"[DEV9 UDP RX] {source.Address}:{sourcePort} -> {IPv4.FormatAddress(guestIp, 0)}:{guestPort} bytes={length}");
             receiveFrame(frame, frameLength);
         }
 
@@ -159,6 +159,7 @@ namespace PX86.PS2Emulator.HWController
             private IPEndPoint lastEndpoint;
             private uint lastDestinationIp;
             private ushort lastDestinationPort;
+            private int dnsPort; // Where its DNS requests went; replies from there are from port 53 to the guest.
             private bool disposed;
 
             public Socket Socket => socket;
@@ -198,6 +199,11 @@ namespace PX86.PS2Emulator.HWController
                 if (disposed)
                     return false;
 
+                if (destinationPort == 53)
+                {
+                    destinationPort = NetworkSettings.RePort(destinationPort);
+                    dnsPort = destinationPort;
+                }
                 IPEndPoint endpoint = GetEndpoint(destinationIp, destinationPort);
 
                 if (Dev9.DEBUG_DEV9)
@@ -263,7 +269,7 @@ namespace PX86.PS2Emulator.HWController
                         if (length <= 0)
                             break;
                         if (remote is IPEndPoint endpoint)
-                            owner.Inject(guestPort, guestIp, endpoint, receiveBuffer, length);
+                            owner.Inject(guestPort, guestIp, endpoint, endpoint.Port == dnsPort ? (ushort)53 : (ushort)endpoint.Port, receiveBuffer, length);
                     }
                     catch (SocketException ex) when (SocketUtil.IsWouldBlock(ex))
                     {

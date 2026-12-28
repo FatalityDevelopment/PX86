@@ -13,7 +13,7 @@ namespace PX86.PS2Emulator
     /// Reads and edits Sony's BWNETCNF network configuration save without booting a PS2 utility.
     /// Accepts an extracted memory-card directory or an 8 MiB raw PS2 memory-card image.
     /// </summary>
-    public sealed class NetCNF
+    public sealed partial class NetCNF
     {
         // The BWNETCNF index and combination files are plain text.
         // Interface/device .dat files are encoded using the console's supplied i.Link ID.
@@ -80,7 +80,8 @@ namespace PX86.PS2Emulator
 
         // Returns false if the card or BWNETCNF profile is absent. This NEVER creates files.
         // Invalid or undecodable existing profiles throw, so Save cannot overwrite them blindly.
-        public bool LoadFromMC(string path)
+        // Without a file name the first profile is loaded.
+        public bool LoadFromMC(string path, string? wanted = null)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
@@ -150,6 +151,11 @@ namespace PX86.PS2Emulator
                     continue;
                 }
 
+                if (wanted != null && !wanted.Equals(fields[2].Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 byte[]? candidate = ReadCandidate("BWNETCNF/" + fields[2].Trim());
 
                 if (candidate == null)
@@ -198,9 +204,10 @@ namespace PX86.PS2Emulator
             imageCard = nextImage;
             profileFile = nextFile;
             indexText = nextIndex;
+            creating = false;
 
             profileLines.Clear();
-            profileLines.AddRange(nextContent.Replace("\r\n", "\n").Split('\n'));
+            profileLines.AddRange(nextContent.Replace("\r\n", "\n").TrimEnd('\n').Split('\n'));
             changed.Clear();
 
             // Defaults apply only to a loaded profile whose directives omit a setting.
@@ -403,6 +410,11 @@ namespace PX86.PS2Emulator
                 throw new InvalidOperationException("Call LoadFromMC() successfully before saving a network profile.");
             }
 
+            if (creating)
+            {
+                AddCombination();
+            }
+
             // Update only the fields that were changed. Preserve other directives.
             if (changed.Contains("dhcp"))
             {
@@ -433,6 +445,11 @@ namespace PX86.PS2Emulator
                 }
             }
 
+            if (changed.Contains("gateway"))
+            {
+                SetDefaultRoute(Dhcp ? "0.0.0.0" : DefaultGateway);
+            }
+
             if (changed.Contains("dns1") || changed.Contains("dns2"))
             {
                 // For Ethernet, static DNS servers are expressed as nameserver commands.
@@ -443,11 +460,6 @@ namespace PX86.PS2Emulator
             if (changed.Contains("mtu"))
             {
                 SetLine("mtu", Mtu.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            }
-
-            if (changed.Contains("gateway"))
-            {
-                SetDefaultRoute(Dhcp ? "0.0.0.0" : DefaultGateway);
             }
 
             // Build the complete profile and encode .dat files for this console.
@@ -749,6 +761,7 @@ namespace PX86.PS2Emulator
         private void SetFlag(string key, bool enabled)
         {
             // Flag directives are written as 'dhcp' or '-dhcp'.
+            int place = profileLines.Count;
             for (int i = profileLines.Count - 1; i >= 0; i--)
             {
                 string line = profileLines[i].Trim();
@@ -756,10 +769,11 @@ namespace PX86.PS2Emulator
                 if (line == key || line == "-" + key || line.StartsWith(key + " ", StringComparison.Ordinal))
                 {
                     profileLines.RemoveAt(i);
+                    place = i;
                 }
             }
 
-            profileLines.Add(enabled ? key : "-" + key);
+            profileLines.Insert(Math.Min(place, profileLines.Count), enabled ? key : "-" + key);
         }
 
         private void SetNameservers()
@@ -814,7 +828,7 @@ namespace PX86.PS2Emulator
 
         private byte[]? ReadFile(string relative)
         {
-            if (cardPath == null || profileFile == null)
+            if (cardPath == null)
             {
                 throw new InvalidOperationException("No memory card has been loaded.");
             }
@@ -830,7 +844,7 @@ namespace PX86.PS2Emulator
 
         private void WriteFile(string relative, byte[] contents)
         {
-            if (cardPath == null || profileFile == null)
+            if (cardPath == null)
             {
                 throw new InvalidOperationException("No memory card has been loaded.");
             }
@@ -1024,7 +1038,7 @@ namespace PX86.PS2Emulator
 
         // This backend updates the existing FAT and directory entries in place.
         // It does not recreate the memory-card filesystem or modify other saves.
-        private sealed class RawCard
+        private sealed partial class RawCard
         {
             private readonly byte[] image;
             private readonly int stride;
@@ -1306,8 +1320,9 @@ namespace PX86.PS2Emulator
 
                 // Grow the parent directory's FAT chain when its slots are full.
                 var chain = Chain(parent);
+                int slot = FreeSlot(chain, count);
 
-                if (count >= chain.Count * 2)
+                if (slot >= chain.Count * 2)
                 {
                     int extra = Allocate();
                     SetFat(chain[^1], 0x80000000u | (uint)extra);
@@ -1315,27 +1330,32 @@ namespace PX86.PS2Emulator
                 }
 
                 int fileCluster = Allocate();
-                int entryOffset = Offset(allocationOffset + chain[count / 2], (count % 2) * 512);
+                int entryOffset = Offset(allocationOffset + chain[slot / 2], (slot % 2) * 512);
                 WriteEntry(entryOffset, name, isDir ? 2 : 0, fileCluster, isDir);
 
                 // New subdirectories get '.' and '..' entries.
                 if (isDir)
                 {
                     int newDirectoryDot = Offset(allocationOffset + fileCluster, 0);
-                    WriteEntry(newDirectoryDot, ".", 2, parent, true);
-                    W32(newDirectoryDot + 0x14, (uint)count);
+                    WriteEntry(newDirectoryDot, ".", 0, parent, true);
+                    W32(newDirectoryDot + 0x14, (uint)slot);
                     TouchOffset(newDirectoryDot);
                     WriteEntry(Offset(allocationOffset + fileCluster, 512), "..", 0, 0, true);
                 }
 
                 // Update the directory's entry count and its parent metadata.
-                int parentDot = Offset(allocationOffset + parent, 0);
-                W32(parentDot + 4, (uint)(count + 1));
-                TouchOffset(parentDot);
-
-                if (parent != root)
+                if (slot == count)
                 {
-                    UpdateDirectoryLength(root, parent, count + 1);
+                    if (parent == root)
+                    {
+                        int parentDot = Offset(allocationOffset + parent, 0);
+                        W32(parentDot + 4, (uint)(count + 1));
+                        TouchOffset(parentDot);
+                    }
+                    else
+                    {
+                        UpdateDirectoryLength(root, parent, count + 1);
+                    }
                 }
 
                 return new Entry { Name = name, Offset = entryOffset, Cluster = fileCluster, Length = isDir ? 2 : 0, Directory = isDir };
@@ -1364,7 +1384,7 @@ namespace PX86.PS2Emulator
             private void WriteEntry(int offset, string name, int length, int cluster, bool isDir)
             {
                 Array.Clear(image, offset, 512);
-                W16(offset, isDir ? 0x8427 : 0x8417);
+                W16(offset, isDir ? 0x8427 : 0x8497);
                 W32(offset + 4, (uint)length);
                 W32(offset + 0x10, (uint)cluster);
 

@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics;
 using Processor = PX86.XBOXEmulator.DSP.DSP;
 namespace PX86.XBOXEmulator.HWController
 {
@@ -166,20 +167,27 @@ namespace PX86.XBOXEmulator.HWController
             return 0;
         }
 
+        // The list that last visited each descriptor address.
+        private readonly uint[] nodeVisits = new uint[0x4000];
+        private uint nodeVisit;
+        private readonly uint[] descriptorWords = new uint[7];
+
         private int TransferDSP(Processor dsp,ref DMAState s)
         {
             // A complete DMA command list transfers data before reporting EOL.
             // Circular descriptor chains cannot complete synchronously; reject rather than hang the host.
-            Span<uint> descriptor=stackalloc uint[7];
-            Span<byte> visited=stackalloc byte[0x4000/8];visited.Clear();
+            uint[] descriptor=descriptorWords;
+            if(++nodeVisit==0){Array.Clear(nodeVisits);nodeVisit=1;}
             while((s.Next&0x4000)==0)
             {
-                uint node=s.Next&0x3FFF;int bit=(int)(node&7),index=(int)(node>>3);
-                if((visited[index]&(1<<bit))!=0)return -2;
-                visited[index]|=(byte)(1<<bit);
+                uint node=s.Next&0x3FFF;
+                if(nodeVisits[node]==nodeVisit)return -2;
+                nodeVisits[node]=nodeVisit;
                 int descriptorSpace=DMAAddress(node,out uint descriptorAddress);
                 if(descriptorSpace<0)return -2;
-                for(uint i=0;i<7;i++)if(dsp.Read(descriptorSpace,descriptorAddress+i,out descriptor[(int)i])<0)return -2;
+                uint* plain=dsp.DataSpan(descriptorSpace,descriptorAddress,7);
+                if(plain!=null)new ReadOnlySpan<uint>(plain,7).CopyTo(descriptor);
+                else for(uint i=0;i<7;i++)if(dsp.Read(descriptorSpace,descriptorAddress+i,out descriptor[(int)i])<0)return -2;
                 uint control=descriptor[1],count=descriptor[2],buffer=(control>>5)&15,format=(control>>10)&7;
                 if((control&0x200C)!=0)return -2;
                 bool output=(control&2)!=0,interleave=(control&1)!=0;
@@ -228,7 +236,33 @@ namespace PX86.XBOXEmulator.HWController
                     if (span != null)
                     {
                         int total = (int)samples;
-                        if (output)
+                        if (format == 2 || format == 6)
+                        {
+                            // 24 bits in the top (2) or low (6) part of each 32-bit slot.
+                            uint* from = output ? span : (uint*)data, to = output ? (uint*)data : span;
+                            int i = 0;
+                            if (format == 6)
+                            {
+                                var low = Vector128.Create(0xFFFFFFu);
+                                if (output) new ReadOnlySpan<uint>(from, total).CopyTo(new Span<uint>(to, total));
+                                else
+                                {
+                                    for (; i <= total - 4; i += 4) (Vector128.Load(from + i) & low).Store(to + i);
+                                    for (; i < total; i++) to[i] = from[i] & 0xFFFFFF;
+                                }
+                            }
+                            else if (output)
+                            {
+                                for (; i <= total - 4; i += 4) (Vector128.Load(from + i) << 8).Store(to + i);
+                                for (; i < total; i++) to[i] = from[i] << 8;
+                            }
+                            else
+                            {
+                                for (; i <= total - 4; i += 4) (Vector128.Load(from + i) >>> 8).Store(to + i);
+                                for (; i < total; i++) to[i] = from[i] >> 8;
+                            }
+                        }
+                        else if (output)
                         {
                             for (int i = 0; i < total; i++)
                             {

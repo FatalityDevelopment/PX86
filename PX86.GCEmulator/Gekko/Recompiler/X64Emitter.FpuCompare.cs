@@ -128,6 +128,7 @@ namespace PX86.GCEmulator.Gekko
             EmitFeGuard(pc, retiredBefore);
             int lane = op.Index is Assembly.OpIndexes.ASM_PS_CMPO1 or Assembly.OpIndexes.ASM_PS_CMPU1 ? 8 : 0;
             int a = 128 + op.Ra * 16 + lane, b = 128 + op.Rb * 16 + lane;
+            int ra = op.Ra, rb = op.Rb;
             int field = op.Rd >> 2;
             comparisonField = field;
             // Ordered operands (no NaN): FCMPU/FCMPO change only the CR field
@@ -146,11 +147,10 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x0f, 0x2e, 0xc1);              // ucomiss xmm0,xmm1, already ordered
             else if (!fpRunActive)
             {
-                Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a); // movsd xmm0,[FRA]
-                Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b); // ucomisd xmm0,[FRB]
+                EmitCompareOperands(ra, rb, lane);
                 nanOperand = Near(0x8a);                 // jp
             }
-            else EmitCompareInRun(a, b, unordered);
+            else EmitCompareInRun(a, b, ra, rb, lane, unordered);
             Bytes(0xba); Dword(4);                    // GT
             CmovCrBit(0x42, CrLt);                    // cmovb
             CmovCrBit(0x44, CrEq);                    // cmovz
@@ -194,11 +194,16 @@ namespace PX86.GCEmulator.Gekko
         // The compare with the guest MXCSR loaded. An infinity or NaN, which may raise a
         // flag, and two operands that are equal only because subnormals count as zero
         // are compared again with the host's. LDMXCSR leaves the result in EFLAGS.
-        private void EmitCompareInRun(int a, int b, Action unordered)
+        private void EmitCompareOperands(int ra, int rb, int lane)
+        {
+            EmitFprXmm(0, ra, lane);
+            if (lane == 0) EmitFprOperand(0x66, 0x2e, 0, rb);                             // ucomisd xmm0,FRB
+            else { Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(128 + rb * 16 + lane); }
+        }
+        private void EmitCompareInRun(int a, int b, int ra, int rb, int lane, Action unordered)
         {
             int first = CheckExponent(a), second = a == b ? -1 : CheckExponent(b);
-            Bytes(0xf2, 0x0f, 0x10, 0x81); Dword(a);
-            Bytes(0x66, 0x0f, 0x2e, 0x81); Dword(b);
+            EmitCompareOperands(ra, rb, lane);
             int equal = Near(0x84);
             int resume = length;
             DeferStub(equal, () =>

@@ -557,7 +557,7 @@ namespace PX86.Setup
 
             Heading(Welcome, update ? "Update PX86" : "Welcome to PX86", update
                 ? "PX86 is on this computer already. This setup brings it to version " + Installation.Version + ", and can add or remove consoles."
-                : "PX86 plays the games of 14 consoles, all in one place. This setup puts it on your computer in a few steps.");
+                : "PX86 plays the games of multiple consoles, all in one place. This setup puts it on your computer in a few steps.");
             string[] facts = update
                 ? new[] { "What stays", "Your settings and game library", "Your save states and memory cards", "Your screenshots and recordings" }
                 : new[] { "What you need", "Windows 10 or 11, 64-bit", "A graphics card with current Vulkan drivers", "Your own games" };

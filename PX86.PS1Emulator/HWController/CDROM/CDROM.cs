@@ -75,8 +75,9 @@ namespace PX86.PS1Emulator.HWController
                 if (reset) Reset();
                 return true;
             }
-            if (Path.GetExtension(path).Equals(".cue", StringComparison.OrdinalIgnoreCase)) return SetCue(path, reset);
-            if (Path.GetExtension(path).Equals(".chd", StringComparison.OrdinalIgnoreCase)) return SetCHD(path, reset);
+            GameFileKind kind = GameFile.KindOf(path);
+            if (kind == GameFileKind.Cue) return SetCue(path, reset);
+            if (kind == GameFileKind.Chd) return SetCHD(path, reset);
             FileStream? file = null;
             try
             {

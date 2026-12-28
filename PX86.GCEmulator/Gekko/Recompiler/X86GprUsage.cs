@@ -93,6 +93,66 @@ namespace PX86.GCEmulator.Gekko
             }
         }
 
+        internal static uint FprWrites(in Assembly.ICacheEntry op)
+        {
+            switch ((int)(op.Raw32 >> 26))
+            {
+                case 48: case 49: case 50: case 51: case 56: case 57: case 59: case 63:
+                    return 1u << op.Rd;
+                case 4:
+                    return op.Index is Assembly.OpIndexes.ASM_PSQ_STX or Assembly.OpIndexes.ASM_PSQ_STUX or
+                        Assembly.OpIndexes.ASM_DCBZ_L ? 0 : 1u << op.Rd;
+                case 31:
+                    return op.Index is Assembly.OpIndexes.ASM_LFSX or Assembly.OpIndexes.ASM_LFSUX or
+                        Assembly.OpIndexes.ASM_LFDX or Assembly.OpIndexes.ASM_LFDUX ? 1u << op.Rd : 0;
+                default:
+                    return 0;
+            }
+        }
+
+        // FPRs whose host copy the emitted code would use (see X64Emitter.HostFprs).
+        internal static uint FprReads(in Assembly.ICacheEntry op)
+        {
+            int primary = (int)(op.Raw32 >> 26);
+            if (primary is 60 or 61) return 1u << op.Rd;
+            if (primary is not (4 or 59 or 63)) return 0;
+            uint a = 1u << op.Ra, b = 1u << op.Rb, c = 1u << op.FC;
+            switch (op.Index)
+            {
+                case Assembly.OpIndexes.ASM_FADD: case Assembly.OpIndexes.ASM_FADDS: case Assembly.OpIndexes.ASM_FSUB:
+                case Assembly.OpIndexes.ASM_FSUBS: case Assembly.OpIndexes.ASM_FDIV: case Assembly.OpIndexes.ASM_FDIVS:
+                case Assembly.OpIndexes.ASM_FCMPO: case Assembly.OpIndexes.ASM_FCMPU:
+                case Assembly.OpIndexes.ASM_PS_ADD: case Assembly.OpIndexes.ASM_PS_SUB: case Assembly.OpIndexes.ASM_PS_DIV:
+                case Assembly.OpIndexes.ASM_PS_CMPO0: case Assembly.OpIndexes.ASM_PS_CMPU0:
+                case Assembly.OpIndexes.ASM_PS_MERGE00: case Assembly.OpIndexes.ASM_PS_MERGE01:
+                case Assembly.OpIndexes.ASM_PS_MERGE10: case Assembly.OpIndexes.ASM_PS_MERGE11:
+                case Assembly.OpIndexes.ASM_PS_MADDS0: case Assembly.OpIndexes.ASM_PS_MADDS1:
+                case Assembly.OpIndexes.ASM_PS_SUM0: case Assembly.OpIndexes.ASM_PS_SUM1:
+                    return a | b;
+                case Assembly.OpIndexes.ASM_PS_CMPO1: case Assembly.OpIndexes.ASM_PS_CMPU1:
+                case Assembly.OpIndexes.ASM_PS_MULS0: case Assembly.OpIndexes.ASM_PS_MULS1:
+                    return a;
+                case Assembly.OpIndexes.ASM_FMUL: case Assembly.OpIndexes.ASM_FMULS: case Assembly.OpIndexes.ASM_PS_MUL:
+                    return a | c;
+                case Assembly.OpIndexes.ASM_FMADD: case Assembly.OpIndexes.ASM_FMADDS: case Assembly.OpIndexes.ASM_FMSUB:
+                case Assembly.OpIndexes.ASM_FMSUBS: case Assembly.OpIndexes.ASM_FNMADD: case Assembly.OpIndexes.ASM_FNMADDS:
+                case Assembly.OpIndexes.ASM_FNMSUB: case Assembly.OpIndexes.ASM_FNMSUBS: case Assembly.OpIndexes.ASM_FSEL:
+                case Assembly.OpIndexes.ASM_PS_MADD: case Assembly.OpIndexes.ASM_PS_MSUB: case Assembly.OpIndexes.ASM_PS_NMADD:
+                case Assembly.OpIndexes.ASM_PS_NMSUB: case Assembly.OpIndexes.ASM_PS_SEL:
+                    return a | b | c;
+                case Assembly.OpIndexes.ASM_FRSP: case Assembly.OpIndexes.ASM_FRES: case Assembly.OpIndexes.ASM_FRSQRTE:
+                case Assembly.OpIndexes.ASM_FCTIW: case Assembly.OpIndexes.ASM_FCTIWZ: case Assembly.OpIndexes.ASM_FMR:
+                case Assembly.OpIndexes.ASM_FNEG: case Assembly.OpIndexes.ASM_FABS: case Assembly.OpIndexes.ASM_FNABS:
+                case Assembly.OpIndexes.ASM_PS_MR: case Assembly.OpIndexes.ASM_PS_NEG: case Assembly.OpIndexes.ASM_PS_ABS:
+                case Assembly.OpIndexes.ASM_PS_NABS: case Assembly.OpIndexes.ASM_PS_RES: case Assembly.OpIndexes.ASM_PS_RSQRTE:
+                    return b;
+                case Assembly.OpIndexes.ASM_PSQ_STX: case Assembly.OpIndexes.ASM_PSQ_STUX:
+                    return 1u << op.Rd;
+                default:
+                    return 0;
+            }
+        }
+
         // Source GPRs (approximate; ranking only).
         private static uint GprReads(in Assembly.ICacheEntry op)
         {

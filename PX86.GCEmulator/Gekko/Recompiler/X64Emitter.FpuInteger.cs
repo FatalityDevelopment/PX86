@@ -24,6 +24,7 @@ namespace PX86.GCEmulator.Gekko
                 Bytes(0x41, 0x83, 0xe9, 1);            // sub r9d,1
                 Bytes(0x41, 0x81, 0xf9); Dword(1053); // exponent 1..1053
                 int precise = Near(0x83);              // jae (zero/subnormal/large/NaN)
+                int convert = length;
                 Bytes(0xf2, 0x0f, 0x2c, 0xc0);         // cvttsd2si eax,xmm0
                 Bytes(0x41, 0x89, 0xc0);               // r8d = result
                 Bytes(0xf2, 0x0f, 0x2a, 0xc8);         // cvtsi2sd xmm1,eax
@@ -52,6 +53,10 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.ICacheEntry full = op;
                 DeferStub(precise, () =>
                 {
+                    // Either zero converts there as well.
+                    Bytes(0x66, 0x49, 0x0f, 0x7e, 0xc1);   // movq r9,xmm0
+                    Bytes(0x4d, 0x01, 0xc9);               // add r9,r9
+                    Patch(Near(0x84), convert);
                     if (inRun) StmxcsrRbx(MxcsrSavedOffset);
                     EmitFpuIntegerFull(ref full, pc, retiredBefore);
                     if (inRun) LdmxcsrRbx(MxcsrSavedOffset);

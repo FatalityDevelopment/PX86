@@ -57,7 +57,7 @@ namespace PX86
             liveAnalogPending = false;
             if (kind == 1)
             {
-                liveDiscs = settingsUI.DiscLibrary(GameConsole.ActiveType).Where(d => IsDiscFile(d.File)).ToArray();
+                liveDiscs = settingsUI.DiscLibrary(GameConsole.ActiveType).Where(d => IsDiscFile(d.File) || IsDiscFor(d.File)).ToArray();
                 liveSelected = -1;
                 liveScroll = 0;
                 liveFile = string.Empty;
@@ -82,6 +82,9 @@ namespace PX86
             SetFocus(settingsWindow);
             InvalidateRect(settingsWindow, IntPtr.Zero, false);
         }
+
+        private static bool IsDiscFor(string path) =>
+            GameDatabase.GameDB.ConsoleOf(path) == GameConsole.ActiveType && GameFile.KindOf(path) != GameFileKind.Executable;
 
         private static bool IsDiscFile(string path)
         {
@@ -218,7 +221,7 @@ namespace PX86
             {
                 string? file = UserInterface.PickDiscFile(settingsWindow, GameConsole.ActiveType,
                     liveFile.Length == 0 ? null : Path.GetDirectoryName(liveFile));
-                if (file != null && IsDiscFile(file)) { liveFile = file; liveError = string.Empty; }
+                if (file != null && (IsDiscFile(file) || IsDiscFor(file))) { liveFile = file; liveError = string.Empty; }
             }
             else if (clicked == 20) ScrollLiveDiscs(-1);
             else if (clicked == 21) ScrollLiveDiscs(1);
@@ -245,7 +248,7 @@ namespace PX86
                 bool disc = liveOverlay == 1;
                 bool hotSwap = clicked == 3; // the others open the tray
                 string value = clicked == 6 ? string.Empty : disc ? SelectedDisc : (liveInserted ? "1" : "0") + livePort;
-                if (disc && clicked != 6 && (!IsDiscFile(value) || !File.Exists(value))) { liveError = "Disc image not found or unsupported."; return; }
+                if (disc && clicked != 6 && (!File.Exists(value) || !IsDiscFile(value) && !IsDiscFor(value))) { liveError = "Disc image not found or unsupported."; return; }
                 var command = disc ? (hotSwap ? CrossThreadCMD.CMD.HotSwapDisc : CrossThreadCMD.CMD.EjectSwapDisc) : CrossThreadCMD.CMD.ControllerPadState;
                 liveResult = null;
                 livePending = true;

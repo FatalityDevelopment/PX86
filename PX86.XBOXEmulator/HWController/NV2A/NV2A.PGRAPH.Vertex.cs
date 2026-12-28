@@ -153,10 +153,10 @@ namespace PX86.XBOXEmulator.HWController
                     kelvinIndexStateB &= ~0xFC00u;
                     return 0;
                 case >= 0x16D0 and < 0x16E0:
-                    graphConstants[0x3F * 4 + (method - 0x16D0) / 4] = data;
+                    graphConstants[0x3F * 4 + (method - 0x16D0) / 4] = data; constantsChanged = true;
                     return 0;
                 case >= 0x16E0 and < 0x1710:
-                    graphConstants[0x3C * 4 + (method - 0x16E0) / 4] = data;
+                    graphConstants[0x3C * 4 + (method - 0x16E0) / 4] = data; constantsChanged = true;
                     return 0;
                 case 0x1710:
                 case 0x1714:

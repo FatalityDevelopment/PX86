@@ -26,6 +26,8 @@ namespace PX86.XBOXEmulator.GPU
             internal readonly uint[] Words = new uint[MaxSteps * 4];
             internal int Count;
             internal uint Final0, Final1;
+            internal uint DirectColor, DirectAlpha;
+            internal bool Direct, Short;
             // Registers the program reads before writing them: bit n is the color of
             // register n, bit 16+n its alpha.
             internal uint EntryReads;
@@ -80,7 +82,209 @@ namespace PX86.XBOXEmulator.GPU
                     Words[i * 2] = steps[i].Inputs;
                     Words[i * 2 + 1] = steps[i].Flags;
                 }
+                BuildFormulas();
             }
+
+            // The program as one formula per half: a product, plus a second product, times more
+            // factors, then a scale. Values stay within 0..1, so clamps and factors of one
+            // between the steps change nothing. A factor is a byte: bits 0-2 texture 0-3,
+            // diffuse, specular or one of two constants, then alpha, one minus, and in use.
+            private struct Formula { internal uint First, Second, Rest, Scale; internal bool Zero, Bad; }
+            private const uint FactorAlpha = 8, FactorInverse = 16, FactorUsed = 32, FactorOne = 64;
+            private static readonly Formula[] values = new Formula[32]; // color and alpha of each register, only while building
+            private static readonly Formula None = new() { Bad = true }, Nothing = new() { Zero = true };
+            internal const int ShortWords = 8;
+            private const uint ShortFog = 1u << 6, ShortSum = 1u << 7, ShortZeroColor = 1u << 8, ShortZeroAlpha = 1u << 9;
+            private uint constantA, constantB;
+
+            // The formulas that need only texture 0, once each: diffuse, specular, a constant.
+            private const uint TextureColor = 1, TextureAlpha = 2, DiffuseColor = 4, DiffuseAlpha = 8, SpecularColor = 16, SpecularAlpha = 32,
+                ConstantColor = 64, ConstantAlpha = 128, DirectZero = 1u << 15, DirectScale = 7u << 16, DirectFog = 1u << 19, DirectSum = 1u << 20,
+                ShortForm = 1u << 30, NotDirect = 1u << 31;
+
+            // The color form goes to a free word of the first sampler. A direct draw has one
+            // texture at most: the constant factor (red, green, blue, alpha), the fog color and
+            // the alpha form take the place of the third sampler. Registers from 0x1800.
+            internal const int DirectWord = 0x18DC / 4;
+            internal void WriteDirect(Span<uint> registers, uint stages)
+            {
+                bool direct = Direct && (stages & ~31u) == 0;
+                registers[DirectWord - 0x1800 / 4] = (direct ? DirectColor : NotDirect) | (Short ? ShortForm : 0);
+                if (!direct) return;
+                Span<uint> words = registers.Slice((0x1900 - 0x1800) / 4, 8);
+                for (int shift = 16, i = 0; i < 3; shift -= 8, i++) words[i] = Constant(registers, DirectColor, shift);
+                words[3] = Constant(registers, DirectAlpha, 24);
+                words[7] = DirectAlpha;
+                uint fog = registers[(0x1980 - 0x1800) / 4];
+                for (int shift = 16, i = 4; i < 7; shift -= 8, i++) words[i] = BitConverter.SingleToUInt32Bits(Unorm(fog, shift));
+            }
+            internal static bool IsDirect(uint form) => (form & NotDirect) == 0;
+            internal static bool IsShort(uint form) => (form & ShortForm) != 0;
+            private static float Unorm(uint word, int shift) => ((word >> shift) & 255) * (1f / 255f);
+            private static uint Constant(ReadOnlySpan<uint> registers, uint form, int shift)
+            {
+                float value = 1;
+                if ((form & (ConstantColor | ConstantAlpha)) != 0)
+                    value = Unorm(registers[(0x1880 - 0x1800) / 4 + (int)((form >> 8) & 127)], (form & ConstantAlpha) != 0 ? 24 : shift);
+                if ((form & DirectZero) != 0) value = 0;
+                value *= Factor((form & DirectScale) >> 16);
+                return BitConverter.SingleToUInt32Bits(value);
+            }
+            private static float Factor(uint scale) => scale switch { 2 => 2f, 4 => 4f, 6 => 0.5f, _ => 1f };
+
+            private Formula Value(uint field, bool alpha, uint first, uint second)
+            {
+                uint r = field & 15, mapping = field >> 5;
+                if (r == 0) return Zero(field) ? Nothing : One(field) ? default : None;
+                bool useAlpha = (field & 16) != 0;
+                if (mapping is not (0 or 1 or 6) || (alpha && !useAlpha)) return None;
+                Formula value;
+                uint constant = r == 1 ? first : r == 2 ? second : r == 3 && !useAlpha ? 0x1980u : 0;
+                if (constant != 0)
+                {
+                    if (constantA == 0 || constantA == constant) { constantA = constant; value = new Formula { First = FactorUsed | 6 }; }
+                    else if (constantB == 0 || constantB == constant) { constantB = constant; value = new Formula { First = FactorUsed | 7 }; }
+                    else return None;
+                    if (useAlpha) value.First |= FactorAlpha;
+                }
+                else value = values[(int)(r + (useAlpha ? 16u : 0u))];
+                if (mapping != 1) return value;
+                if (value.Zero) return default;
+                // One minus a single factor.
+                if (value.Bad || value.First == 0 || value.First > 255 || (value.First & FactorInverse) != 0 || value.Second != 0 || value.Rest != 0 || value.Scale != 0) return None;
+                value.First |= FactorInverse;
+                return value;
+            }
+            // Products are kept in order, first factor lowest: ((a*b)*c)*d.
+            private static Formula Multiply(in Formula x, in Formula y)
+            {
+                if (x.Bad || y.Bad) return None;
+                if (x.Zero || y.Zero) return Nothing;
+                if (y.First == 0 && y.Scale == 0) return x;
+                if (x.First == 0 && x.Scale == 0) return y;
+                if (x.Scale != 0 || y.Scale != 0) return None;
+                bool single = y.First <= 255 && y.Second == 0 && y.Rest == 0;
+                if (!single && (x.First > 255 || x.Second != 0 || x.Rest != 0)) return None;
+                Formula product = single ? x : y;
+                uint factor = single ? y.First : x.First;
+                if (product.Second == 0 && product.Rest == 0 && product.First >> 24 == 0) product.First |= factor << Free(product.First);
+                else if (product.Rest >> 24 == 0) product.Rest |= factor << Free(product.Rest);
+                else return None;
+                return product;
+            }
+            private static int Free(uint factors) => factors == 0 ? 0 : factors <= 0xFF ? 8 : factors <= 0xFFFF ? 16 : 24;
+            private static Formula Add(in Formula x, in Formula y)
+            {
+                if (x.Bad || y.Bad) return None;
+                if (x.Zero) return y;
+                if (y.Zero) return x;
+                if (x.Second != 0 || x.Rest != 0 || x.Scale != 0 || y.Second != 0 || y.Rest != 0 || y.Scale != 0) return None;
+                return new Formula { First = x.First == 0 ? FactorOne : x.First, Second = y.First == 0 ? FactorOne : y.First };
+            }
+            private static Formula Scale(Formula value, uint scale)
+            {
+                if (scale == 0) return value;
+                if (scale is not (2 or 4 or 6) || value.Bad || value.Scale != 0) return None;
+                if (scale == 6 && value.Second != 0) return None; // halved before the sum is clamped
+                if (!value.Zero) value.Scale = scale;
+                return value;
+            }
+
+            private void Run(in Op op, bool alpha, out Formula ab, out Formula cd, out Formula sum)
+            {
+                uint first = 0x1880 + ((op.Flags >> 12) & 7) * 4, second = 0x18A0 + ((op.Flags >> 15) & 7) * 4, scale = (op.Flags >> 18) & 7;
+                ab = cd = Nothing;
+                if ((op.Flags & UseAB) != 0)
+                {
+                    ab = Value(op.Inputs >> 24, alpha, first, second);
+                    if ((op.Flags & OneB) == 0) ab = (op.Flags & DotAB) != 0 ? None : Multiply(ab, Value((op.Inputs >> 16) & 255, alpha, first, second));
+                }
+                if ((op.Flags & UseCD) != 0)
+                {
+                    cd = Value((op.Inputs >> 8) & 255, alpha, first, second);
+                    if ((op.Flags & OneD) == 0) cd = (op.Flags & DotCD) != 0 ? None : Multiply(cd, Value(op.Inputs & 255, alpha, first, second));
+                }
+                sum = Scale((op.Flags & Mux) != 0 ? None : Add(ab, cd), scale);
+                ab = Scale(ab, scale); cd = Scale(cd, scale);
+            }
+
+            private void BuildFormulas()
+            {
+                Array.Fill(values, None);
+                constantA = constantB = 0;
+                values[0] = values[12] = values[13] = values[16] = values[29] = Nothing;
+                for (uint i = 0; i < 6; i++)
+                {
+                    uint register = i < 4 ? 8 + i : i;
+                    values[(int)register].Bad = values[(int)register + 16].Bad = false;
+                    values[(int)register].First = FactorUsed | i;
+                    values[(int)register + 16].First = FactorUsed | FactorAlpha | i;
+                }
+                values[28] = values[24];
+                for (int i = 0; i < Count; i++)
+                {
+                    ref Op color = ref steps[i * 2], alpha = ref steps[i * 2 + 1];
+                    Run(in color, false, out Formula ab, out Formula cd, out Formula sum);
+                    Run(in alpha, true, out Formula alphaAB, out Formula alphaCD, out Formula alphaSum);
+                    if ((color.Flags & 0xF0) != 0)
+                    {
+                        values[(int)((color.Flags >> 4) & 15)] = ab;
+                        if ((color.Flags & BlueAB) != 0) values[(int)((color.Flags >> 4) & 15) + 16] = None;
+                    }
+                    if ((color.Flags & 15) != 0)
+                    {
+                        values[(int)(color.Flags & 15)] = cd;
+                        if ((color.Flags & BlueCD) != 0) values[(int)(color.Flags & 15) + 16] = None;
+                    }
+                    if ((color.Flags & 0xF00) != 0) values[(int)((color.Flags >> 8) & 15)] = sum;
+                    if ((alpha.Flags & 0xF0) != 0) values[(int)((alpha.Flags >> 4) & 15) + 16] = alphaAB;
+                    if ((alpha.Flags & 15) != 0) values[(int)(alpha.Flags & 15) + 16] = alphaCD;
+                    if ((alpha.Flags & 0xF00) != 0) values[(int)((alpha.Flags >> 8) & 15) + 16] = alphaSum;
+                }
+                uint a = Final0 >> 24, b = (Final0 >> 16) & 255, c = (Final0 >> 8) & 255, d = Final0 & 255;
+                Formula alphaResult = Value((Final1 >> 8) & 255, true, 0x19AC, 0x19B0), result;
+                bool fog = false, added = false;
+                // V1+R0, clamped, in place of R0.
+                if ((Final1 & 0xFF) == (FinalA | FinalC | FinalSum | 0x80) && a == 0x13 && b == 0x0E && c == 3) { result = values[12]; fog = added = true; }
+                else switch (Final1 & (FinalA | FinalC | FinalD | FinalProduct | FinalSum))
+                {
+                    case 0: result = Nothing; break;
+                    case FinalC: result = Value(c, false, 0x19AC, 0x19B0); break;
+                    case FinalD: result = Value(d, false, 0x19AC, 0x19B0); break;
+                    case FinalA | FinalC when a == 0x13 && c == 3: result = Value(b, false, 0x19AC, 0x19B0); fog = true; break;
+                    default: result = None; break;
+                }
+                DirectColor = DirectForm(in result) | (fog ? DirectFog : 0) | (added ? DirectSum : 0);
+                DirectAlpha = DirectForm(in alphaResult);
+                Direct = ((DirectColor | DirectAlpha) & NotDirect) == 0;
+                Short = !result.Bad && !alphaResult.Bad && Count * 4 + ShortWords <= Words.Length;
+                if (!Short) return;
+                Span<uint> formula = Words.AsSpan(Count * 4, ShortWords);
+                formula[0] = result.First; formula[1] = result.Second; formula[2] = result.Rest;
+                formula[3] = result.Scale | (alphaResult.Scale << 3) | (fog ? ShortFog : 0) | (added ? ShortSum : 0) |
+                    (result.Zero ? ShortZeroColor : 0) | (alphaResult.Zero ? ShortZeroAlpha : 0);
+                formula[4] = alphaResult.First; formula[5] = alphaResult.Second; formula[6] = alphaResult.Rest;
+                formula[7] = (Math.Max(constantA, 0x1880) - 0x1800) / 4 | ((Math.Max(constantB, 0x1880) - 0x1800) / 4 << 16);
+            }
+
+            private uint DirectForm(in Formula value)
+            {
+                if (value.Bad || value.Second != 0 || value.Rest != 0) return NotDirect;
+                if (value.Zero) return DirectZero;
+                uint form = value.Scale << 16, last = 0, factors = value.First;
+                // The first two in either order.
+                if (factors > 255 && Kind(factors & 7) > Kind((factors >> 8) & 7)) factors = (factors & 0xFFFF0000) | ((factors & 255) << 8) | ((factors >> 8) & 255);
+                for (; factors != 0; factors >>= 8)
+                {
+                    uint source = factors & 7, kind = Kind(source);
+                    if (kind <= last || source is 1 or 2 or 3 || (factors & FactorInverse) != 0) return NotDirect;
+                    last = kind;
+                    form |= ((factors & FactorAlpha) != 0 ? 2u : 1u) << (int)((kind - 1) * 2);
+                    if (kind == 4) form |= ((source == 6 ? constantA : constantB) - 0x1880) / 4 << 8;
+                }
+                return form;
+            }
+            private static uint Kind(uint source) => source < 4 ? 1 : source > 5 ? 4 : source - 2;
 
             private uint BuildFinal(uint word0, uint word1)
             {
@@ -218,14 +422,42 @@ namespace PX86.XBOXEmulator.GPU
                 {
                     program.Batch = combinerBatch;
                     program.Offset = NV2A.DrawDataLimit + combinerWords;
-                    program.Words.AsSpan(0, program.Count * 4).CopyTo(words.AsSpan(program.Offset));
-                    combinerWords += program.Count * 4;
+                    int length = program.Count * 4 + (program.Short ? CombinerProgram.ShortWords : 0);
+                    program.Words.AsSpan(0, length).CopyTo(words.AsSpan(program.Offset));
+                    combinerWords += length;
                 }
                 words[registers + 0x1940 / 4] = (uint)program.Count | ((uint)program.Offset << 8);
                 words[registers + 0x1944 / 4] = program.Final0;
                 words[registers + 0x1948 / 4] = program.Final1;
                 DropUnusedStages(ref words[registers + 0x199C / 4], words.AsSpan(registers + 0x19CC / 4, 4), program.EntryReads);
+                for (int stage = 0; stage < 4; stage++)
+                    if (((words[registers + 0x199C / 4] >> (stage * 5)) & 31) != 0)
+                        WriteSampler(words.AsSpan((int)transfer.Mask + NV2A.DrawTextures + stage * 16, 16), words[registers + 0x19F4 / 4 + stage],
+                            words[registers + 0x19CC / 4 + stage], words[registers + 0x19BC / 4 + stage], words.AsSpan(registers + 0x18C0 / 4 + stage * 8, 8));
+                program.WriteDirect(words.AsSpan(registers + 0x1800 / 4), words[registers + 0x199C / 4]);
             }
+        }
+
+        // What the pixel shader needs to pick the level of a stage: extent and bias, the
+        // level range, and flags. Goes where the combiner registers were.
+        private static void WriteSampler(ReadOnlySpan<uint> texture, uint filter, uint control, uint address, Span<uint> sampler)
+        {
+            bool rect = texture[3] != 0, cube = texture[11] != 0, volume = texture[10] != 1;
+            for (int i = 0; i < 3; i++) sampler[i] = BitConverter.SingleToUInt32Bits(rect ? 1f : texture[i == 2 ? 10 : i + 1]);
+            sampler[3] = BitConverter.SingleToUInt32Bits(((int)(filter << 19) >> 19) / 256f);
+            uint levels = Math.Clamp(texture[6], 1u, 15u), minFilter = (filter >> 16) & 63, magFilter = (filter >> 24) & 15;
+            uint flags = (cube ? 1u : 0) | (rect ? 2u : 0) | (volume ? 4u : 0) | (minFilter == 2 ? 16u : 0) | (magFilter == 2 ? 32u : 0);
+            if (volume || (!cube && ((address & 7) == 4 || ((address >> 8) & 7) == 4))) flags |= 8;
+            float low = -float.MaxValue, high = float.MaxValue;
+            if (!rect && levels > 1 && minFilter >= 3)
+            {
+                high = Math.Min(((control >> 6) & 4095) / 256f, levels - 1);
+                low = Math.Min(((control >> 18) & 4095) / 256f, high);
+                flags |= 64 | (minFilter is 5 or 6 ? 128u : 0) | (minFilter is 4 or 6 ? 256u : 0);
+            }
+            sampler[4] = BitConverter.SingleToUInt32Bits(low);
+            sampler[5] = BitConverter.SingleToUInt32Bits(high);
+            sampler[6] = flags;
         }
 
         // A plain texture fetch that no combiner and no later stage reads.

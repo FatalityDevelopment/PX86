@@ -14,8 +14,10 @@ namespace PX86.XBOXEmulator.GPU
         // the software texture sampler and depth export, correct for every draw.
         // The others sample decoded and attachment images only: 1 exports depth
         // (DOT_ZW, polygon offset, imported depth), 2 has no export (depth is tested before
-        // shading), 3 declares depth unchanged, for draws that may discard.
-        private const uint KelvinVariants = 7;
+        // shading), 3 declares depth unchanged, for draws that may discard. 4 to 6 are
+        // lean versions of 2, 3 and 1; 7 to 9 are those without the combiner program,
+        // 10 to 12 take what 7 to 9 cannot: more textures, borders, longer formulas.
+        private const uint KelvinVariants = 13;
         // Concurrent startup pipeline builds: each holds a lot of memory, and past this
         // many the longest single build sets the time.
         private const int KelvinPipelineBuilders = 16;
@@ -1512,11 +1514,12 @@ namespace PX86.XBOXEmulator.GPU
             int registers = start + NV2A.DrawRasterRegisters - 0x1800 / 4;
             uint stages = words[registers + 0x199C / 4];
             bool software = false, volume = false;
-            bool plain = true;
+            bool plain = true, flat = true;
             for (int stage = 0; stage < 4; stage++)
             {
                 uint mode = (stages >> (stage * 5)) & 31;
                 plain &= mode <= 4;
+                flat &= mode <= 2;
                 if (software || mode is 0 or 4 or 5 or 10 or 17 || (words[registers + 0x19CC / 4 + stage] & 0x40000000) == 0) continue;
                 uint index = push->Index[stage];
                 bool attachment = Enhanced && (index & 255) != 0 && mode is not (3 or 11 or 12 or 14);
@@ -1524,18 +1527,25 @@ namespace PX86.XBOXEmulator.GPU
                 int e = start + NV2A.DrawTextures + stage * 16;
                 uint address = words[registers + 0x19BC / 4 + stage];
                 volume |= words[e + 10] != 1;
-                plain &= (index & 0x10000) == 0 && words[e + 4] is not (>= 0x2A and <= 0x36) &&
-                    (words[e + 11] != 0 || ((address & 7) != 4 && ((address >> 8) & 7) != 4));
+                bool color = words[e + 4] is not (>= 0x2A and <= 0x36);
+                flat &= color && words[e + 10] == 1 && words[e + 11] == 0;
+                plain &= (index & 0x10000) == 0 && color &&
+                    (attachment || words[e + 11] != 0 || ((address & 7) != 4 && ((address >> 8) & 7) != 4));
             }
             if (software) return 0;
             if (volume) return 1;
             // Early depth rejection can discard entire tiles after a buffer-to-image
             // upload. Export raster depth until a full depth clear replaces the import.
-            if (retainedDepthImported && (words[registers + 0x194C / 4] & 0x4000u) != 0) return plain ? 6u : 1u;
+            uint direct = plain && (stages & ~1u) == 0 && CombinerProgram.IsDirect(words[registers + CombinerProgram.DirectWord]) &&
+                (stages == 0 || words[start + NV2A.DrawTextures + 11] == 0) &&
+                (words[start] < 5 || (words[registers + 0x1990 / 4] & 16) == 0) ? 3u : 0u;
+            if (direct == 0 && flat && CombinerProgram.IsShort(words[registers + CombinerProgram.DirectWord]) &&
+                (words[start] < 5 || (words[registers + 0x1990 / 4] & 16) == 0)) { plain = true; direct = 6; }
+            if (retainedDepthImported && (words[registers + 0x194C / 4] & 0x4000u) != 0) return plain ? 6u + direct : 1u;
             // DOT_ZW and polygon offset change depth in the fragment shader.
             bool depthExport = words[start + 147] != 0;
             for (int stage = 0; stage < 4 && !depthExport; stage++) depthExport = ((stages >> (stage * 5)) & 31) == 10;
-            if (depthExport) return plain ? 6u : 1u;
+            if (depthExport) return plain ? 6u + direct : 1u;
             // Discard sources: alpha test, texture kill, clip-plane stages, stipple.
             bool discard = (words[registers + 0x194C / 4] & 0x1000) != 0 ||
                 (words[start] >= 5 && (words[registers + 0x1990 / 4] & 16) != 0);
@@ -1544,7 +1554,7 @@ namespace PX86.XBOXEmulator.GPU
                 uint mode = (stages >> (stage * 5)) & 31;
                 discard = mode == 5 || (mode != 0 && (words[registers + 0x19CC / 4 + stage] & 0x40000004) == 0x40000004);
             }
-            return (discard ? 3u : 2u) + (plain ? 2u : 0u);
+            return (discard ? 3u : 2u) + (plain ? 2u + direct : 0u);
         }
 
         private int CompleteKelvinQueries(SurfaceSlot slot)

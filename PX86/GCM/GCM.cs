@@ -23,7 +23,7 @@ namespace PX86
         public GCM(string path)
         {
             PathName = Path.GetFullPath(path);
-            if (Path.GetExtension(PathName).Equals(".rvz", StringComparison.OrdinalIgnoreCase)) rvz = new RvzImage(PathName);
+            if (GameFile.KindOf(PathName) == GameFileKind.Rvz) rvz = new RvzImage(PathName);
             else stream = new FileStream(PathName, FileMode.Open, FileAccess.Read, FileShare.Read);
             try
             {

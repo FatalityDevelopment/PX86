@@ -288,20 +288,12 @@ namespace PX86
                 }
             }
 
-            internal bool AddOrUpdate(GameInfo game)
+            internal bool Contains(string path) => paths.ContainsKey(NormalizeFilePath(path));
+
+            internal bool Add(GameInfo game)
             {
                 string path = NormalizeFilePath(game.FilePath);
-                if (path.Length > 0 && paths.TryGetValue(path, out int index))
-                {
-                    if (string.IsNullOrWhiteSpace(game.Title) || game.Artwork.Length > MaxArtworkBytes ||
-                        (game.DatabaseId <= 0 && game.Artwork.Length == 0)) return false;
-                    GameEntry entry = entries[index];
-                    entry.Name = game.Title;
-                    if (game.DatabaseId > 0) entry.DatabaseId = game.DatabaseId;
-                    if (game.Artwork.Length > 0) entry.Artwork = game.Artwork;
-                    entries[index] = entry;
-                    return true;
-                }
+                if (paths.ContainsKey(path)) return false;
                 if (game.MediaType > 2 || string.IsNullOrWhiteSpace(game.Title) ||
                     string.IsNullOrWhiteSpace(game.FilePath) || Encoding.UTF8.GetByteCount(game.Title) > MaxTextBytes ||
                     Encoding.UTF8.GetByteCount(game.FilePath) > MaxTextBytes || game.Artwork.Length > MaxArtworkBytes ||
@@ -322,36 +314,37 @@ namespace PX86
             }
         }
 
-        // Re-importing a resolved file refreshes metadata without replacing play history or settings.
-        public bool UpdateResolvedGame(GameInfo game)
+        // The file of a game is somewhere else now. Its save states, saved data and patches have the hash of
+        // its file name in theirs, and go along unless another game here still has that name.
+        internal bool MoveGame(string console, string from, string to)
         {
-            // The server can resolve artwork by filename even when its catalog
-            // lacks a matching game row (DatabaseId == 0). Let that cover refresh
-            // an existing library entry without changing play history or settings.
-            if (string.IsNullOrWhiteSpace(game.Title) || game.Artwork.Length > MaxArtworkBytes ||
-                (game.DatabaseId <= 0 && game.Artwork.Length == 0))
-                return false;
+            int index = Array.FindIndex(Games, game => string.Equals(game.FilePath, from, StringComparison.OrdinalIgnoreCase));
+            if (index < 0 || ContainsFilePath(to)) return false;
+            Games[index].FilePath = to;
 
-            string filePath = NormalizeFilePath(game.FilePath);
-            if (filePath.Length == 0 || Games == null) return false;
-
-            for (int i = 0; i < Games.Length; i++)
+            string name = Path.GetFileName(from), renamed = Path.GetFileName(to);
+            if (name == renamed || Array.Exists(Games, game => Path.GetFileName(game.FilePath) == name)) return true;
+            string hash = PatchFile.GameHash(name), next = PatchFile.GameHash(renamed);
+            foreach (string kind in (ReadOnlySpan<string>)["SaveStates", "RomData", "Patches"])
             {
-                if (!string.Equals(filePath, NormalizeFilePath(Games[i].FilePath), StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                GameEntry entry = Games[i];
-                entry.Name = game.Title;
-                if (game.DatabaseId > 0) entry.DatabaseId = game.DatabaseId;
-                if (game.Artwork.Length > 0)
+                DirectoryInfo folder = new(Path.Combine(AppContext.BaseDirectory, "Devices", "Consoles", console, kind));
+                if (!folder.Exists) continue;
+                foreach (FileSystemInfo item in folder.GetFileSystemInfos(hash + "*"))
                 {
-                    entry.Artwork = game.Artwork;
+                    string target = Path.Combine(folder.FullName, next + item.Name[hash.Length..]);
+                    if (Path.Exists(target)) continue;
+                    try
+                    {
+                        if (item is DirectoryInfo directory) directory.MoveTo(target);
+                        else ((FileInfo)item).MoveTo(target);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        ConsoleOutput.PrintLine(ConsoleColor.Red, "Unable to move " + item.FullName + ": " + e.Message);
+                    }
                 }
-                Games[i] = entry;
-                return true;
             }
-
-            return false;
+            return true;
         }
 
         public bool ContainsFilePath(string path)
@@ -365,7 +358,7 @@ namespace PX86
             return false;
         }
 
-        private static string NormalizeFilePath(string path)
+        internal static string NormalizeFilePath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return string.Empty;
 

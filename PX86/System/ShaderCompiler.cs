@@ -26,6 +26,11 @@ namespace PX86
         private const int OptimizePerformance = 2;
         private const uint SpirvMagic = 0x07230203;
 
+        // Raise with every new shaderc_shared.dll: cached shaders with another stamp are built again.
+        private const uint CompilerStamp = 1;
+        private const uint CacheMagic = 0x43535850; // "PXSC", then the stamp, then the SPIR-V
+        private const int CacheHeader = 8;
+
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr CompilerInitialize();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void CompilerRelease(IntPtr compiler);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr OptionsInitialize();
@@ -146,8 +151,13 @@ namespace PX86
             {
                 if (!File.Exists(path)) return false;
                 byte[] data = File.ReadAllBytes(path);
-                if (data.Length < 20 || (data.Length & 3) != 0 || BitConverter.ToUInt32(data) != SpirvMagic) return false;
-                spirv = data;
+                if (data.Length < CacheHeader + 20 || (data.Length & 3) != 0 || BitConverter.ToUInt32(data) != CacheMagic ||
+                    BitConverter.ToUInt32(data, 4) != CompilerStamp || BitConverter.ToUInt32(data, CacheHeader) != SpirvMagic)
+                {
+                    File.Delete(path);
+                    return false;
+                }
+                spirv = data[CacheHeader..];
                 return true;
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
@@ -160,7 +170,11 @@ namespace PX86
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllBytes(temporary, spirv);
+                var data = new byte[CacheHeader + spirv.Length];
+                BitConverter.TryWriteBytes(data, CacheMagic);
+                BitConverter.TryWriteBytes(data.AsSpan(4), CompilerStamp);
+                spirv.CopyTo(data, CacheHeader);
+                File.WriteAllBytes(temporary, data);
                 File.Move(temporary, path, overwrite: true);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { PipelineCacheFile.Delete(temporary); }

@@ -12,12 +12,13 @@ namespace PX86.GCEmulator.GX
         // Draw pipelines are selected, never built, while a game runs: every
         // pipeline any GX state can select is built by BuildDrawPipelines at
         // renderer initialization (with the same key and blend functions).
-        private int CreateDrawPipeline(uint topology, out VkPipeline pipeline)
+        private int CreateDrawPipeline(uint topology, int shader, out VkPipeline pipeline)
         {
             uint blend = RAM.GX_BP_REGS[0x41] & 0xFFFF;
             bool alpha = (RAM.GX_BP_REGS[0x43] & 7) == 1;
             bool constantAlphaEnabled = (RAM.GX_BP_REGS[0x42] & 0x100) != 0;
             ulong key = DrawBlendKey(blend, alpha, constantAlphaEnabled, topology);
+            key |= (ulong)PipelineShader(key, shader) << DrawShaderShift;
             // Consecutive draws nearly always use the previous pipeline.
             if (key == lastPipelineKey && lastPipeline != VkPipeline.Null) { pipeline = lastPipeline; return 0; }
             drawBlend = DrawBlendState(blend, alpha, key);
@@ -50,11 +51,15 @@ namespace PX86.GCEmulator.GX
                         for (uint blend = 0; blend <= 0xFFFF; blend++)
                         {
                             ulong key = DrawBlendKey(blend, alphaFormat != 0, constantAlphaEnabled != 0, topology);
-                            ulong pipelineKey = DrawPipelineKey(key);
-                            if (!keys.Add(pipelineKey)) continue;
-                            int shader = (pipelineKey & DualSourceKey) != 0 ? 2 : 1;
-                            ((first & shader) == 0 ? distinct : shared).Add((pipelineKey, topology, DrawBlendState(blend, alphaFormat != 0, key)));
-                            first |= shader;
+                            for (int variant = 0; variant < DrawShaders; variant++)
+                            {
+                                if (PipelineShader(key, variant) != variant) continue;
+                                ulong pipelineKey = DrawPipelineKey(key | (ulong)variant << DrawShaderShift);
+                                if (!keys.Add(pipelineKey)) continue;
+                                int shader = (pipelineKey & DualSourceKey) != 0 ? 1 << DrawShaders : 1 << variant;
+                                ((first & shader) == 0 ? distinct : shared).Add((pipelineKey, topology, DrawBlendState(blend, alphaFormat != 0, key)));
+                                first |= shader;
+                            }
                         }
             }
             foreach (var recipes in new[] { distinct, shared })
@@ -110,10 +115,9 @@ namespace PX86.GCEmulator.GX
             // PE constant alpha with alpha writes: the EFB alpha is the constant
             // itself (fragment output 0), not blended.
             bool constantAlpha = blendMode && alphaWrite && constantAlphaEnabled;
-            // A blend weighing with source alpha reads the TEV alpha from the
-            // dual-source fragment shader's output 1. Only those pipelines use
-            // that shader, so every pipeline's shader outputs match its blend.
-            bool dualSource = dualSourceBlend && blendMode && !subtractMode &&
+            // Only a constant alpha written under a source alpha blend needs two
+            // alphas; two outputs halve the blending rate.
+            bool dualSource = dualSourceBlend && constantAlpha && !subtractMode &&
                 (sourceFactor is 4 or 5 || destinationFactor is 4 or 5);
             return effective | ((ulong)topology << 16) | (alphaMatters ? 1ul << 18 : 0) |
                 (constantAlpha ? ConstantAlphaKey : 0) | (dualSource ? DualSourceKey : 0);
@@ -165,7 +169,7 @@ namespace PX86.GCEmulator.GX
         // are built with their complete blend state (all of it is in the key),
         // fixing the Src1 factors together with the shader's second output.
         private ulong DrawPipelineKey(ulong key) =>
-            dynamicBlend && (key & DualSourceKey) == 0 ? key & 0x3F002UL : key;
+            dynamicBlend && (key & DualSourceKey) == 0 ? key & (0x3F002UL | DrawShaderBits) : key;
 
         private int BuildDrawPipeline(ulong key, uint topology, VkPipelineColorBlendAttachmentState attachment, out VkPipeline pipeline)
         {
@@ -217,10 +221,10 @@ namespace PX86.GCEmulator.GX
             fixed (byte* entry = "main\0"u8)
             {
                 stages[0] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Vertex, module = drawVertexShader, pName = entry };
-                stages[1] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = (key & DualSourceKey) != 0 ? drawDualSourceShader : drawFragmentShader, pName = entry };
+                stages[1] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = (key & DualSourceKey) != 0 ? drawDualSourceShader : drawFragmentShaders[(int)(key >> DrawShaderShift)], pName = entry };
                 var info = new VkGraphicsPipelineCreateInfo
                 {
-                    pNext = &rendering, stageCount = 2, pStages = stages,
+                    pNext = &rendering, stageCount = key >> DrawShaderShift == DepthOnlyShader ? 1u : 2u, pStages = stages,
                     pVertexInputState = &input, pInputAssemblyState = &assembly, pViewportState = &viewport,
                     pRasterizationState = &rasterization, pMultisampleState = &multisample,
                     pDepthStencilState = &depthState, pColorBlendState = &colorBlend, pDynamicState = &dynamic,

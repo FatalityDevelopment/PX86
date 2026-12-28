@@ -29,6 +29,11 @@
   </ItemGroup>
   <!-- The shader compiler, beside PX86.exe. A copy step and not an item: an item would also go to every console's folder. -->
   <Target Name="CopyShaderCompiler" AfterTargets="Build">
+    <GetFileHash Files="$(MSBuildProjectDirectory)/../packaging/shaderc/shaderc_shared.dll" Algorithm="SHA256" HashEncoding="hex">
+      <Output TaskParameter="Hash" PropertyName="ShaderCompilerHash" />
+    </GetFileHash>
+    <Error Condition="'$(ShaderCompilerHash.ToUpperInvariant())' != 'FF7EB3639F2C72E99B0D904AF13401FF994C6471446B1E8792FE4C9250BB3D17'"
+           Text="shaderc_shared.dll changed: raise CompilerStamp in PX86/System/ShaderCompiler.cs, then put $(ShaderCompilerHash) here." />
     <Copy SourceFiles="$(MSBuildProjectDirectory)/../packaging/shaderc/shaderc_shared.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
   <ItemGroup>

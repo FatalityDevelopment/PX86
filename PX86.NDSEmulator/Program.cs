@@ -190,11 +190,6 @@ namespace PX86.NDSEmulator
                 ErrorMessageString = hw.cartridge.backup.Error;
                 return false;
             }
-            if (!string.Equals(Path.GetExtension(romFile), ".nds", StringComparison.OrdinalIgnoreCase))
-            {
-                ErrorMessageString = "Nintendo DS requires an .nds ROM.";
-                return false;
-            }
             try
             {
                 string path = Path.GetFullPath(romFile);

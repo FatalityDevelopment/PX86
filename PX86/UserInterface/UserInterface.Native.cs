@@ -383,6 +383,9 @@ namespace PX86
             }
         }
 
+        internal static string? PickMovedFile(ConsoleLibrary.ConsoleEntry console, string missing) =>
+            PickFile("Locate " + Path.GetFileName(missing), LibraryFilters(console), Path.GetDirectoryName(missing));
+
         internal static string? PickDiscFile(IntPtr popup, Consoles console, string? initialDirectory)
         {
             string patterns = console switch

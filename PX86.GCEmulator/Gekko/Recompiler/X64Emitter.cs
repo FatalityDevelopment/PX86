@@ -75,7 +75,7 @@ namespace PX86.GCEmulator.Gekko
         }
         private void LoadEdx(int r)
         {
-            if (eaxSource == r) { Bytes(0x89, 0xc2); return; }
+            if (eaxSource == r) { Bytes(0x89, 0xc2); return; }       // mov edx,eax
             if (IsCached(r)) Bytes(0x89, 0xea);                   // mov edx,ebp
             else if ((uint)r < 32) Bytes(0x8b, 0x51, (byte)(r * 4));
             else { Bytes(0x8b, 0x91); Dword(r * 4); }
@@ -87,6 +87,9 @@ namespace PX86.GCEmulator.Gekko
             else { Bytes(0x89, 0x81); Dword(r * 4); }
             if (IsCached(r)) Bytes(0x89, 0xc5);                   // mov ebp,eax
         }
+        // One memory instruction, unless the value is or will be wanted in EAX.
+        internal uint NextGprReads;
+        private bool UpdatesInPlace(int r) => eaxSource != r && (IsCached(r) || (NextGprReads & (1u << r)) == 0);
         private void ZeroEax() { Byte(0x31); Byte(0xc0); }
         private void Imm(byte opcode, int value)
         {
@@ -183,7 +186,7 @@ namespace PX86.GCEmulator.Gekko
                         uint value = unchecked((op.Ra == 0 ? 0 : constantValues[op.Ra]) + (uint)immediate);
                         MovGprImm(op.Rd, unchecked((int)value));
                     }
-                    else if (op.Rd == op.Ra && eaxSource != op.Ra)
+                    else if (op.Rd == op.Ra && UpdatesInPlace(op.Ra))
                     {
                         if (immediate != 0)
                         {
@@ -210,7 +213,7 @@ namespace PX86.GCEmulator.Gekko
                         uint value = or ? constantValues[op.Rd] | (uint)imm : constantValues[op.Rd] ^ (uint)imm;
                         MovGprImm(op.Ra, unchecked((int)value));
                     }
-                    else if (op.Ra == op.Rd && eaxSource != op.Rd)
+                    else if (op.Ra == op.Rd && UpdatesInPlace(op.Ra))
                     {
                         if (imm != 0)
                         {
@@ -308,7 +311,7 @@ namespace PX86.GCEmulator.Gekko
                             }
                             return true;
                         }
-                        if (op.Ra == op.Rd || op.Ra == op.Rb)
+                        if ((op.Ra == op.Rd || op.Ra == op.Rb) && UpdatesInPlace(op.Ra))
                         {
                             LoadEax(op.Ra == op.Rd ? op.Rb : op.Rd);
                             Bytes(op.Index == Assembly.OpIndexes.ASM_AND ? (byte)0x21 :
@@ -317,10 +320,12 @@ namespace PX86.GCEmulator.Gekko
                             return true;
                         }
                     }
-                    LoadEax(op.Rd);
-                    if (op.Index is Assembly.OpIndexes.ASM_ANDC or Assembly.OpIndexes.ASM_ORC)
+                    bool complement = op.Index is Assembly.OpIndexes.ASM_ANDC or Assembly.OpIndexes.ASM_ORC;
+                    if (complement) LoadEdx(op.Rb);
+                    bool swap = !complement && eaxSource == op.Rb;
+                    LoadEax(swap ? op.Rb : op.Rd);
+                    if (complement)
                     {
-                        LoadEdx(op.Rb);
                         Bytes(0xf7, 0xd2); // not edx: complemented source
                         Bytes(op.Index == Assembly.OpIndexes.ASM_ANDC ? (byte)0x21 : (byte)0x09,
                             0xd0); // and/or eax,edx
@@ -329,7 +334,7 @@ namespace PX86.GCEmulator.Gekko
                     {
                         Bytes(op.Index is Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_NAND ? (byte)0x23 :
                               op.Index is Assembly.OpIndexes.ASM_OR or Assembly.OpIndexes.ASM_NOR ? (byte)0x0b : (byte)0x33); // and/or/xor eax,[rcx+source]
-                        GprSource(0, op.Rb);
+                        GprSource(0, swap ? op.Rd : op.Rb);
                     }
                     if (op.Index is Assembly.OpIndexes.ASM_EQV or Assembly.OpIndexes.ASM_NAND or Assembly.OpIndexes.ASM_NOR)
                     {
@@ -375,9 +380,11 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_EXTSB:
                 case Assembly.OpIndexes.ASM_EXTSH:
                     // movsx eax,bpl needs REX (without it r/m 5 is CH).
-                    if (IsCached(op.Rd) && op.Index == Assembly.OpIndexes.ASM_EXTSB) Byte(0x40);
+                    bool forwarded = eaxSource == op.Rd;
+                    if (!forwarded && IsCached(op.Rd) && op.Index == Assembly.OpIndexes.ASM_EXTSB) Byte(0x40);
                     Byte(0x0f); Byte(op.Index == Assembly.OpIndexes.ASM_EXTSB ? (byte)0xbe : (byte)0xbf);
-                    if (IsCached(op.Rd)) Byte(0xc5);  // movsx eax,bpl / bp
+                    if (forwarded) Byte(0xc0);             // movsx eax,al / ax
+                    else if (IsCached(op.Rd)) Byte(0xc5);  // movsx eax,bpl / bp
                     else GprOperand(0, op.Rd); // movsx eax, [rcx + RS*4]
                     StoreEax(op.Ra);
                     if (op.Record != 0) RecordCr0();
@@ -385,7 +392,8 @@ namespace PX86.GCEmulator.Gekko
                 case Assembly.OpIndexes.ASM_MULLI:
                     // IMUL EAX, dword ptr [RCX+RA*4], sign-extended immediate.
                     bool shortMul = op.Displacement is >= -128 and <= 127;
-                    Byte(shortMul ? (byte)0x6b : (byte)0x69); GprSource(0, op.Ra);
+                    Byte(shortMul ? (byte)0x6b : (byte)0x69);
+                    if (eaxSource == op.Ra) Byte(0xc0); else GprSource(0, op.Ra);
                     if (shortMul) Byte((byte)op.Displacement); else Dword(op.Displacement);
                     StoreEax(op.Rd);
                     return true;

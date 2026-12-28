@@ -301,8 +301,9 @@ namespace PX86.GCEmulator.Gekko
             // The chain (with its unwind registration) and the shared handlers
             // occupy the start of the code arena, so every block reaches the
             // link and the handlers with rel32 jumps; they survive flushes.
-            byte[] chainCode = new X64Emitter().EmitRunX86Chain(cpu, out int linkOffset, out int resolveOffset);
-            int chainBytes = PlaceChainInArena(chainCode);
+            X64Emitter chain = new();
+            byte[] chainCode = chain.EmitRunX86Chain(cpu, out int linkOffset, out int resolveOffset);
+            int chainBytes = PlaceChainInArena(chainCode, chain.ChainPrologueBytes);
             if (chainBytes == 0)
             {
                 cpu.LastError = "Gekko native chain allocation failed.";
@@ -335,11 +336,9 @@ namespace PX86.GCEmulator.Gekko
 
         // The chain at the arena start: code, its unwind info and RUNTIME_FUNCTION.
         private static nint arenaFunctionTable;
-        private static int PlaceChainInArena(byte[] bytes)
+        private static int PlaceChainInArena(byte[] bytes, int prologueBytes)
         {
-            byte[] unwind = { 1, 16, 9, 0, 16, 0x42, 12, 0x70, 11, 0x60,
-                              10, 0x50, 9, 0xF0, 7, 0xE0, 5, 0xD0, 3, 0xC0,
-                              1, 0x30, 0, 0 };
+            byte[] unwind = X64Emitter.ChainUnwind(prologueBytes);
             int unwindOffset = (bytes.Length + 3) & ~3;
             int functionOffset = unwindOffset + unwind.Length;
             Marshal.Copy(bytes, 0, executableArena, bytes.Length);
@@ -353,21 +352,12 @@ namespace PX86.GCEmulator.Gekko
             return functionOffset + 12;
         }
 
-        private static nint AllocateCode(byte[] bytes, bool nativeChain = false)
+        private static nint AllocateCode(byte[] bytes)
         {
             // Blocks are JMP targets inside the single native chain frame.
-            // Standalone register tests retain the original RBX/R12 frame;
-            // the production chain additionally saves R13/R14/R15/RBP/RSI,
-            // which hold map pointers/tag and RAM page-stamp pointer/epoch.
-            // RtlAddFunctionTable must describe the EXACT prologue actually
-            // emitted; otherwise unwinding through a native MMU callback fails.
-            // RDI holds the Gekko cycle counter across native links.
+            // Standalone register tests retain the original RBX/R12 frame.
             const int runtimeFunctionSize = 12;
-            byte[] unwind = nativeChain
-                ? new byte[] { 1, 16, 9, 0, 16, 0x42, 12, 0x70, 11, 0x60,
-                               10, 0x50, 9, 0xF0, 7, 0xE0, 5, 0xD0, 3, 0xC0,
-                               1, 0x30, 0, 0 }
-                : new byte[] { 1, 7, 3, 0, 7, 0x42, 3, 0xC0, 1, 0x30, 0, 0 };
+            byte[] unwind = { 1, 7, 3, 0, 7, 0x42, 3, 0xC0, 1, 0x30, 0, 0 };
             int unwindOffset = (bytes.Length + 3) & ~3;
             int functionOffset = unwindOffset + unwind.Length;
             int allocationSize = checked(functionOffset + runtimeFunctionSize);

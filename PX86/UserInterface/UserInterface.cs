@@ -19,6 +19,7 @@ namespace PX86
         private readonly MainMenu mainMenu;
         private readonly SystemSettingsMenu consoleSettings;
         private readonly ApplicationSettingsMenu appSettings;
+        private readonly NetworkConfigMenu networkConfig;
         private readonly Queue<(bool Start, long Ticks, string? File)> trackingCommands = new();
 
         public void StartTracking(string? file = null)
@@ -76,6 +77,8 @@ namespace PX86
             Register(mainMenu);
             consoleSettings = new SystemSettingsMenu(mainMenu, () => Show("MainMenu"));
             Register(consoleSettings);
+            networkConfig = new NetworkConfigMenu(mainMenu, () => Show(consoleSettings.Name));
+            Register(networkConfig);
             mainMenu.SystemSettingsRequested = ShowConsoleSettings;
             window = new Window(true, width, height, borderless: ApplicationSettingsPage.SavedBorderless);
             appSettings = new ApplicationSettingsMenu(mainMenu, () => Show("MainMenu"), window.SetDisplayMode);
@@ -143,6 +146,11 @@ namespace PX86
             if (settings != null)
             {
                 settings.BindWindow(window);
+                settings.NetworkConfiguratorRequested = cards =>
+                {
+                    networkConfig.Open(cards);
+                    Show(networkConfig.Name);
+                };
                 consoleSettings.AddConsole(settings);
                 SettingsPage.RegisterPage(type, settings);
             }

@@ -46,6 +46,7 @@ namespace PX86.GCEmulator.HWController
             // One 32-byte DMA burst supplies eight signed stereo frames. DMAFR
             // selects the DSP rate independently of streaming playback/AISFR.
             ulong period = ((RAM.HW_REGS[AI.CONTROL] & 0x40) != 0 ? 15174UL : 10116UL) * 8;
+            if (AudioCycles + cycles < period) { AudioCycles += cycles; return 0; }
             ulong blocks = cycles / period;
             AudioCycles += cycles % period;
             blocks += AudioCycles / period;

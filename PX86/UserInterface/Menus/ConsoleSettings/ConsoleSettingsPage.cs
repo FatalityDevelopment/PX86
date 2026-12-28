@@ -31,6 +31,9 @@ namespace PX86.Menus.ConsoleSettings
         // Console settings are registered by the UI, which owns the live window.
         internal void BindWindow(Window window) => hostWindow = window;
 
+        internal Action<INetworkConfigurator>? NetworkConfiguratorRequested;
+        protected void OpenNetworkConfigurator(INetworkConfigurator cards) => NetworkConfiguratorRequested?.Invoke(cards);
+
         protected (int Width, int Height) GetWindowClientSize() => hostWindow?.GetClientSize() ?? (0, 0);
 
         // Generate presentation sizes from the rendered image dimensions, not the host monitor.

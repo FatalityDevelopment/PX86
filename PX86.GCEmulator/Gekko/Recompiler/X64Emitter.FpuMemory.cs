@@ -203,7 +203,7 @@ namespace PX86.GCEmulator.Gekko
             }
             else Bytes(0x43, 0x2b, 0x54, mapSib, 0x00);
             int fpr = 128 + op.Rd * 16;
-            int done;
+            int done, kept = -1, target = op.Rd;
             if (!store)
             {
                 if (bits == 64)
@@ -211,6 +211,7 @@ namespace PX86.GCEmulator.Gekko
                     Bytes(0x49, 0x8b, 0x04, 0x12); // mov rax,[r10+rdx]
                     Bytes(0x48, 0xc1, 0xc0, 32);   // rol rax,32 (PowerPC word order)
                     Bytes(0x48, 0x89, 0x81); Dword(fpr);
+                    kept = KeepFprRax(op.Rd);
                 }
                 else
                 {
@@ -236,6 +237,7 @@ namespace PX86.GCEmulator.Gekko
                         Bytes(0x66, 0x0f, 0x11, 0x81); Dword(fpr);     // movupd [FPR],xmm0
                     }
                     else { Bytes(0x66, 0x0f, 0xd6, 0x81); Dword(fpr); }
+                    int host = kept = KeepFpr(0, target, pse);
                     int resumeAt = length;
                     int nanOrInfinity = special;
                     if (fpRunActive)
@@ -246,7 +248,7 @@ namespace PX86.GCEmulator.Gekko
                         {
                             Bytes(0x41, 0x81, 0xfb); Dword(0x01000000);
                             int nanStub = Near(0x82);           // exponent 255
-                            DeferStub(nanStub, () => EmitLoadSingleSpecial(fpr, pse, resumeAt));
+                            DeferStub(nanStub, () => EmitLoadSingleSpecial(fpr, pse, resumeAt, host, target));
                             Bytes(0xa9); Dword(0x007fffff);     // test eax,mantissa
                             int zero = Near(0x84); Patch(zero, convertAt);
                             StmxcsrRbx(MxcsrScratchOffset);
@@ -258,7 +260,7 @@ namespace PX86.GCEmulator.Gekko
                         });
                     }
                     if (nanOrInfinity >= 0)
-                        DeferStub(nanOrInfinity, () => EmitLoadSingleSpecial(fpr, pse, resumeAt));
+                        DeferStub(nanOrInfinity, () => EmitLoadSingleSpecial(fpr, pse, resumeAt, host, target));
                 }
             }
             else
@@ -281,16 +283,20 @@ namespace PX86.GCEmulator.Gekko
             // Bus/MMU: unaligned, unmapped, device or code page, protected
             // (EDX = EA on every edge): the shared handler.
             ulong metadata = SlowMetadata(pc, retiredBefore, bits, op.Rd, store, update, op.Ra);
-            deferredMemory.Add((unaligned, crossesPage, tagMiss, metadata, done, HandlerFloatingMemory, -1));
+            deferredMemory.Add((unaligned, crossesPage, tagMiss, metadata, done, HandlerFloatingMemory, kept < 0 ? -1 : kept << 8 | target));
             return true;
         }
 
         // Exact NaN/infinity expansion of a loaded single (shared handler).
-        private void EmitLoadSingleSpecial(int fpr, bool pse, int resumeAt)
+        private void EmitLoadSingleSpecial(int fpr, bool pse, int resumeAt, int host, int target)
         {
             Bytes(0x41, 0xb9); Dword(fpr);   // r9d = target FPR offset
-            Bytes(0x4c, 0x8d, 0x15); int lfsResume = length; Dword(0); Patch(lfsResume, resumeAt);
+            Bytes(0x4c, 0x8d, 0x15); int lfsResume = length; Dword(0);
             JumpToHandler(pse ? HandlerLoadSinglePse : HandlerLoadSingle);
+            if (host < 0) { Patch(lfsResume, resumeAt); return; }
+            Patch(lfsResume, length);
+            ReloadHostFpr(host, target);
+            Patch(LongJump(), resumeAt);
         }
     }
 }

@@ -10,6 +10,13 @@ namespace PX86.GCEmulator.Gekko
         private void EmitFprXmm(int xmm, int reg, int lane = 0)
         {
             // movsd xmm,[rcx+FPR] (all arithmetic operands are fetched before a write).
+            int host = HostOf(reg, lane != 0);
+            if (host >= 0)
+            {
+                EmitMovaps(xmm, host);
+                if (lane != 0) Bytes(0x66, 0x0f, 0x15, (byte)(0xc0 | xmm << 3 | xmm)); // unpckhpd xmm,xmm
+                return;
+            }
             Bytes(0xf2, 0x0f, 0x10, (byte)(0x81 | (xmm << 3)));
             Dword(128 + reg * 16 + lane);
         }
@@ -44,6 +51,7 @@ namespace PX86.GCEmulator.Gekko
             pairedXmm0 = pairedXmm3 = -1;
             constantGprs = 0;
             if (fallThroughOnly) return;
+            ForgetHostFprs();
 
             supervisorChecked = false;
             fpSectionEnabled = false;
@@ -242,6 +250,7 @@ namespace PX86.GCEmulator.Gekko
                 // also lets a following paired load forward from the write.
                 Bytes(0x66, 0x0f, 0x14, 0xc0); // unpcklpd xmm0,xmm0
                 Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + target * 16); // movupd [FPR],xmm0
+                KeepFpr(0, target, pair: true);
             }
             else
             {
@@ -254,6 +263,7 @@ namespace PX86.GCEmulator.Gekko
                     EmitXmmFpr(0, target, 8);
                     Patch(noPair, length);
                 }
+                KeepFpr(0, target, pair: false);
             }
         }
 
@@ -307,19 +317,19 @@ namespace PX86.GCEmulator.Gekko
             {
                 case Assembly.OpIndexes.ASM_FADD: case Assembly.OpIndexes.ASM_FADDS:
                     EmitFprXmm(0, op.Ra);
-                    Bytes(0xf2, 0x0f, 0x58, 0x81); Dword(128 + op.Rb * 16);
+                    EmitFprOperand(0xf2, 0x58, 0, op.Rb);
                     break;
                 case Assembly.OpIndexes.ASM_FSUB: case Assembly.OpIndexes.ASM_FSUBS:
                     EmitFprXmm(0, op.Ra);
-                    Bytes(0xf2, 0x0f, 0x5c, 0x81); Dword(128 + op.Rb * 16);
+                    EmitFprOperand(0xf2, 0x5c, 0, op.Rb);
                     break;
                 case Assembly.OpIndexes.ASM_FMUL: case Assembly.OpIndexes.ASM_FMULS:
                     EmitFprXmm(0, op.Ra);
-                    Bytes(0xf2, 0x0f, 0x59, 0x81); Dword(128 + op.FC * 16);
+                    EmitFprOperand(0xf2, 0x59, 0, op.FC);
                     break;
                 case Assembly.OpIndexes.ASM_FDIV: case Assembly.OpIndexes.ASM_FDIVS:
                     EmitFprXmm(0, op.Ra);
-                    Bytes(0xf2, 0x0f, 0x5e, 0x81); Dword(128 + op.Rb * 16);
+                    EmitFprOperand(0xf2, 0x5e, 0, op.Rb);
                     break;
                 case Assembly.OpIndexes.ASM_FRSP:
                     EmitFprXmm(0, op.Rb);
@@ -370,13 +380,13 @@ namespace PX86.GCEmulator.Gekko
                         EmitFprXmm(0, op.Rb);
                         EmitFprXmm(1, op.Ra);
                         if (subtract) { Bytes(0x66, 0x0f, 0x57, 0x05); RipConstant(DoubleSigns); }
-                        Bytes(0xc4, 0xe2, 0xf1, 0xb9, 0x81); Dword(128 + op.FC * 16); // vfmadd231sd xmm0,xmm1,[C]
+                        EmitFmaFpr(0xb9, 0, op.FC, pair: false);             // vfmadd231sd xmm0,xmm1,C
                     }
                     else
                     {
                         EmitFprXmm(0, op.Ra);
-                        Bytes(0xf2, 0x0f, 0x59, 0x81); Dword(128 + op.FC * 16);
-                        Bytes(0xf2, 0x0f, subtract ? (byte)0x5c : (byte)0x58, 0x81); Dword(128 + op.Rb * 16);
+                        EmitFprOperand(0xf2, 0x59, 0, op.FC);
+                        EmitFprOperand(0xf2, subtract ? (byte)0x5c : (byte)0x58, 0, op.Rb);
                     }
                     if (negate) { Bytes(0x66, 0x0f, 0x57, 0x05); RipConstant(DoubleSigns); }
                     break;

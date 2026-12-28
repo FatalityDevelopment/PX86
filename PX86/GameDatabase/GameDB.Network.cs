@@ -97,11 +97,9 @@ namespace PX86.GameDatabase
             string region = game.Region.Trim().ToUpperInvariant();
             string serial = game.Serial.Trim();
 
-            // Genesis cartridge headers contain country codes and padded product numbers,
-            // not the canonical region and serial fields accepted by GameDB.
+            // Genesis cartridge headers contain country codes, not the regions accepted by GameDB.
             if (console == "GENESIS")
             {
-                serial = serial.Replace(" ", string.Empty);
                 region = region switch
                 {
                     "J" or "1" or "JAP" or "JPN" => "JAPAN",

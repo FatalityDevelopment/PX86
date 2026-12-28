@@ -4,8 +4,10 @@
 // the pixel shader by about 40%. KelvinShaderVariant selects explicit depth
 // export for imported depth attachments and draws that modify fragment depth.
 // KELVIN_PLAIN keeps only what most draws use: 2D and cube textures without
-// borders, comparisons, dependent fetches or guest memory taps.
-#if !defined(KELVIN_NO_DEPTH_EXPORT)&&!defined(KELVIN_DEPTH_UNCHANGED)&&!defined(KELVIN_PLAIN)
+// borders, comparisons, dependent fetches or guest memory taps. KELVIN_DIRECT
+// is for one 2D texture at most and combiners that come down to a product,
+// KELVIN_SHORT for 2D textures and a longer formula.
+#if !defined(KELVIN_NO_DEPTH_EXPORT)&&!defined(KELVIN_DEPTH_UNCHANGED)&&!defined(KELVIN_PLAIN)&&!defined(KELVIN_SHORT)
 #define KELVIN_VOLUMES
 #endif
 #include "Kelvin.glsl"
@@ -16,59 +18,48 @@
             layout(location=7) in vec4 backPrimary;
             layout(location=8) in vec4 backSecondary;
             layout(location=0) out vec4 color;
+            // The same words, four at a time.
+            layout(set=0,binding=2,std430) readonly buffer DrawVectors { uvec4 words[]; } drawVectors;
             layout(set=1,binding=0) uniform sampler2D enhancedColor[8];
             // Textures decoded for this batch (all levels, cube faces as layers);
             // the size is DecodedEntries (KelvinDecode.cs).
             layout(set=2,binding=0) uniform sampler2DArray decodedTexture[160];
             // Combiner register file. Selectors come from the draw's state and are
-            // the same for every pixel, so a uniform switch picks a plain register:
-            // no indexed array (indexed VGPRs / scratch on the host GPU). Combiners
-            // write only registers 4, 5 and 8-13 (v0, v1, t0-t3, spare0, spare1);
-            // 1-3 are the constants and fog, 14 and 15 belong to the final
+            // the same for every pixel, so uniform branches pick a plain register:
+            // no indexed array (indexed VGPRs / scratch on the host GPU). They are
+            // written as a tree, because a switch becomes a chain of compares.
+            // Combiners write only registers 4, 5 and 8-13 (v0, v1, t0-t3, spare0,
+            // spare1); 1-3 are the constants and fog, 14 and 15 belong to the final
             // combiner, and 0 reads as zero.
             vec4 r3,r4,r5,r8,r9,r10,r11,r12,r13,r14,r15;
             uint constant0,constant1;
             vec4 R(uint i) {
-                switch(i) {
-                    case 1u: return argb(reg(constant0));
-                    case 2u: return argb(reg(constant1));
-                    case 3u: return r3;
-                    case 4u: return r4;
-                    case 5u: return r5;
-                    case 8u: return r8;
-                    case 9u: return r9;
-                    case 10u: return r10;
-                    case 11u: return r11;
-                    case 12u: return r12;
-                    case 13u: return r13;
-                    case 14u: return r14;
-                    case 15u: return r15;
-                    default: return vec4(0);
+                if((i&8u)!=0u) {
+                    if((i&4u)!=0u) {
+                        if((i&2u)!=0u) { if((i&1u)!=0u) return r15; return r14; }
+                        if((i&1u)!=0u) return r13;
+                        return r12;
+                    }
+                    if((i&2u)!=0u) { if((i&1u)!=0u) return r11; return r10; }
+                    if((i&1u)!=0u) return r9;
+                    return r8;
                 }
+                if((i&4u)!=0u) { if((i&1u)!=0u) return r5; return r4; }
+                if(i==0u) return vec4(0);
+                if(i==3u) return r3;
+                return argb(d(i==1u?constant0:constant1));
             }
             void writeColor(uint i,vec3 v) {
-                switch(i) {
-                    case 4u: r4.rgb=v; break;
-                    case 5u: r5.rgb=v; break;
-                    case 8u: r8.rgb=v; break;
-                    case 9u: r9.rgb=v; break;
-                    case 10u: r10.rgb=v; break;
-                    case 11u: r11.rgb=v; break;
-                    case 12u: r12.rgb=v; break;
-                    case 13u: r13.rgb=v; break;
-                }
+                if((i&8u)==0u) { if((i&1u)!=0u) r5.rgb=v; else r4.rgb=v; }
+                else if((i&4u)!=0u) { if((i&1u)!=0u) r13.rgb=v; else r12.rgb=v; }
+                else if((i&2u)!=0u) { if((i&1u)!=0u) r11.rgb=v; else r10.rgb=v; }
+                else if((i&1u)!=0u) r9.rgb=v; else r8.rgb=v;
             }
             void writeAlpha(uint i,float v) {
-                switch(i) {
-                    case 4u: r4.a=v; break;
-                    case 5u: r5.a=v; break;
-                    case 8u: r8.a=v; break;
-                    case 9u: r9.a=v; break;
-                    case 10u: r10.a=v; break;
-                    case 11u: r11.a=v; break;
-                    case 12u: r12.a=v; break;
-                    case 13u: r13.a=v; break;
-                }
+                if((i&8u)==0u) { if((i&1u)!=0u) r5.a=v; else r4.a=v; }
+                else if((i&4u)!=0u) { if((i&1u)!=0u) r13.a=v; else r12.a=v; }
+                else if((i&2u)!=0u) { if((i&1u)!=0u) r11.a=v; else r10.a=v; }
+                else if((i&1u)!=0u) r9.a=v; else r8.a=v;
             }
             vec4 textureRegister(uint stage) { return stage<2u?(stage==0u?r8:r9):(stage==2u?r10:r11); }
 #include "KelvinTexel.glsl"
@@ -125,32 +116,36 @@
             }
             // One level of a border-addressed or volume decoded texture: the
             // software sampler's taps, wrap and border rules, on decoded texels.
-            vec4 decodedTap(uint index,uint stage,ivec2 c,int z,ivec2 size,uint mode,uint level) {
-                int x=coord(c.x,size.x,mode&7u), y=coord(c.y,size.y,(mode>>8u)&7u);
-                if(x<0||y<0||z<0) return borderTexel(d(284u+stage*16u+4u),reg(0x180Cu+stage*4u));
-                return texelFetch(decodedTexture[index],ivec3(x,y,z),int(level));
+            vec4 decodedTap(uint index,uint stage,ivec3 c,uint level) {
+                if(any(lessThan(c,ivec3(0)))) return borderTexel(d(284u+stage*16u+4u),reg(0x180Cu+stage*4u));
+                return texelFetch(decodedTexture[index],c,int(level));
             }
-            vec4 decodedPlane(uint index,uint stage,vec2 p,int z,ivec2 size,uint level,bool linear,uint mode) {
-                p=vec2(boundedTexelCoordinate(p.x,size.x,mode&7u),boundedTexelCoordinate(p.y,size.y,(mode>>8u)&7u));
-                if(!linear) return decodedTap(index,stage,ivec2(floor(p)),z,size,mode,level);
-                p-=0.5; ivec2 b=ivec2(floor(p)); vec2 f=fract(p);
-                return mix(mix(decodedTap(index,stage,b,z,size,mode,level),decodedTap(index,stage,b+ivec2(1,0),z,size,mode,level),f.x),
-                    mix(decodedTap(index,stage,b+ivec2(0,1),z,size,mode,level),decodedTap(index,stage,b+ivec2(1),z,size,mode,level),f.x),f.y);
+            vec4 decodedPlane(uint index,uint stage,ivec4 c,int z,vec2 f,uint level,bool linear) {
+                vec4 v=decodedTap(index,stage,ivec3(c.xy,z),level);
+                if(!linear) return v;
+                return mix(mix(v,decodedTap(index,stage,ivec3(c.zy,z),level),f.x),
+                    mix(decodedTap(index,stage,ivec3(c.xw,z),level),decodedTap(index,stage,ivec3(c.zw,z),level),f.x),f.y);
             }
             vec4 decodedLevel(uint index,uint stage,vec3 p,ivec3 size,uint level,bool linear,uint mode) {
-#ifndef KELVIN_VOLUMES
-                return decodedPlane(index,stage,p.xy,0,size.xy,level,linear,mode);
-#else
-                bool volume=d(284u+stage*16u+10u)!=1u;
-                uint modeZ=(mode>>16u)&7u;
-                float z=0.0;
-                if(volume) { z=boundedTexelCoordinate(p.z,size.z,modeZ); if(linear) z-=0.5; }
-                int base=int(floor(z));
-                vec4 planes[2];
-                [[dont_unroll]] for(uint plane=0u;plane<(volume&&linear?2u:1u);++plane)
-                    planes[plane]=decodedPlane(index,stage,p.xy,size.z==1?0:coord(base+int(plane),size.z,modeZ),size.xy,level,linear,mode);
-                return volume&&linear?mix(planes[0],planes[1],fract(z)):planes[0];
+                // Wrap each column, row and slice once; the taps combine them.
+                uint modeX=mode&7u,modeY=(mode>>8u)&7u;
+                p.xy=vec2(boundedTexelCoordinate(p.x,size.x,modeX),boundedTexelCoordinate(p.y,size.y,modeY));
+                if(linear) p.xy-=0.5;
+                ivec2 b=ivec2(floor(p.xy)); vec2 f=fract(p.xy);
+                ivec4 c=ivec4(coord(b.x,size.x,modeX),coord(b.y,size.y,modeY),0,0);
+                if(linear) c.zw=ivec2(coord(b.x+1,size.x,modeX),coord(b.y+1,size.y,modeY));
+#ifdef KELVIN_VOLUMES
+                if(d(284u+stage*16u+10u)!=1u) {
+                    uint modeZ=(mode>>16u)&7u;
+                    float z=boundedTexelCoordinate(p.z,size.z,modeZ);
+                    if(linear) z-=0.5;
+                    int base=int(floor(z));
+                    vec4 v=decodedPlane(index,stage,c,size.z==1?0:coord(base,size.z,modeZ),f,level,linear);
+                    if(!linear) return v;
+                    return mix(v,decodedPlane(index,stage,c,size.z==1?0:coord(base+1,size.z,modeZ),f,level,true),fract(z));
+                }
 #endif
+                return decodedPlane(index,stage,c,0,f,level,linear);
             }
             // Face order is +X,-X,+Y,-Y,+Z,-Z. Project by the major axis.
             // A neighboring pixel can lie on another face, where s and t mean
@@ -283,39 +278,43 @@
                     mix(enhancedPoint(ivec2(a.x,b.y),slot),enhancedPoint(b,slot),f.x),f.y);
             }
             vec4 textureSample(uint stage,vec3 uv,bool cubeMode) {
-                uint e=284u+stage*16u,filterWord=reg(0x19F4u+stage*4u),control=reg(0x19CCu+stage*4u);
-                uint face=0u;
-                bool projected=cubeMode||d(e+11u)!=0u,rect=d(e+3u)!=0u;
-                vec3 extent=rect?vec3(1.0):vec3(d(e+1u),d(e+2u),d(e+10u));
-                vec3 p=projected?uv:uv*extent;
-                if(!projected&&d(e+10u)==1u) p.z=0.0;
+                // Extent and level bias, then the level range, prepared for the draw by
+                // CombinerProgram.cs (WriteSampler).
+                uint e=284u+stage*16u,at=152u+(0x18C0u-0x1800u)/4u+stage*8u;
+                vec4 extent=vecAt(at);
+                vec2 range=uintBitsToFloat(uvec2(d(at+4u),d(at+5u)));
+                uint flags=d(at+6u),face=0u;
+#if defined(KELVIN_DIRECT)||defined(KELVIN_SHORT)
+                const bool projected=false;
+#else
+                bool projected=cubeMode||(flags&1u)!=0u;
+#endif
+                vec3 p=projected?uv:uv*extent.xyz;
+                if(!projected&&(flags&4u)==0u) p.z=0.0;
                 vec3 dx=dFdx(p),dy=dFdy(p);
                 if(projected) {
                     vec3 mapped=cubeCoordinate(uv,dx,dy);
-                    if(d(e+11u)!=0u) face=uint(mapped.z);
+                    if((flags&1u)!=0u) face=uint(mapped.z);
                     uv=vec3(mapped.xy,0.0);
-                    p=uv*extent; dx*=extent; dy*=extent;
+                    p=uv*extent.xyz; dx*=extent.xyz; dy*=extent.xyz;
                 }
                 float rho=max(length(dx),length(dy));
-                float lod=log2(max(rho,0.00001))+float(bitfieldExtract(int(filterWord),0,13))/256.0;
+                float lod=log2(max(rho,0.00001))+extent.w;
                 // NaN has no ordered LOD; select the base level rather than
                 // converting an indeterminate value to an unsigned mip index.
                 if(isnan(lod)) lod=0.0;
-                uint levels=clamp(d(e+6u),1u,15u);
-                uint minFilter=(filterWord>>16u)&63u,magFilter=(filterWord>>24u)&15u;
-                if(pc.operation!=4u&&(pc.enhancedIndex[stage]&255u)!=0u&&!cubeMode) return enhancedTexture(stage,p.xy,lod>0.0?minFilter==2u:magFilter==2u);
-                bool mipmapped=!rect&&levels>1u&&minFilter>=3u;
-                bool trilinear=false,linear=lod>0.0?minFilter==2u:magFilter==2u;
+                bool linear=(flags&(lod>0.0?16u:32u))!=0u;
+                if(pc.operation!=4u&&(pc.enhancedIndex[stage]&255u)!=0u&&!cubeMode) return enhancedTexture(stage,p.xy,linear);
+                lod=clamp(lod,range.x,range.y);
+#ifndef KELVIN_PLAIN
+                bool mipmapped=(flags&64u)!=0u,trilinear=(flags&128u)!=0u;
                 uint level=0u, count=1u;
                 if(mipmapped) {
-                    float maxLod=min(float((control>>6u)&4095u)/256.0,float(levels-1u));
-                    float minLod=min(float((control>>18u)&4095u)/256.0,maxLod);
-                    lod=clamp(clamp(lod,minLod,maxLod),0.0,float(levels-1u));
-                    trilinear=minFilter==5u||minFilter==6u;
-                    linear=minFilter==4u||minFilter==6u;
-                    level=min(uint(trilinear?floor(lod):round(lod)),levels-1u);
-                    count=trilinear&&level+1u<levels?2u:1u;
+                    linear=(flags&256u)!=0u;
+                    level=uint(trilinear?floor(lod):round(lod));
+                    count=trilinear&&level+1u<clamp(d(e+6u),1u,15u)?2u:1u;
                 }
+#endif
                 // A texture decoded for this batch is filtered by the sampler
                 // chosen from the same filter and address registers; the NV2A
                 // level of detail above selects the level (a non-mipmapped
@@ -323,12 +322,8 @@
                 uint decoded=(pc.enhancedIndex[stage]>>8u)&255u;
                 if(decoded!=0u) {
 #ifndef KELVIN_PLAIN
-                    uint addressMode=reg(0x19BCu+stage*4u);
-                    if(
-#ifdef KELVIN_VOLUMES
-                        d(e+10u)!=1u||
-#endif
-                        d(e+11u)==0u&&((addressMode&7u)==4u||((addressMode>>8u)&7u)==4u)) {
+                    if((flags&8u)!=0u) {
+                        uint addressMode=reg(0x19BCu+stage*4u);
                         ivec3 full=ivec3(d(e+1u),d(e+2u),d(e+10u));
                         vec4 borders[2];
                         [[dont_unroll]] for(uint i=0u;i<count;++i) {
@@ -338,7 +333,7 @@
                         return count==1u?borders[0]:mix(borders[0],borders[1],fract(lod));
                     }
 #endif
-                    vec2 st=rect?uv.xy/vec2(d(e+1u),d(e+2u)):uv.xy;
+                    vec2 st=(flags&2u)!=0u?uv.xy/vec2(d(e+1u),d(e+2u)):uv.xy;
                     return textureLod(decodedTexture[decoded-1u],vec3(st,float(face)),lod);
                 }
 #ifdef KELVIN_SAMPLED_ONLY
@@ -346,9 +341,9 @@
 #else
                 vec4 samples[2];
                 [[dont_unroll]] for(uint i=0u;i<count;++i) {
-                    uint at=level+i;
-                    vec3 scale=vec3(max(1u,d(e+1u)>>at),max(1u,d(e+2u)>>at),max(1u,d(e+10u)>>at));
-                    samples[i]=textureLevel(stage,at,face,mipmapped?uv*scale:p,linear);
+                    uint n=level+i;
+                    vec3 scale=vec3(max(1u,d(e+1u)>>n),max(1u,d(e+2u)>>n),max(1u,d(e+10u)>>n));
+                    samples[i]=textureLevel(stage,n,face,mipmapped?uv*scale:p,linear);
                 }
                 return count==1u?samples[0]:mix(samples[0],samples[1],fract(lod));
 #endif
@@ -393,10 +388,12 @@
             // An input register through its mapping. The factors are powers of two,
             // so every mapping is one rounding, as written out case by case.
             vec4 mapInput(vec4 v,uint mapping) {
+                if(mapping==6u) return v;
+                if(mapping==0u) return max(v,0);
                 if(mapping<6u) v=max(v,0);
                 float factor=(mapping&6u)==2u?2.0:1.0;
                 if((mapping&1u)!=0u) factor=-factor;
-                float offset=mapping>=6u||mapping==0u?0.0:mapping==4u?-0.5:mapping==5u?0.5:mapping==2u?-1.0:1.0;
+                float offset=mapping>=6u?0.0:mapping==4u?-0.5:mapping==5u?0.5:mapping==2u?-1.0:1.0;
                 return v*factor+offset;
             }
             vec3 inputColor(uint field) {
@@ -411,22 +408,35 @@
             vec3 addColor(vec3 a,vec3 b) { precise vec3 v=a+b; return v; }
             float addAlpha(float a,float b) { precise float v=a+b; return v; }
             void stageConstants(uint op) {
-                constant0=0x1880u+((op>>12u)&7u)*4u; constant1=0x18A0u+((op>>15u)&7u)*4u;
+                constant0=152u+(0x1880u-0x1800u)/4u+((op>>12u)&7u); constant1=152u+(0x18A0u-0x1800u)/4u+((op>>15u)&7u);
             }
             float outputFactor(uint scale) { return scale==2u||scale==3u?2.0:scale==4u?4.0:scale==6u?0.5:1.0; }
             vec3 outputColor(vec3 v,uint scale) {
+                if(scale==0u) return clamp(v,-1.0,1.0);
                 if((scale&1u)!=0u) v=addColor(v,vec3(-0.5));
                 return clamp(v*outputFactor(scale),-1.0,1.0);
             }
             float outputAlpha(float v,uint scale) {
+                if(scale==0u) return clamp(v,-1.0,1.0);
                 if((scale&1u)!=0u) v=addAlpha(v,-0.5);
                 return clamp(v*outputFactor(scale),-1.0,1.0);
             }
             // One step of the draw's combiner program (CombinerProgram.cs): both
             // halves read the registers before either stores.
             void combine(uint at) {
-                uint inputs=draw.words[at],op=draw.words[at+1u],alphaInputs=draw.words[at+2u],alphaOp=draw.words[at+3u];
-                bool mux=(((op|alphaOp)&0x4000000u)!=0u)?r12.a>=0.5:(uint(round(clamp(r12.a,0,1)*255.0))&1u)!=0u;
+                uvec4 program=drawVectors.words[at];
+                uint inputs=program.x,op=program.y,alphaInputs=program.z,alphaOp=program.w;
+                // A color product alone, the most common step.
+                if((op&~0x203FF0F0u)==0u&&op!=0u&&alphaOp==0u) {
+                    stageConstants(op);
+                    vec3 v=inputColor(inputs>>24u);
+                    if((op&0x20000000u)==0u) v*=inputColor(inputs>>16u);
+                    writeColor((op>>4u)&15u,outputColor(v,(op>>18u)&7u));
+                    return;
+                }
+                bool mux=false;
+                if(((op|alphaOp)&0x2000000u)!=0u)
+                    mux=((op|alphaOp)&0x4000000u)!=0u?r12.a>=0.5:(uint(round(clamp(r12.a,0,1)*255.0))&1u)!=0u;
                 vec3 ab=vec3(0),cd=vec3(0),sum=vec3(0);
                 float alphaAB=0.0,alphaCD=0.0,alphaSum=0.0;
                 if(op!=0u) {
@@ -445,10 +455,6 @@
                             cd=(op&0x1000000u)!=0u?vec3(dot(cd,d0)):cd*d0;
                         }
                     }
-                    uint scale=(op>>18u)&7u;
-                    if((op&0xF00u)!=0u) sum=outputColor((op&0x2000000u)!=0u?(mux?cd:ab):addColor(ab,cd),scale);
-                    if((op&0xF0u)!=0u) ab=outputColor(ab,scale);
-                    if((op&0xFu)!=0u) cd=outputColor(cd,scale);
                 }
                 if(alphaOp!=0u) {
                     stageConstants(alphaOp);
@@ -460,24 +466,30 @@
                         alphaCD=inputAlpha(alphaInputs>>8u);
                         if((alphaOp&0x40000000u)==0u) alphaCD*=inputAlpha(alphaInputs);
                     }
-                    uint scale=(alphaOp>>18u)&7u;
-                    if((alphaOp&0xF00u)!=0u) alphaSum=outputAlpha((alphaOp&0x2000000u)!=0u?(mux?alphaCD:alphaAB):addAlpha(alphaAB,alphaCD),scale);
-                    if((alphaOp&0xF0u)!=0u) alphaAB=outputAlpha(alphaAB,scale);
-                    if((alphaOp&0xFu)!=0u) alphaCD=outputAlpha(alphaCD,scale);
                 }
                 // In order: a later destination naming the same register wins.
-                if((op&0xF0u)!=0u) {
-                    writeColor((op>>4u)&15u,ab);
-                    if((op&0x10000000u)!=0u) writeAlpha((op>>4u)&15u,ab.b);
+                uint scale=(op>>18u)&7u;
+                if((op&0xFFu)!=0u) {
+                    if((op&0xF0u)!=0u) {
+                        vec3 v=outputColor(ab,scale);
+                        writeColor((op>>4u)&15u,v);
+                        if((op&0x10000000u)!=0u) writeAlpha((op>>4u)&15u,v.b);
+                    }
+                    if((op&0xFu)!=0u) {
+                        vec3 v=outputColor(cd,scale);
+                        writeColor(op&15u,v);
+                        if((op&0x8000000u)!=0u) writeAlpha(op&15u,v.b);
+                    }
                 }
-                if((op&0xFu)!=0u) {
-                    writeColor(op&15u,cd);
-                    if((op&0x8000000u)!=0u) writeAlpha(op&15u,cd.b);
+                if((op&0xF00u)!=0u)
+                    writeColor((op>>8u)&15u,outputColor((op&0x2000000u)!=0u?(mux?cd:ab):addColor(ab,cd),scale));
+                if(alphaOp!=0u) {
+                    scale=(alphaOp>>18u)&7u;
+                    if((alphaOp&0xF0u)!=0u) writeAlpha((alphaOp>>4u)&15u,outputAlpha(alphaAB,scale));
+                    if((alphaOp&0xFu)!=0u) writeAlpha(alphaOp&15u,outputAlpha(alphaCD,scale));
+                    if((alphaOp&0xF00u)!=0u)
+                        writeAlpha((alphaOp>>8u)&15u,outputAlpha((alphaOp&0x2000000u)!=0u?(mux?alphaCD:alphaAB):addAlpha(alphaAB,alphaCD),scale));
                 }
-                if((op&0xF00u)!=0u) writeColor((op>>8u)&15u,sum);
-                if((alphaOp&0xF0u)!=0u) writeAlpha((alphaOp>>4u)&15u,alphaAB);
-                if((alphaOp&0xFu)!=0u) writeAlpha(alphaOp&15u,alphaCD);
-                if((alphaOp&0xF00u)!=0u) writeAlpha((alphaOp>>8u)&15u,alphaSum);
             }
             bool compare(uint op,float a,float b) {
                 switch(op) {
@@ -485,29 +497,8 @@
                     case 4u:return a>b; case 5u:return a!=b; case 6u:return a>=b; default:return true;
                 }
             }
-            void main() {
-#if !defined(KELVIN_PLAIN)||!defined(KELVIN_NO_DEPTH_EXPORT)
-                if(d(0u)>=5u && (reg(0x1990u)&16u)!=0u) {
-                    vec2 rasterSize=vec2(pc.operation&65535u,pc.operation>>16u);
-                    uvec2 nativePixel=pc.operation==4u?uvec2(gl_FragCoord.xy):uvec2(gl_FragCoord.xy*vec2(pc.width,pc.height)/rasterSize);
-                    uvec2 p=(nativePixel+uvec2(pc.dst.x,pc.dst.y))/uvec2(d(14u),d(15u));
-                    if((d(348u+(p.y&31u))&(1u<<(p.x&31u)))==0u) discard;
-                }
-#endif
-                r12=r13=r14=r15=vec4(0);
-                r8=r9=r10=r11=vec4(0,0,0,1);
-                bool twoSide=(reg(0x1990u)&(1u<<24u))!=0u;
-                r4=twoSide&&!gl_FrontFacing?backPrimary:primary;
-                r5=twoSide&&!gl_FrontFacing?backSecondary:secondary;
-                r3=argb(reg(0x1980u));
-                r3.a=clamp(fog,0,1);
-                uint stages=reg(0x199Cu);
-#if defined(KELVIN_DEPTH_UNCHANGED)
-                // A draw that may discard: rasterized depth, declared unchanged,
-                // so the host GPU can still reject conservatively before shading.
-                gl_FragDepth=gl_FragCoord.z;
-#elif !defined(KELVIN_NO_DEPTH_EXPORT)
-                gl_FragDepth=gl_FragCoord.z;
+#if !defined(KELVIN_NO_DEPTH_EXPORT)&&!defined(KELVIN_DEPTH_UNCHANGED)
+            void polygonOffset() {
                 if(d(147u)!=0u) {
                     // Polygon offset: factor*max|dz/dpixel| + bias, in depth
                     // buffer units, slope per native (not scaled) pixel.
@@ -521,6 +512,133 @@
                         gl_FragDepth=clamp(gl_FragCoord.z+offset.x*max(slope.x,slope.y)+offset.y/zMax,0.0,1.0);
                     }
                 }
+            }
+#endif
+#ifdef KELVIN_DIRECT
+            // A product built by CombinerProgram.WriteDirect: texture, vertex colors and a
+            // constant that holds the output scale.
+            vec4 product(uint form,vec4 t,vec4 v0,vec4 v1,vec4 k) {
+                vec4 v=vec4(1);
+                if((form&3u)!=0u) v=(form&1u)!=0u?t:t.aaaa;
+                if((form&12u)!=0u) v*=(form&4u)!=0u?v0:v0.aaaa;
+                if((form&48u)!=0u) v*=(form&16u)!=0u?v1:v1.aaaa;
+                return min(v*k,1.0);
+            }
+            void main() {
+                bool back=(reg(0x1990u)&(1u<<24u))!=0u&&!gl_FrontFacing;
+                vec4 v0=back?backPrimary:primary,v1=back?backSecondary:secondary,t=vec4(0,0,0,1);
+#ifndef KELVIN_NO_DEPTH_EXPORT
+                gl_FragDepth=gl_FragCoord.z;
+#ifndef KELVIN_DEPTH_UNCHANGED
+                polygonOffset();
+#endif
+#endif
+                uint control=reg(0x19CCu);
+                if((reg(0x199Cu)&31u)!=0u&&(control&0x40000000u)!=0u) {
+                    t=textureSample(0u,vec3(texCoord[0].xy/texCoord[0].w,0.0),false);
+#ifndef KELVIN_NO_DEPTH_EXPORT
+                    if((control&4u)!=0u&&t.a==0.0) discard;
+#endif
+                }
+                uint form=reg(0x18DCu);
+                vec4 k=vecAt(152u+(0x1900u-0x1800u)/4u);
+                vec3 c=product(form,t,v0,v1,k.rgbb).rgb;
+                if((form&0x100000u)!=0u) c=min(v1.rgb+c,1.0);
+                if((form&0x80000u)!=0u) {
+                    float a=clamp(fog,0,1);
+                    c=fma(vec3(a),c,(1.0-a)*vecAt(152u+(0x1910u-0x1800u)/4u).rgb);
+                }
+                color=clamp(vec4(c,product(reg(0x191Cu),t,v0,v1,k.aaaa).a),0,1);
+                uint raster=reg(0x194Cu);
+                if((raster&4096u)!=0u&&!compare((raster>>8u)&7u,round(color.a*255.0),float(raster&255u))) discard;
+            }
+#elif defined(KELVIN_SHORT)
+            // One half of the draw's formula (CombinerProgram.cs, Formula).
+            vec4 factor(uint f) {
+                if((f&64u)!=0u) return vec4(1);
+                vec4 v;
+                if((f&4u)==0u) v=textureRegister(f&3u);
+                else if((f&2u)==0u) { if((f&1u)!=0u) v=r5; else v=r4; }
+                else v=argb(d((f&1u)!=0u?constant1:constant0));
+                if((f&8u)!=0u) v=v.aaaa;
+                if((f&16u)!=0u) v=1.0-v;
+                return v;
+            }
+            vec4 factors(vec4 v,uint list) {
+                [[dont_unroll]] for(;list!=0u;list>>=8u) v*=factor(list);
+                return v;
+            }
+            vec4 formula(uint first,uint second,uint rest,uint scale) {
+                vec4 v=vec4(1);
+                if(first!=0u) v=factors(factor(first),first>>8u);
+                if(second!=0u) {
+                    precise vec4 sum=v+factors(factor(second),second>>8u);
+                    v=min(sum,1.0);
+                }
+                v=factors(v,rest);
+                return scale==0u?v:min(v*outputFactor(scale),1.0);
+            }
+            void main() {
+                r8=r9=r10=r11=vec4(0,0,0,1);
+#ifndef KELVIN_NO_DEPTH_EXPORT
+                gl_FragDepth=gl_FragCoord.z;
+#ifndef KELVIN_DEPTH_UNCHANGED
+                polygonOffset();
+#endif
+#endif
+                uint stages=reg(0x199Cu);
+                [[dont_unroll]] for(uint stage=0u;stage<4u&&(stages>>(stage*5u))!=0u;stage++) {
+                    uint control=reg(0x19CCu+stage*4u);
+                    if(((stages>>(stage*5u))&31u)==0u||(control&0x40000000u)==0u) continue;
+                    vec4 uv=stage<2u?(stage==0u?texCoord[0]:texCoord[1]):(stage==2u?texCoord[2]:texCoord[3]);
+                    vec4 result=textureSample(stage,vec3(uv.xy/uv.w,0.0),false);
+#ifndef KELVIN_NO_DEPTH_EXPORT
+                    if((control&4u)!=0u&&result.a==0.0) discard;
+#endif
+                    switch(stage) {
+                        case 0u: r8=result; break;
+                        case 1u: r9=result; break;
+                        case 2u: r10=result; break;
+                        default: r11=result; break;
+                    }
+                }
+                bool back=(reg(0x1990u)&(1u<<24u))!=0u&&!gl_FrontFacing;
+                r4=back?backPrimary:primary;
+                r5=back?backSecondary:secondary;
+                uint program=reg(0x1940u);
+                program=(program>>10u)+(program&255u);
+                uvec4 colorForm=drawVectors.words[program],alphaForm=drawVectors.words[program+1u];
+                constant0=152u+(alphaForm.w&65535u); constant1=152u+(alphaForm.w>>16u);
+                vec3 c=(colorForm.w&256u)!=0u?vec3(0):formula(colorForm.x,colorForm.y,colorForm.z,colorForm.w&7u).rgb;
+                if((colorForm.w&128u)!=0u) c=min(r5.rgb+c,1.0);
+                if((colorForm.w&64u)!=0u) {
+                    float a=clamp(fog,0,1);
+                    c=fma(vec3(a),c,(1.0-a)*argb(reg(0x1980u)).rgb);
+                }
+                float alpha=(colorForm.w&512u)!=0u?0.0:formula(alphaForm.x,alphaForm.y,alphaForm.z,(colorForm.w>>3u)&7u).a;
+                color=clamp(vec4(c,alpha),0,1);
+                uint raster=reg(0x194Cu);
+                if((raster&4096u)!=0u&&!compare((raster>>8u)&7u,round(color.a*255.0),float(raster&255u))) discard;
+            }
+#else
+            void main() {
+#if !defined(KELVIN_PLAIN)||!defined(KELVIN_NO_DEPTH_EXPORT)
+                if(d(0u)>=5u && (reg(0x1990u)&16u)!=0u) {
+                    vec2 rasterSize=vec2(pc.operation&65535u,pc.operation>>16u);
+                    uvec2 nativePixel=pc.operation==4u?uvec2(gl_FragCoord.xy):uvec2(gl_FragCoord.xy*vec2(pc.width,pc.height)/rasterSize);
+                    uvec2 p=(nativePixel+uvec2(pc.dst.x,pc.dst.y))/uvec2(d(14u),d(15u));
+                    if((d(348u+(p.y&31u))&(1u<<(p.x&31u)))==0u) discard;
+                }
+#endif
+                r8=r9=r10=r11=vec4(0,0,0,1);
+                uint stages=reg(0x199Cu);
+#if defined(KELVIN_DEPTH_UNCHANGED)
+                // A draw that may discard: rasterized depth, declared unchanged,
+                // so the host GPU can still reject conservatively before shading.
+                gl_FragDepth=gl_FragCoord.z;
+#elif !defined(KELVIN_NO_DEPTH_EXPORT)
+                gl_FragDepth=gl_FragCoord.z;
+                polygonOffset();
 #endif
 #ifndef KELVIN_PLAIN
                 float dots[4]=float[4](0.0,0.0,0.0,0.0);
@@ -530,7 +648,7 @@
                 // pipeline and gives no measurable speed.
                 [[dont_unroll]] for(uint stage=0u;stage<4u&&(stages>>(stage*5u))!=0u;stage++) {
                     uint mode=(stages>>(stage*5u))&31u;
-                    vec4 uv=texCoord[stage];
+                    vec4 uv=stage<2u?(stage==0u?texCoord[0]:texCoord[1]):(stage==2u?texCoord[2]:texCoord[3]);
                     vec4 result=vec4(0,0,0,1);
 #ifdef KELVIN_PLAIN
                     if(mode==4u) result=clamp(uv,0,1);
@@ -612,11 +730,18 @@
                         default: r11=result; break;
                     }
                 }
+                // Only now: fewer live registers while the textures are read.
+                bool twoSide=(reg(0x1990u)&(1u<<24u))!=0u;
+                r4=twoSide&&!gl_FrontFacing?backPrimary:primary;
+                r5=twoSide&&!gl_FrontFacing?backSecondary:secondary;
+                r3=argb(reg(0x1980u));
+                r3.a=clamp(fog,0,1);
+                r12=r13=r14=r15=vec4(0);
                 r12.a=(stages&31u)==0u?1.0:r8.a;
                 uint program=reg(0x1940u),count=program&255u;
-                program>>=8u;
-                [[dont_unroll]] for(uint i=0u;i<count;i++) combine(program+i*4u);
-                constant0=0x19ACu; constant1=0x19B0u;
+                program>>=10u;
+                [[dont_unroll]] for(uint i=0u;i<count;i++) combine(program+i);
+                constant0=152u+(0x19ACu-0x1800u)/4u; constant1=152u+(0x19B0u-0x1800u)/4u;
                 uint cw0=reg(0x1944u),cw1=reg(0x1948u);
                 // E*F (15) and V1+R0 (14) exist only for the final inputs A-D and G.
                 if((cw1&8u)!=0u) {
@@ -637,3 +762,4 @@
                 uint raster=reg(0x194Cu);
                 if((raster&4096u)!=0u&&!compare((raster>>8u)&7u,round(color.a*255.0),float(raster&255u))) discard;
             }
+#endif

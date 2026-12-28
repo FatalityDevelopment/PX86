@@ -30,7 +30,7 @@ namespace PX86.GCEmulator.Gekko
                 comparisonCrInEdx = false;
             }
             int primaryOpcode = (int)(op.Raw32 >> 26);
-            bool forwardsEax = primaryOpcode is 10 or 11 or 12 or 13 or 14 or 15 or 20 or 21 or
+            bool forwardsEax = primaryOpcode is 7 or 10 or 11 or 12 or 13 or 14 or 15 or 20 or 21 or
                 24 or 25 or 26 or 27 or 28 or 29 or >= 32 and <= 45 || op.Index is
                 Assembly.OpIndexes.ASM_ADD or Assembly.OpIndexes.ASM_SUBF or
                 Assembly.OpIndexes.ASM_AND or Assembly.OpIndexes.ASM_ANDC or
@@ -41,14 +41,29 @@ namespace PX86.GCEmulator.Gekko
                 Assembly.OpIndexes.ASM_MULLW or Assembly.OpIndexes.ASM_NEG or
                 Assembly.OpIndexes.ASM_CNTLZW or Assembly.OpIndexes.ASM_RLWNM or
                 Assembly.OpIndexes.ASM_SRAW or Assembly.OpIndexes.ASM_SRAWI or
-                Assembly.OpIndexes.ASM_SLW or Assembly.OpIndexes.ASM_SRW;
-            eaxSource = forwardsEax && retiredBefore != 0 && !closesFpRun ? previousEax : -1;
+                Assembly.OpIndexes.ASM_SLW or Assembly.OpIndexes.ASM_SRW or
+                Assembly.OpIndexes.ASM_CMP or Assembly.OpIndexes.ASM_CMPL or
+                Assembly.OpIndexes.ASM_LBZX or Assembly.OpIndexes.ASM_LBZUX or
+                Assembly.OpIndexes.ASM_LHZX or Assembly.OpIndexes.ASM_LHZUX or
+                Assembly.OpIndexes.ASM_LHAX or Assembly.OpIndexes.ASM_LHAUX or
+                Assembly.OpIndexes.ASM_LWZX or Assembly.OpIndexes.ASM_LWZUX or
+                Assembly.OpIndexes.ASM_STBX or Assembly.OpIndexes.ASM_STBUX or
+                Assembly.OpIndexes.ASM_STHX or Assembly.OpIndexes.ASM_STHUX or
+                Assembly.OpIndexes.ASM_STWX or Assembly.OpIndexes.ASM_STWUX ||
+                op.Index == Assembly.OpIndexes.ASM_MTSPR && op.SPR is Gekko.LR or Gekko.CTR;
+            bool takesEax = forwardsEax || op.Index is
+                Assembly.OpIndexes.ASM_LFS or Assembly.OpIndexes.ASM_LFSU or Assembly.OpIndexes.ASM_LFSX or
+                Assembly.OpIndexes.ASM_LFSUX or Assembly.OpIndexes.ASM_LFD or Assembly.OpIndexes.ASM_LFDU or
+                Assembly.OpIndexes.ASM_LFDX or Assembly.OpIndexes.ASM_LFDUX or Assembly.OpIndexes.ASM_PSQ_L or
+                Assembly.OpIndexes.ASM_PSQ_LU or Assembly.OpIndexes.ASM_PSQ_LX or Assembly.OpIndexes.ASM_PSQ_LUX;
+            eaxSource = takesEax && retiredBefore != 0 && !closesFpRun ? previousEax : -1;
             eaxResult = -1;
             if (retiredBefore == 0 || closesFpRun) cr0ResultInEax = false;
             if (EmitChainOp(ref op, pc, retiredBefore))
             {
                 eaxSource = -1;
                 if (!forwardsEax) eaxResult = -1;
+                SettleHostFprs(JITx86_Gekko.FprWrites(in op));
                 cr0ResultInEax = recordCr0Emitted;
                 // Only the adjacent branch in this section may reuse EDX.
                 // Any other instruction, label or FP-run closure discards it.
@@ -56,7 +71,10 @@ namespace PX86.GCEmulator.Gekko
                     Assembly.OpIndexes.ASM_CMP or Assembly.OpIndexes.ASM_CMPI or
                     Assembly.OpIndexes.ASM_CMPL or Assembly.OpIndexes.ASM_CMPLI;
                 if (!JITx86_Gekko.FpCompareTraps && op.Index is Assembly.OpIndexes.ASM_FCMPO or Assembly.OpIndexes.ASM_FCMPU)
+                {
                     comparisonCrInEdx = true;
+                    comparisonFlagsAt = -1;
+                }
                 int destination = -1;
                 bool known = false;
                 uint value = 0;
@@ -113,6 +131,7 @@ namespace PX86.GCEmulator.Gekko
             eaxSource = -1;
             eaxResult = previousEax;
             cr0ResultInEax = previousCr0;
+            ForgetHostFprs();
             PruneColdEdges(start);
             return false;
         }

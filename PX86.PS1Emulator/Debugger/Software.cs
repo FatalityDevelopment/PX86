@@ -26,7 +26,7 @@ public sealed unsafe partial class Grpc
     {
         if (file.Length == 0) return null;
         if (executables.TryGetValue(file, out EXE? exe)) return exe;
-        if (!EXE.BootDisk(file, out exe, out _) && Path.GetExtension(file).ToLowerInvariant() is ".exe" or ".psexe" or ".psx")
+        if (!EXE.BootDisk(file, out exe, out _) && GameFile.KindOf(file) == GameFileKind.Executable)
             EXE.BootEXE(file, out exe, out _);
         if (executables.Count > 8) executables.Clear();
         return executables[file] = exe;

@@ -37,6 +37,13 @@ namespace PX86.XBOXEmulator.HWController
             {
                 ref Counter c = ref counters[i];
                 if (c.NullCount || !c.Running) continue;
+                if (c.Mode == 2 && c.Output && c.Count > ticks + 1) { c.Count -= ticks; continue; }
+                if (c.Mode == 3 && c.Output && c.Phase + ticks < (c.Reload + 1) >> 1 && ticks != 0)
+                {
+                    c.Phase += ticks;
+                    c.Count = c.Reload - c.Phase * 2 + (c.Reload & 1);
+                    continue;
+                }
                 for (uint n = 0; n < ticks; n++)
                 {
                     bool old = c.Output;

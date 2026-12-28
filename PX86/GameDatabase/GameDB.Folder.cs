@@ -14,15 +14,11 @@ namespace PX86.GameDatabase
         private static readonly Regex TrackFile = new("\"([^\"]+)\"|^\\s*FILE\\s+([^\"\\s]\\S*)|^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+([^\"\\s]\\S*)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
 
-        // The files of a folder and its subfolders that may be games of a console here. The track files of a CUE or GDI
-        // belong to it. An ELF does not say which console it is for, so it counts only where the chosen console runs one.
-        internal static string[] GameFilesIn(string folder, byte chosen, IEnumerable<byte> consoles, CancellationToken cancel = default)
+        // The files of a folder and its subfolders that can be looked into for games
+        internal static string[] GameFilesIn(string folder, CancellationToken cancel = default)
         {
-            HashSet<string> extensions = new(consoles.Append(chosen).SelectMany(console => ConsoleLibrary.GetDefaultFileExtensions(console).Split(';')), StringComparer.OrdinalIgnoreCase);
-            if (!ConsoleLibrary.GetDefaultFileExtensions(chosen).Split(';').Contains(".elf")) extensions.Remove(".elf");
-            extensions.Remove("");
+            const int SmallestFile = 64;
             List<string> files = [];
-            HashSet<string> tracks = new(StringComparer.OrdinalIgnoreCase);
             try
             {
                 FileSystemEnumerable<string> found = new(Path.GetFullPath(folder), (ref FileSystemEntry entry) => entry.ToFullPath(), new EnumerationOptions
@@ -30,7 +26,7 @@ namespace PX86.GameDatabase
                     RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Hidden | FileAttributes.System
                 })
                 {
-                    ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && extensions.Contains(Path.GetExtension(entry.FileName).ToString()),
+                    ShouldIncludePredicate = (ref FileSystemEntry entry) => !entry.IsDirectory && (entry.Length >= SmallestFile || (entry.Attributes & FileAttributes.ReparsePoint) != 0),
                     // A link can lead back to where it is.
                     ShouldRecursePredicate = (ref FileSystemEntry entry) =>
                         (entry.Attributes & FileAttributes.ReparsePoint) == 0 || new DirectoryInfo(entry.ToFullPath()).LinkTarget == null
@@ -39,34 +35,49 @@ namespace PX86.GameDatabase
                 {
                     if (cancel.IsCancellationRequested) break;
                     files.Add(file);
-                    if (!file.EndsWith(".cue", StringComparison.OrdinalIgnoreCase) && !file.EndsWith(".gdi", StringComparison.OrdinalIgnoreCase)) continue;
-                    try
-                    {
-                        if (new FileInfo(file).Length > 1 << 20) continue;
-                        foreach (Match track in TrackFile.Matches(File.ReadAllText(file)))
-                            tracks.Add(Path.GetFullPath(track.Groups.Values.Skip(1).First(group => group.Success).Value, Path.GetDirectoryName(file)!));
-                    }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
                 }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            return WithoutTracks(files, cancel);
+        }
+
+        // Each file once. The track files of a CUE or GDI among them belong to it.
+        internal static string[] WithoutTracks(IEnumerable<string> paths, CancellationToken cancel = default)
+        {
+            const int LargestSheet = 0x10000;
+            List<string> files = paths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            HashSet<string> tracks = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string file in files)
+            {
+                if (cancel.IsCancellationRequested) break;
+                try
+                {
+                    if (new FileInfo(file).Length > LargestSheet || GameFile.KindOf(file) is not (GameFileKind.Cue or GameFileKind.Gdi)) continue;
+                    foreach (Match track in TrackFile.Matches(File.ReadAllText(file)))
+                        tracks.Add(Path.GetFullPath(track.Groups.Values.Skip(1).First(group => group.Success).Value, Path.GetDirectoryName(file)!));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+            }
             files.RemoveAll(tracks.Contains);
             files.Sort(StringComparer.OrdinalIgnoreCase);
             return files.ToArray();
         }
 
         // The games among files, each with its console, without asking GameDB. Stopping keeps what was found so far.
-        internal static async Task<List<(byte Console, string Path)>> IdentifyConsolesAsync(string[] files, byte chosen, CancellationToken cancel, Action<int>? found = null)
+        internal static async Task<List<(byte Console, string Path, bool Program)>> IdentifyConsolesAsync(string[] files, CancellationToken cancel, Action<int>? found = null)
         {
-            List<(byte, string)> games = [];
+            List<(byte, string, bool)> games = [];
             foreach (string file in files)
             {
                 if (cancel.IsCancellationRequested) break;
-                if (await IdentifyGameFileAsync(file, default, hash: false).ConfigureAwait(false) is not { } game) continue;
-                games.Add((game.ConsoleType ?? chosen, file));
+                if (await IdentifyGameFileAsync(file, default, lookup: false).ConfigureAwait(false) is not { ConsoleType: { } console } game) continue;
+                games.Add((console, file, game.MediaType == 1));
                 found?.Invoke(games.Count);
             }
             return games;
         }
+
+        // What a single file is, without asking GameDB
+        internal static GameInfo? IdentifyGameFile(string path) => IdentifyGameFileAsync(path, default, lookup: false).GetAwaiter().GetResult();
     }
 }

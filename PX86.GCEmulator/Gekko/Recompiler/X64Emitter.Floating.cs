@@ -36,47 +36,39 @@ namespace PX86.GCEmulator.Gekko
             if (paired && op.Index is not (Assembly.OpIndexes.ASM_PS_ABS or
                 Assembly.OpIndexes.ASM_PS_NABS or Assembly.OpIndexes.ASM_PS_NEG))
             {
-                Bytes(0x66, 0x0f, 0x10, 0x81); Dword(128 + firstReg * 16); // movupd xmm0,[FA]
+                LoadFprPair(0, firstReg);
                 int lanes = (firstLane >> 3) | (secondLane >> 2);
                 if (firstReg != op.Rb)
                 {
-                    Bytes(0x66, 0x0f, 0x10, 0x89); Dword(128 + op.Rb * 16);
+                    LoadFprPair(1, op.Rb);
                     Bytes(0x66, 0x0f, 0xc6, 0xc1, (byte)lanes);           // shufpd xmm0,xmm1,lanes
                 }
                 else if (lanes != 2)
                     Bytes(0x66, 0x0f, 0xc6, 0xc0, (byte)lanes);           // shufpd xmm0,xmm0,lanes
                 Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + op.Rd * 16);
+                KeepFpr(0, op.Rd, pair: true);
             }
             else
             {
-                Bytes(0x48, 0x8b, 0x81); Dword(128 + firstReg * 16 + firstLane);
-                if (paired)
-                {
-                    Bytes(0x48, 0x8b, 0x91); Dword(128 + op.Rb * 16 + secondLane);
-                }
+                if (paired) LoadFprPair(0, op.Rb); else EmitFprXmm(0, op.Rb);
                 switch (op.Index)
                 {
                     case Assembly.OpIndexes.ASM_FABS:
                     case Assembly.OpIndexes.ASM_PS_ABS:
-                        Bytes(0x48, 0x0f, 0xba, 0xf0, 0x3f); // btr rax,63
-                        if (paired) Bytes(0x48, 0x0f, 0xba, 0xf2, 0x3f); // btr rdx,63
+                        Bytes(0x66, 0x0f, 0x54, 0x05); RipConstant(QuantAbsConstant); // andpd
                         break;
                     case Assembly.OpIndexes.ASM_FNABS:
                     case Assembly.OpIndexes.ASM_PS_NABS:
-                        Bytes(0x48, 0x0f, 0xba, 0xe8, 0x3f); // bts rax,63
-                        if (paired) Bytes(0x48, 0x0f, 0xba, 0xea, 0x3f); // bts rdx,63
+                        Bytes(0x66, 0x0f, 0x56, 0x05); RipConstant(DoubleSigns);      // orpd
                         break;
                     case Assembly.OpIndexes.ASM_FNEG:
                     case Assembly.OpIndexes.ASM_PS_NEG:
-                        Bytes(0x48, 0x0f, 0xba, 0xf8, 0x3f); // btc rax,63
-                        if (paired) Bytes(0x48, 0x0f, 0xba, 0xfa, 0x3f); // btc rdx,63
+                        Bytes(0x66, 0x0f, 0x57, 0x05); RipConstant(DoubleSigns);      // xorpd
                         break;
                 }
-                Bytes(0x48, 0x89, 0x81); Dword(128 + op.Rd * 16);
-                if (paired)
-                {
-                    Bytes(0x48, 0x89, 0x91); Dword(136 + op.Rd * 16);
-                }
+                if (paired) { Bytes(0x66, 0x0f, 0x11, 0x81); Dword(128 + op.Rd * 16); }
+                else EmitXmmFpr(0, op.Rd);
+                KeepFpr(0, op.Rd, paired);
             }
             if (op.Record != 0)
             {

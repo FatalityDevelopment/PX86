@@ -87,7 +87,7 @@ public sealed unsafe partial class Grpc
         byte[] file = [];
         try
         {
-            if (Path.GetExtension(GamePath).Equals(".elf", StringComparison.OrdinalIgnoreCase))
+            if (GameFile.KindOf(GamePath) == GameFileKind.Executable)
                 (name, file) = (Path.GetFileName(GamePath), File.ReadAllBytes(GamePath));
             else
                 OnEmulationThread(() =>

@@ -111,6 +111,8 @@ namespace PX86.Menus
         game_library_sort_order = 0
         game_library_visible_rows = 6
         network_driver = Windows Socket
+        network_dns_port = 5300
+        network_dns_port_enabled = 0
         sidepanel_size = Compact
         sidepanel_position = Left
         sidepanel_auto_hide = 1
@@ -270,6 +272,8 @@ namespace PX86.Menus
             Section("Network");
             Dropdown("network_driver", "Driver", "Windows Socket", ["Windows Socket"], enabled: () => false);
             Button("Internal DNS", "Configure", showDns);
+            NumberToggle(NetworkSettings.DnsPortKey, NetworkSettings.DnsPortEnabledKey, "DNS Re-Port", false, "5300");
+            Note("Sends DNS requests to this port instead of port 53, for a router or provider that interferes with DNS. The DNS server has to answer on it.");
             Button("IP Config Override", "Configure", () => ipExpanded = !ipExpanded,
                 captionWhen: () => ipExpanded ? "Collapse" : "Configure");
             IPv4Override("ip", "ip_enabled", "IP", () => ipExpanded);
@@ -417,6 +421,12 @@ namespace PX86.Menus
                 return false;
             }
 
+            if (IsOn(NetworkSettings.DnsPortEnabledKey) && (!ushort.TryParse(Value(NetworkSettings.DnsPortKey), out ushort dnsPort) || dnsPort == 0))
+            {
+                ShowNotice("DNS Re-Port must be between 1 and 65535.");
+                return false;
+            }
+
             Dictionary<string, string> values = new(StringComparer.Ordinal);
             foreach (string key in global::PX86.Settings.GetAllValuesFromString(DefaultSettings).Keys)
                 values[key] = Value(key);
@@ -449,6 +459,7 @@ namespace PX86.Menus
             GameConsole.Recorder.LoadOptions();
             MetricsOverlay.LoadOptions();
             Turbo.LoadOptions();
+            NetworkSettings.LoadOptions();
             MenuFog.LoadOptions();
             applyDisplay(width, height, !Windowed);
             global::PX86.Grpc.GrpcServer.Configure();

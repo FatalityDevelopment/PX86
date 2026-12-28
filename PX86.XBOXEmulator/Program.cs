@@ -162,10 +162,7 @@ namespace PX86.XBOXEmulator
                 return false;
             }
             if (string.IsNullOrEmpty(romFile)) return EjectGame();
-            string extension = Path.GetExtension(romFile);
-            if ((!extension.Equals(".iso", StringComparison.OrdinalIgnoreCase) &&
-                 !extension.Equals(".xiso", StringComparison.OrdinalIgnoreCase)) ||
-                GameDB.ResolveXboxISO(romFile) == null)
+            if (GameDB.ResolveXboxISO(romFile) == null)
             {
                 error = "Invalid or inaccessible Xbox XDVDFS disc image: " + romFile;
                 return false;
@@ -216,7 +213,7 @@ namespace PX86.XBOXEmulator
                 error = "Xbox backend is not initialized.";
                 return false;
             }
-            if (!Path.GetExtension(exeFile).Equals(".xbe", StringComparison.OrdinalIgnoreCase) || !File.Exists(exeFile))
+            if (!File.Exists(exeFile))
             {
                 error = "Invalid or inaccessible Xbox executable: " + exeFile;
                 return false;
@@ -282,7 +279,7 @@ namespace PX86.XBOXEmulator
         {
             if (!initialized) { error = "Xbox backend is not initialized."; return HardwareUnavailable; }
             if (paused || running) { error = "Xbox fast boot requires a stopped console."; return HardwareUnavailable; }
-            if (mode != 0 || Path.GetExtension(file).Equals(".xbe", StringComparison.OrdinalIgnoreCase))
+            if (mode != 0 || GameFile.KindOf(file) == GameFileKind.Executable)
             { error = "Xbox direct XBE loading is not implemented."; return HardwareUnavailable; }
             if (file.Length != 0 && !string.Equals(file, mountedDiscPath, StringComparison.OrdinalIgnoreCase) && !LoadGame(file)) return HardwareUnavailable;
             if (mountedDiscPath.Length == 0) { error = "Xbox fast boot requires a disc image."; return HardwareUnavailable; }
@@ -474,6 +471,7 @@ namespace PX86.XBOXEmulator
             long target = limitFPS ? Stopwatch.GetTimestamp() : 0, remainder = 0, throttleCycles = 0;
             uint smcErrorWrites = hw.smbus.smc.ErrorWrites;
             long rateTime = Stopwatch.GetTimestamp();
+            uint rateSlices = 0;
             ulong lastVblanks = hw.gpu.VBlankStartCount, lastFrames = renderer.PresentedFrames;
             ulong lastFlips = hw.gpu.CompletedFlipCount, lastQueuedScanouts = renderer.QueuedScanouts;
             ulong throttleFrame = lastVblanks;
@@ -772,6 +770,7 @@ namespace PX86.XBOXEmulator
                     }
                 }
                 //---------------------------------------------------------------------------------------------------------------- Performance Counter
+                if ((++rateSlices & 31) != 0) continue;
                 long rateNow = Stopwatch.GetTimestamp();
                 if (rateNow - rateTime >= Stopwatch.Frequency)
                 {

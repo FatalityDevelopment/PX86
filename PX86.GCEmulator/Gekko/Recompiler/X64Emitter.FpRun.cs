@@ -78,7 +78,8 @@ namespace PX86.GCEmulator.Gekko
         // Reload: the block's cached GPR when the op's fast path writes it
         // (through EBP) and its slow path (the handler) only writes the bank:
         // the slow path resumes through "mov ebp,[GPR]" instead of the block
-        // reloading EBP after the op on every execution. -1: none.
+        // reloading EBP after the op on every execution. A float load names
+        // its host register << 8 and FPR instead. -1: none.
         private readonly List<(int First, int Second, int Third, ulong Meta, int Resume, int Handler, int Reload)> deferredMemory = new();
         // Set by an op whose emitted paths all leave EBP equal to the bank
         // (X86BlockCompiler then emits no reload after it); cleared per op.
@@ -87,6 +88,8 @@ namespace PX86.GCEmulator.Gekko
         private void DeferStub(List<int> edges, Action body) => deferredStubs.Add((edges[0], edges.Count == 1 ? null : edges.ToArray(), body));
         public void FinishDeferredStubs()
         {
+            ForgetHostFprs();
+            FprReadLater = 0;
             // A body may defer further stubs; process until none remain.
             for (int i = 0; i < deferredStubs.Count; i++)
             {
@@ -102,7 +105,8 @@ namespace PX86.GCEmulator.Gekko
                 if (stub.Reload >= 0)
                 {
                     resume = length;
-                    Byte(0x8b); GprOperand(5, stub.Reload);             // mov ebp,[GPR]
+                    if (stub.Reload >= 256) ReloadHostFpr(stub.Reload >> 8, stub.Reload & 31);
+                    else { Byte(0x8b); GprOperand(5, stub.Reload); }    // mov ebp,[GPR]
                     Patch(LongJump(), stub.Resume);
                 }
                 if (stub.First >= 0) Patch(stub.First, length);

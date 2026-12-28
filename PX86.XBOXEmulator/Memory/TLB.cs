@@ -189,7 +189,8 @@ namespace PX86.XBOXEmulator.Memory
             if (length == 0) return 0;
             if (DeviceWrite != null && DeviceWrite(address, length) < 0) return Processor.HardwareUnavailable;
             fixed (byte* destination = ram.MainRAM)
-                NativeDMA.Copy(source, destination + address, (nuint)length);
+                if (length <= 256) Buffer.MemoryCopy(source, destination + address, length, length);
+                else NativeDMA.Copy(source, destination + address, (nuint)length);
             if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(address, length, true);
             JITx86_x86ia32.InvalidateRange(address, length);
             return 0;
@@ -202,7 +203,8 @@ namespace PX86.XBOXEmulator.Memory
             {
                 if (PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceActive) PX86.XBOXEmulator.Debugger.MemoryWatches.DeviceAccess(address, length, false);
                 fixed (byte* source = ram.MainRAM)
-                    NativeDMA.Copy(source + address, destination, (nuint)length);
+                    if (length <= 256) Buffer.MemoryCopy(source + address, destination, length, length);
+                    else NativeDMA.Copy(source + address, destination, (nuint)length);
             }
             return 0;
         }
