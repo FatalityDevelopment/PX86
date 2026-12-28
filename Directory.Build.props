@@ -1,18 +1,18 @@
 <Project>
   <PropertyGroup>
-    <!-- The version people see. A release has the same one: tag v1.0.1a. -->
-    <ReleaseVersion>1.0.1a</ReleaseVersion>
+    <!-- The version people see. A release has the same one: tag v1.0.2a. -->
+    <ReleaseVersion>1.0.2a</ReleaseVersion>
     <!-- The same in plain numbers, which is all that Windows takes for a file. -->
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <InformationalVersion>$(ReleaseVersion)</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <!-- The PS2 BIOS that goes into a release: its version in PX86-PS2Bios, and its SHA-256. -->
     <PS2BiosVersion>1.0.0</PS2BiosVersion>
     <PS2BiosHash>d3bb96e872a5e0610f066352d5a46cad8d8bf260d98591532a95b7cdc395584e</PS2BiosHash>
     <!-- The same for the Xbox: its version in PX86-XBoxBios, and the SHA-256 of the BIOS and of the MCPX boot ROM. -->
-    <XboxBiosVersion>1.0.0</XboxBiosVersion>
-    <XboxBiosHash>dbbf90b0e71efdec3a16426dbaee1bad65f6287800e30d81ea9777c693ebd3ec</XboxBiosHash>
-    <XboxMcpxHash>d58c9b0dbcc5ad8df365aea2677c12a4b02dabf25678866dd85773cdb8b820d8</XboxMcpxHash>
+    <XboxBiosVersion>1.0.1</XboxBiosVersion>
+    <XboxBiosHash>7d555cc9e8e91db81ec8b83ebbbf730ee5548563a091245d3330687366d32c5c</XboxBiosHash>
+    <XboxMcpxHash>da6cb7eb61b30d056190a33278d830dcd939780bd614a82ec4c4dedf01c0f9c7</XboxMcpxHash>
     <Product>PX86 Emulator</Product>
     <Company>PX86</Company>
     <Copyright>Copyright (c) 2026 gtlcpimp</Copyright>
