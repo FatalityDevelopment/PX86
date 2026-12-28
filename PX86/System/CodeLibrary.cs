@@ -5,8 +5,8 @@ using System.Linq;
 
 namespace PX86
 {
-    // Every code PX86 has come across for a game, one file for each. What a search finds is added
-    // to it, and it answers when CheatArchives.net cannot. The console's archive knows them all.
+    // The codes of a game that were added to a list from a search, one file for each game. It
+    // answers when CheatArchives.net cannot. The console's archive knows them all.
     internal sealed class CodeLibrary
     {
         private const string ArchiveFile = "Archive.clb";
@@ -26,22 +26,20 @@ namespace PX86
                 archive.Add(new(PX86File.ReadGame(reader), reader.ReadInt64(), (int)reader.ReadUInt32(), PX86File.ReadText(reader)))) == PX86File.Result.Unreadable;
         }
 
-        // The sets after joining what is known already: a code the site still has is replaced by its
-        // newest version, one it no longer has stays. Without a file the game is not one of the
-        // player's, and its title stands in for it.
-        internal List<CheatArchives.CodeSet> Add(CheatArchives.Game found, string file, List<CheatArchives.CodeSet> sets)
+        // A code that is known already is replaced by this version. Without a file the game is not
+        // one of the player's, and its title stands in for it.
+        internal void Add(CheatArchives.Game found, string file, List<(string Device, CheatArchives.Code Code)> codes)
         {
             CodeGameInfo game = new(found.Title, found.Details, Path.GetFileName(file));
             string name = PatchFile.GameHash(game.File.Length != 0 ? game.File : $"{game.Title} ({game.Details})") + ".clb", path = Path.Combine(folder, name);
             Known before = archive.Find(known => known.Id == found.Id);
-            List<(string Device, CheatArchives.Code Code)> codes = [.. sets.SelectMany(set => set.Codes.Select(code => (set.Device, code)))];
             foreach (string known in (string?[])[name, before.Path is { } moved && moved != name ? moved : null])
             {
                 if (known == null || Read(known) is not { } old) continue;
                 HashSet<(string, string, string, string)> present = [.. codes.Select(Key)];
                 codes.AddRange(old.Where(code => !present.Contains(Key(code))));
             }
-            if (codes.Count == 0 || unreadable) return sets;
+            if (codes.Count == 0 || unreadable) return;
             bool saved = PX86File.Save(path, PX86FileType.CodeLibrary, type, writer => PX86File.Write(writer, game), codes.Count, (writer, i) =>
             {
                 var (device, code) = codes[i];
@@ -53,7 +51,7 @@ namespace PX86
                 PX86File.Write(writer, code.Category);
                 PX86File.Write(writer, code.Note);
             });
-            if (!saved) return Sets(codes);
+            if (!saved) return;
             archive.RemoveAll(known => known.Id == found.Id);
             archive.Add(new(game, found.Id, codes.Count, name));
             PX86File.Save(Path.Combine(folder, ArchiveFile), PX86FileType.CodeArchive, type, _ => { }, archive.Count, (writer, i) =>
@@ -69,7 +67,6 @@ namespace PX86
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
-            return Sets(codes);
         }
 
         private static (string, string, string, string) Key((string Device, CheatArchives.Code Code) code) =>

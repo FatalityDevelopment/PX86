@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using CodeList = PX86.CodeListArchive.CodeList;
@@ -18,7 +19,7 @@ namespace PX86.Menus
         private readonly UIListPane openPane = new(new UIRect(26, 171, 238, 228), 19);
         private readonly UITextBox onText = new(new UIRect(274, 153, 166, 246), true, int.MaxValue, true), offText = new(new UIRect(448, 153, 166, 246), true, int.MaxValue, true);
         private readonly UIListPane cartPane = new(new UIRect(26, 62, 284, 312), 26), pickPane = new(new UIRect(320, 62, 294, 312), 22);
-        private readonly List<(CheatArchives.Code Code, string From)> cart = new();
+        private readonly List<(CheatArchives.Code Code, string From, CheatArchives.Game Game, string File, string Device)> cart = new();
         private readonly List<(string Heading, CheatArchives.Code? Code)> shown = new(); // The opened set.
         private readonly HashSet<CheatArchives.Code> ticked = new(ReferenceEqualityComparer.Instance);
         private CheatArchives.CodeSet? tickedSet;
@@ -96,12 +97,11 @@ namespace PX86.Menus
             sets = new();
             setPane.Reset(0);
             CheatArchives.Game picked = found[index];
-            string file = FileOf(picked);
             Consoles type = this.type;
             string place = console;
             Ask("Getting its codes...", async cancel =>
             {
-                try { return (new CodeLibrary(type, place).Add(picked, file, await CheatArchives.Codes(type, picked.Id, cancel).ConfigureAwait(false)), false); }
+                try { return (await CheatArchives.Codes(type, picked.Id, cancel).ConfigureAwait(false), false); }
                 catch (CheatArchives.Unavailable) when (new CodeLibrary(type, place).Codes(picked.Id) is { } known) { return (known, true); }
             }, answer =>
             {
@@ -198,8 +198,10 @@ namespace PX86.Menus
         private void TakeCodes()
         {
             if (ticked.Count == 0) ticked.Add(Shown!);
+            CheatArchives.Game game = found[gamePane.Selected];
+            string file = FileOf(game);
             foreach (CheatArchives.Code code in Set!.Codes)
-                if (ticked.Contains(code)) cart.Add((code, From));
+                if (ticked.Contains(code)) cart.Add((code, From, game, file, Set.Device));
             ticked.Clear();
         }
 
@@ -236,6 +238,9 @@ namespace PX86.Menus
         {
             int asked = cart.Count, before = list.Codes.Count;
             int count = archive.AddCodes(list, cart.ConvertAll(taken => (taken.Code.Category, taken.Code.Entry)));
+            // Only what was added to a list is kept in the game's library, never a search result.
+            CodeLibrary library = new(type, console);
+            foreach (var game in cart.GroupBy(taken => taken.Game.Id)) library.Add(game.First().Game, game.First().File, [.. game.Select(taken => (taken.Device, taken.Code))]);
             cart.Clear();
             newPicked = false;
             CloseField();

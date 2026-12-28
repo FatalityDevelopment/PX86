@@ -23,8 +23,9 @@ ADDED
       opened to see each code with its author, its data and its OFF code.
       Chosen codes are collected in a cart and then added to a list, or to a
       new one.
-    - Every code that was found is kept in a code library for its game, so it
-      is still there when the site cannot be reached.
+    - Codes added to a list from a search are also kept in a code library for
+      their game, so they are still there when the site cannot be reached.
+      Search results are not saved.
     - Code List: a new button in the side panel opens a small window beside the
       running game with the list in use. Turn codes on and off, change to
       another list of the game, or add, edit and delete codes. Changes work in

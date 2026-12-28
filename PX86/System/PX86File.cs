@@ -17,7 +17,7 @@ namespace PX86
 
         // 0x2_: codes
         PatchCodes = 0x20,       // .pcf: the patches of a game
-        CodeLibrary = 0x21,      // .clb: every known code of a game
+        CodeLibrary = 0x21,      // .clb: the codes of a game that were added from a search
         CodeList = 0x22,         // .clb: codes a player put together
         CodeListArchive = 0x23,  // .clb: the code lists of a console
         CodeArchive = 0x24       // .clb: the code libraries of a console
