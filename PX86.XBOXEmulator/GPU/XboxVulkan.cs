@@ -340,7 +340,7 @@ namespace PX86.XBOXEmulator.GPU
             completed.Reset();
             Volatile.Write(ref command, request);
             signal.Set();
-            completed.Wait();
+            while (!completed.IsSet) Thread.SpinWait(16);
             PublishRetiredBatches();
             if (flush) gpu.ClearDeferredResults();
             if (request == 4) gpu.GpuDrained();
@@ -391,7 +391,7 @@ namespace PX86.XBOXEmulator.GPU
                         (!presentationActive || (Volatile.Read(ref queued[consumer]) == 0 && NextBatch == null && !PartReady &&
                         Volatile.Read(ref syncRequest) == 0)))
                     {
-                        if (SurfaceGPUPending || slotTimeline[0] != 0 || slotTimeline[1] != 0) signal.WaitOne(1);
+                        if (SurfaceGPUPending || slotTimeline[0] != 0 || slotTimeline[1] != 0) Thread.SpinWait(64);
                         else signal.WaitOne();
                     }
                     if (!running) break;
@@ -491,7 +491,6 @@ namespace PX86.XBOXEmulator.GPU
                         int oldest = surfaceRetire;
                         while (surfaceSlots[oldest].State == 1 && surfaceSlots[oldest].Part) oldest = (oldest + 1) % NV2A.SurfaceSlots;
                         if (surfaceSlots[oldest].State == 1) status = SpinSurfaceGPU(surfaceSlots[oldest].Timeline);
-                        batchRetired.Set();
                     }
                     if (Volatile.Read(ref command) != 0 || Volatile.Read(ref queued[consumer]) != 0 || NextBatch != null) signal.Set();
                     Volatile.Write(ref result, status < 0 ? status : 0);
@@ -499,7 +498,6 @@ namespace PX86.XBOXEmulator.GPU
                     {
                         // Retire on Stop/Dispose before releasing the shared window.
                         // Stop/Dispose occurs after RunEmulator returns the error.
-                        batchRetired.Set();
                         while (running && Volatile.Read(ref command) == 0) signal.WaitOne();
                         break;
                     }
@@ -523,10 +521,8 @@ namespace PX86.XBOXEmulator.GPU
             int slot = nextScanoutSlot;
             if (slotTimeline[slot] != 0)
             {
-                VkSemaphore semaphore = timeline;
                 ulong value = slotTimeline[slot];
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &value };
-                VkResult waited = api.vkWaitSemaphores(&wait, ulong.MaxValue);
+                VkResult waited = GraphicsWait.Semaphore(api, timeline, value);
                 if (waited != VkResult.Success) { ErrorContext = $"Xbox NV2A scanout retirement: {waited}."; status = -2; }
                 else CompletePresentedSlot(slot);
             }
@@ -570,7 +566,7 @@ namespace PX86.XBOXEmulator.GPU
             running = false;
             signal.Set();
             worker?.Join();
-            completed.Dispose(); ready.Dispose(); signal.Dispose(); batchRetired.Dispose();
+            completed.Dispose(); ready.Dispose(); signal.Dispose();
         }
     }
 }

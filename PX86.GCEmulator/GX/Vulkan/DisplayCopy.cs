@@ -600,22 +600,8 @@ namespace PX86.GCEmulator.GX
                 if (status == VkResult.Success && done < value)
                 {
                     kickInterval = FirstKickInterval;
-                    // Most copies finish within a fraction of a millisecond: poll
-                    // briefly before a blocking wait (host wait strategy only).
-                    long spinEnd = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 500;
-                    do
-                    {
-                        System.Threading.Thread.SpinWait(16);
-                        status = api.vkGetSemaphoreCounterValue(copyTimeline, &done);
-                    }
-                    while (status == VkResult.Success && done < value && Stopwatch.GetTimestamp() < spinEnd);
-                    if (status == VkResult.Success && done < value)
-                    {
-                        VkSemaphore semaphore = copyTimeline;
-                        var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &value };
-                        status = api.vkWaitSemaphores(&wait, ulong.MaxValue);
-                        done = value;
-                    }
+                    status = GraphicsWait.Semaphore(api, copyTimeline, value);
+                    done = value;
                 }
                 if (status != VkResult.Success) { ErrorContext = $"GX copy completion: {status}."; return -2; }
                 copyTimelineCompleted = done;

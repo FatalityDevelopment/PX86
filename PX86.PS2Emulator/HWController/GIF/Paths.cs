@@ -145,7 +145,7 @@ namespace PX86.PS2Emulator.HWController
 
         private void EnqueuePath1Qword(ulong lo, ulong hi)
         {
-            path1Queue.Enqueue(new QueuedQword(lo, hi, gifEnqueueSeq++));
+            path1Queue.Enqueue(new QueuedQword(lo, hi));
             path1Queued = true;
             // No CommitStat() here: DrainInline commits twice on its own -- once from
             // AdvanceQueuedPathsCore's EndStatCommitBatch and again at its tail, after
@@ -170,12 +170,12 @@ namespace PX86.PS2Emulator.HWController
 
         private void EnqueuePath2QwordNoStat(ulong lo, ulong hi, bool directHl = false)
         {
-            path2Queue.Enqueue(new QueuedQword(lo, hi, gifEnqueueSeq++, directHl ? (byte)1 : (byte)0));
+            path2Queue.Enqueue(new QueuedQword(lo, hi, directHl ? (byte)1 : (byte)0));
         }
 
         private void EnqueuePath3QwordNoStat(ulong lo, ulong hi)
         {
-            path3Queue.Enqueue(new QueuedQword(lo, hi, gifEnqueueSeq++));
+            path3Queue.Enqueue(new QueuedQword(lo, hi));
         }
 
         private void FinishPath2BulkEnqueueNoDrain()
@@ -299,7 +299,7 @@ namespace PX86.PS2Emulator.HWController
 
         // The run walk (DrainOneRun) is the emitted GIF drain's (GIFx86Drain): the bulk walkers
         // and the per-qword parser over a run of the path's input, from words[payloadIndex].
-        private int DrainOneRun(ulong* words, int payloadIndex, int runQwords, int lockedPath, ulong firstSequence, ref bool processed)
+        private int DrainOneRun(ulong* words, int payloadIndex, int runQwords, int lockedPath, ref bool processed)
         {
             int consumed = GIFx86.StepEntry(lockedPath, words + payloadIndex, runQwords, 0);
             if (consumed != 0)
@@ -382,8 +382,7 @@ namespace PX86.PS2Emulator.HWController
                 return qwordCount;
             }
 
-            ulong enqueueSeq = ReserveEnqueueSequence(qwordCount);
-            int accepted = path2Queue.EnqueueBulkFromPointer(words, qwordCount, ref enqueueSeq, directHl ? (byte)1 : (byte)0);
+            int accepted = path2Queue.EnqueueBulkFromPointer(words, qwordCount, directHl ? (byte)1 : (byte)0);
             if (accepted != 0)
                 FinishPath2BulkEnqueue();
             return accepted;
@@ -504,22 +503,15 @@ namespace PX86.PS2Emulator.HWController
                 : 0ul;
             if (nativeSource != 0 && EnqueuePath1X86 != null)
             {
-                runState->EnqueueSeq = gifEnqueueSeq;
                 EnqueuePath1X86(nativeSource, (int)(startQword << 2), directFirstQwords, 0);
                 if (directSecondQwords != 0)
                     EnqueuePath1X86(nativeSource, 0, directSecondQwords, 0);
-                gifEnqueueSeq = runState->EnqueueSeq;
             }
             else
             {
-                // Claim this block of publication numbers in one atomic step: with VU1 on its
-            // own thread, PATH1 and PATH3 bump the same counter from two threads.
-            // Both halves of a wrapped packet come out of one claim so they stay
-                // consecutive.
-                ulong enqueueSeq = ReserveEnqueueSequence(directFirstQwords + directSecondQwords);
-                path1Queue.EnqueueBulkFromWords(vuDataMem, (int)(startQword << 2), directFirstQwords, ref enqueueSeq);
+                path1Queue.EnqueueBulkFromWords(vuDataMem, (int)(startQword << 2), directFirstQwords);
                 if (directSecondQwords != 0)
-                    path1Queue.EnqueueBulkFromWords(vuDataMem, 0, directSecondQwords, ref enqueueSeq);
+                    path1Queue.EnqueueBulkFromWords(vuDataMem, 0, directSecondQwords);
             }
 
             path1Queued = true;
@@ -560,8 +552,7 @@ namespace PX86.PS2Emulator.HWController
             if (onVuThread || inlineDrainInProgress || stopped || signalSchedulerYieldPending || presentMark >= 0 ||
                 path1Queue.Count != 0 || (activePath != 0 && activePath != 1))
             {
-                ulong enqueueSeq = ReserveEnqueueSequence(qwordCount);
-                path1Queue.EnqueueBulkFromPointer((uint*)staged, qwordCount, ref enqueueSeq);
+                path1Queue.EnqueueBulkFromPointer((uint*)staged, qwordCount);
                 path1Queued = true;
                 if (!onVuThread)
                     DrainInline();
@@ -595,15 +586,14 @@ namespace PX86.PS2Emulator.HWController
             if (consumed < qwordCount && activePath == 1 && !stopped && !signalSchedulerYieldPending)
             {
                 path1StagedPending = qwordCount - consumed;
-                consumed += DrainOneRun(staged, consumed << 1, qwordCount - consumed, 1, 0UL, ref processed);
+                consumed += DrainOneRun(staged, consumed << 1, qwordCount - consumed, 1, ref processed);
             }
             path1StagedPending = 0;
 
             // Whatever the GIF stopped short of (a SIGNAL stall) waits in the ring, in order.
             if (consumed < qwordCount)
             {
-                ulong leftoverSeq = ReserveEnqueueSequence(qwordCount - consumed);
-                path1Queue.EnqueueBulkFromPointer((uint*)(staged + (consumed << 1)), qwordCount - consumed, ref leftoverSeq);
+                path1Queue.EnqueueBulkFromPointer((uint*)(staged + (consumed << 1)), qwordCount - consumed);
             }
 
             bool nothingElseQueued = path1Queue.Count == 0 && path2Queue.Count == 0 && path3Queue.Count == 0;
@@ -696,7 +686,7 @@ namespace PX86.PS2Emulator.HWController
                 if (activePath != 2)
                     break;
                 path2StagedPending = qwordCount - consumed;
-                int run = DrainOneRun(words, consumed << 1, qwordCount - consumed, 2, 0UL, ref processed);
+                int run = DrainOneRun(words, consumed << 1, qwordCount - consumed, 2, ref processed);
                 consumed += run;
                 if (run == 0)
                     break;
@@ -706,9 +696,8 @@ namespace PX86.PS2Emulator.HWController
             // What the GIF stopped short of (SIGNAL, a stop) waits in the ring, in order.
             if (consumed < qwordCount)
             {
-                ulong leftoverSeq = ReserveEnqueueSequence(qwordCount - consumed);
                 path2Queue.EnqueueBulkFromPointer((uint*)(words + (consumed << 1)), qwordCount - consumed,
-                    ref leftoverSeq, directHl ? (byte)1 : (byte)0);
+                    directHl ? (byte)1 : (byte)0);
             }
 
             // AdvanceQueuedPathsCore's tail.
@@ -763,10 +752,7 @@ namespace PX86.PS2Emulator.HWController
             if (packetWords == null || qwordCount <= 0)
                 return;
 
-            // Claim this block of publication numbers in one atomic step: with VU1 on its
-            // own thread, PATH1 and PATH3 bump the same counter from two threads.
-            ulong enqueueSeq = ReserveEnqueueSequence(qwordCount);
-            path1Queue.EnqueueBulkFromWords(packetWords, 0, qwordCount, ref enqueueSeq);
+            path1Queue.EnqueueBulkFromWords(packetWords, 0, qwordCount);
             path1Queued = true;
 
             // No CommitStat() here: DrainInline commits twice on its own -- once from
@@ -879,12 +865,9 @@ namespace PX86.PS2Emulator.HWController
             int firstQwords = Math.Min(totalQwords, MaxVuQwords - (int)startQword);
             int secondQwords = totalQwords - firstQwords;
 
-            // Claim this block of publication numbers in one atomic step: with VU1 on its
-            // own thread, PATH1 and PATH3 bump the same counter from two threads.
-            ulong enqueueSeq = ReserveEnqueueSequence(firstQwords + secondQwords);
-            path1Queue.EnqueueBulkFromWords(vuDataMem, (int)(startQword << 2), firstQwords, ref enqueueSeq);
+            path1Queue.EnqueueBulkFromWords(vuDataMem, (int)(startQword << 2), firstQwords);
             if (secondQwords != 0)
-                path1Queue.EnqueueBulkFromWords(vuDataMem, 0, secondQwords, ref enqueueSeq);
+                path1Queue.EnqueueBulkFromWords(vuDataMem, 0, secondQwords);
 
             path1Queued = true;
             // No CommitStat() here: DrainInline commits twice on its own -- once from

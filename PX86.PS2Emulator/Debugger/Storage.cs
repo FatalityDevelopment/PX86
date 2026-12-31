@@ -46,8 +46,9 @@ public sealed unsafe partial class Grpc
         long deadline = Environment.TickCount64 + 5000;
         queued = work;
         backend.settingsPending = true;
-        while (!work.Done.Wait(backend.running ? 20 : 0))
+        while (!work.Done.IsSet)
         {
+            Thread.SpinWait(16);
             bool late = Environment.TickCount64 > deadline;
             if (backend.running && !late || Interlocked.CompareExchange(ref queued, null, work) != work) continue;
             if (backend.running) throw new InvalidOperationException("The console did not answer in time");

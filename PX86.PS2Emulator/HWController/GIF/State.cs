@@ -130,7 +130,7 @@ namespace PX86.PS2Emulator.HWController
             data[offset++] = (byte)(vif1ResumePending ? 1 : 0);
 
             StateWriteInt32(data, ref offset, activePath);
-            StateWriteUInt64(data, ref offset, gifEnqueueSeq);
+            StateWriteUInt64(data, ref offset, 0UL);     // was an order number
 
             for (int i = 0; i < 4; i++)
                 StateWriteUInt32(data, ref offset, fifoWords[i]);
@@ -183,7 +183,7 @@ namespace PX86.PS2Emulator.HWController
             vif1ResumePending = stateData[offset++] != 0;
 
             activePath = StateReadInt32(stateData, ref offset);
-            gifEnqueueSeq = StateReadUInt64(stateData, ref offset);
+            offset += 8;     // was an order number
 
             for (int i = 0; i < 4; i++)
                 fifoWords[i] = StateReadUInt32(stateData, ref offset);

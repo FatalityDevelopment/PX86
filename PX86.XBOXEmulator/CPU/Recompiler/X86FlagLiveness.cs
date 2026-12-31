@@ -76,6 +76,15 @@ namespace PX86.XBOXEmulator.CPU
             read = AllFlags;
         }
 
+        // Counts in CL may be zero, so FlagEffect cannot call these writers.
+        internal static bool WritesFlags(in Assembly.ICacheEntry op)
+        {
+            if (op.Index is Op.ASM_SHL or Op.ASM_SHR or Op.ASM_SAR or Op.ASM_ROL or Op.ASM_ROR or Op.ASM_RCL or Op.ASM_RCR or Op.ASM_SHLD or Op.ASM_SHRD)
+                return op.ImmediateSize == 0 || (op.Immediate & 31) != 0;
+            FlagEffect(op, out _, out uint write);
+            return write != 0;
+        }
+
         private static uint ConditionFlags(int condition) => (condition >> 1) switch
         {
             0 => OverflowFlag, 1 => CarryFlag, 2 => ZeroFlag, 3 => CarryFlag | ZeroFlag,

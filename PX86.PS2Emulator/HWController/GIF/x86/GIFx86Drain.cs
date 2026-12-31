@@ -287,11 +287,16 @@ namespace PX86.PS2Emulator.HWController
                     int k2 = x.JleRel32Placeholder();
                     x.Mov32(RAX, X64Reg.RSP, LRemaining);
                     Here(x, k2);
+                    if (p == 3)
+                        EmitPath3Head(x, R13);
+                    else
+                    {
+                        x.Mov64(R13, R15, Dr.Payload(p));
+                        x.Mov32(RCX, R15, Dr.Head(p));
+                        x.Shl64Imm(RCX, 4);
+                        x.Add64RegReg(R13, RCX);
+                    }
                     x.MovReg32Reg32(R12, RAX);
-                    x.Mov64(R13, R15, Dr.Payload(p));
-                    x.Mov32(RCX, R15, Dr.Head(p));
-                    x.Shl64Imm(RCX, 4);
-                    x.Add64RegReg(R13, RCX);
                     if (p == 3)
                     {
                         // An IMAGE tag a waiting PATH1/2 may interrupt: only the tag is taken.
@@ -536,10 +541,15 @@ namespace PX86.PS2Emulator.HWController
                     Here(x, go);
                     x.MovMem32(X64Reg.RSP, LCpq, RAX);
                     // Dequeue the head qword (copied out first: PATH1's producer may reuse the slot).
-                    x.Mov64(RCX, R15, Dr.Payload(p));
-                    x.Mov32(RDX, R15, Dr.Head(p));
-                    x.Shl64Imm(RDX, 4);
-                    x.Add64RegReg(RCX, RDX);
+                    if (p == 3)
+                        EmitPath3Head(x, RCX);
+                    else
+                    {
+                        x.Mov64(RCX, R15, Dr.Payload(p));
+                        x.Mov32(RDX, R15, Dr.Head(p));
+                        x.Shl64Imm(RDX, 4);
+                        x.Add64RegReg(RCX, RDX);
+                    }
                     x.Mov64(RAX, RCX, 0);
                     x.MovMem64(X64Reg.RSP, LBuf, RAX);
                     x.Mov64(RAX, RCX, 8);

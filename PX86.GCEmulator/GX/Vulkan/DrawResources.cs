@@ -332,22 +332,7 @@ namespace PX86.GCEmulator.GX
             if (!drawPending[batch]) return 0;
             VkFence fence = drawFences[batch];
             long waitStart = SystemMetrics.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-            // Most waits (EFB copies) end within a fraction of a millisecond:
-            // poll the fence briefly before a blocking wait, so a completed
-            // batch does not also pay the kernel wake-up. Host wait strategy
-            // only; no guest-visible timing depends on it.
-            VkResult result = api.vkGetFenceStatus(fence);
-            if (result == VkResult.NotReady)
-            {
-                long spinEnd = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 500;
-                do
-                {
-                    System.Threading.Thread.SpinWait(16);
-                    result = api.vkGetFenceStatus(fence);
-                }
-                while (result == VkResult.NotReady && System.Diagnostics.Stopwatch.GetTimestamp() < spinEnd);
-                if (result == VkResult.NotReady) result = api.vkWaitForFences(1, &fence, true, ulong.MaxValue);
-            }
+            VkResult result = GraphicsWait.Fence(api, fence);
             if (waitStart != 0)
             {
                 SystemMetrics.GpuFenceTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;

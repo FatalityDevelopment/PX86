@@ -9,16 +9,6 @@ namespace PX86.PS2Emulator.HWController.X86
 {
     internal static unsafe class NativeBuilder
     {
-        private const uint MEM_COMMIT = 0x00001000u;
-        private const uint MEM_RESERVE = 0x00002000u;
-        private const uint PAGE_EXECUTE_READWRITE = 0x40u;
-
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern nint VirtualAlloc(
-            nint lpAddress,
-            nuint dwSize,
-            uint flAllocationType,
-            uint flProtect);
 
         internal static nint BuildMemoryCopy()
         {
@@ -32,9 +22,6 @@ namespace PX86.PS2Emulator.HWController.X86
             //   R9  = dstAddr
             //   [X64Reg.RSP+0x28] = size
             //
-            // REP MOVSB is the smallest generic copy core and is handled by the
-            // CPU's optimized string-move engine. RSI/RDI are nonvolatile under
-            // the Windows x64 ABI, so preserve only those two registers.
             ReadOnlySpan<byte> code =
             [
                 0x56,                               // push rsi
@@ -42,25 +29,54 @@ namespace PX86.PS2Emulator.HWController.X86
                 0x48, 0x8D, 0x34, 0x11,             // lea  rsi, [rcx+rdx]
                 0x4B, 0x8D, 0x3C, 0x08,             // lea  rdi, [r8+r9]
                 0x48, 0x8B, 0x4C, 0x24, 0x38,       // mov  rcx, [rsp+0x38]
-                0xF3, 0xA4,                         // rep  movsb
+                .. CopyCore,
                 0x5F,                               // pop  rdi
                 0x5E,                               // pop  rsi
                 0xC3                                // ret
             ];
 
-            nint memory = VirtualAlloc(
-                0,
-                (nuint)code.Length,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE);
+            nint memory = SystemMemory.Allocate((nuint)code.Length, executable: true);
 
             if (memory == 0)
-                throw new OutOfMemoryException("VirtualAlloc failed for native DMA copy routine.");
+                throw new OutOfMemoryException("Executable memory allocation failed for native DMA copy routine.");
 
             fixed (byte* source = code)
                 Buffer.MemoryCopy(source, (void*)memory, code.Length, code.Length);
 
             return memory;
+        }
+
+        // RSI source, RDI destination, RCX bytes; RAX and XMM0 are lost, RCX ends 0. REP MOVSB
+        // costs dozens of cycles to start, so short whole-qword copies are done by hand. A
+        // destination less than a qword past its source keeps the byte order of REP MOVSB.
+        private static readonly byte[] CopyCore = BuildCopyCore();
+
+        private static byte[] BuildCopyCore()
+        {
+            bool avx = System.Runtime.Intrinsics.X86.Avx.IsSupported;
+            byte p0 = avx ? (byte)0xC5 : (byte)0xF3, p1 = avx ? (byte)0xFA : (byte)0x0F;
+            return
+            [
+                0x48, 0x81, 0xF9, 0x00, 0x02, 0x00, 0x00, // cmp  rcx, 512
+                0x77, 0x31,                         // ja   rep
+                0xF6, 0xC1, 0x0F,                   // test cl, 15
+                0x75, 0x2C,                         // jnz  rep
+                0x48, 0x89, 0xF8,                   // mov  rax, rdi
+                0x48, 0x29, 0xF0,                   // sub  rax, rsi
+                0x48, 0x83, 0xF8, 0x10,             // cmp  rax, 16
+                0x72, 0x20,                         // jb   rep
+                0x48, 0x85, 0xC9,                   // test rcx, rcx
+                0x74, 0x1D,                         // jz   end
+                0x48, 0x01, 0xCE,                   // add  rsi, rcx
+                0x48, 0x01, 0xCF,                   // add  rdi, rcx
+                0x48, 0xF7, 0xD9,                   // neg  rcx
+                p0, p1, 0x6F, 0x04, 0x0E,           // loop: movdqu xmm0, [rsi+rcx]
+                p0, p1, 0x7F, 0x04, 0x0F,           // movdqu [rdi+rcx], xmm0
+                0x48, 0x83, 0xC1, 0x10,             // add  rcx, 16
+                0x75, 0xF0,                         // jnz  loop
+                0xEB, 0x02,                         // jmp  end
+                0xF3, 0xA4,                         // rep: rep movsb
+            ];                                      // end:
         }
 
         // DMA copy into EE main RAM with the code-cache invalidation chained natively:
@@ -82,7 +98,7 @@ namespace PX86.PS2Emulator.HWController.X86
                 0x4B, 0x8D, 0x3C, 0x08,             // lea  rdi, [r8+r9]
                 0x48, 0x8B, 0x4C, 0x24, 0x38,       // mov  rcx, [rsp+0x38]      ; size
                 0x49, 0x89, 0xCA,                   // mov  r10, rcx
-                0xF3, 0xA4,                         // rep  movsb
+                .. CopyCore,
                 0x5F,                               // pop  rdi
                 0x5E,                               // pop  rsi
                 0x4D, 0x85, 0xD2,                   // test r10, r10
@@ -105,47 +121,6 @@ namespace PX86.PS2Emulator.HWController.X86
         }
 
         internal static nint InstallCode(ReadOnlySpan<byte> code, string description) => Install(code, description);
-
-        internal static nint BuildSequenceFill()
-        {
-            if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-                throw new PlatformNotSupportedException("Native sequence fill requires Windows x64.");
-
-            // Windows x64 ABI:
-            //   RCX = destination base
-            //   RDX = destination byte offset
-            //   R8  = first sequence value
-            //   R9  = element count
-            // Returns RAX = first sequence value after the generated range.
-            ReadOnlySpan<byte> code =
-            [
-                0x48, 0x01, 0xCA,                   // add  rdx, rcx
-                0x4C, 0x89, 0xC0,                   // mov  rax, r8
-                0x4D, 0x85, 0xC9,                   // test r9, r9
-                0x74, 0x0F,                         // jz   done
-                0x48, 0x89, 0x02,                   // loop: mov [rdx], rax
-                0x48, 0xFF, 0xC0,                   // inc  rax
-                0x48, 0x83, 0xC2, 0x08,             // add  rdx, 8
-                0x49, 0xFF, 0xC9,                   // dec  r9
-                0x75, 0xF1,                         // jnz  loop
-                0xC3                                // done: ret
-            ];
-
-            nint memory = VirtualAlloc(
-                0,
-                (nuint)code.Length,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE);
-
-            if (memory == 0)
-                throw new OutOfMemoryException("VirtualAlloc failed for native sequence fill routine.");
-
-            fixed (byte* source = code)
-                Buffer.MemoryCopy(source, (void*)memory, code.Length, code.Length);
-
-            return memory;
-        }
-
 
         internal static nint BuildZeroFill()
         {
@@ -834,14 +809,10 @@ namespace PX86.PS2Emulator.HWController.X86
             if (System.Runtime.Intrinsics.X86.Avx.IsSupported)
                 code = (byte[])[0xC5, 0xF8, 0x77, .. code];
 
-            nint memory = VirtualAlloc(
-                0,
-                (nuint)code.Length,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE);
+            nint memory = SystemMemory.Allocate((nuint)code.Length, executable: true);
 
             if (memory == 0)
-                throw new OutOfMemoryException($"VirtualAlloc failed for {description}.");
+                throw new OutOfMemoryException($"Executable memory allocation failed for {description}.");
 
             fixed (byte* source = code)
                 Buffer.MemoryCopy(source, (void*)memory, code.Length, code.Length);
@@ -885,7 +856,7 @@ namespace PX86.PS2Emulator.HWController.X86
                 0x4B, 0x8D, 0x3C, 0x08,             // lea  rdi, [r8+r9]
                 0x48, 0x8B, 0x4C, 0x24, 0x38,       // mov  rcx, [rsp+0x38]
                 0x48, 0x85, 0xC9,                   // test rcx, rcx
-                0x74, 0x20,                         // jz   done
+                0x74, (byte)(0x1E + CopyCore.Length), // jz   done
                 0x48, 0x39, 0xF7,                   // cmp  rdi, rsi
                 0x76, 0x19,                         // jbe  forward
                 0x48, 0x8D, 0x04, 0x0E,             // lea  rax, [rsi+rcx]
@@ -896,21 +867,17 @@ namespace PX86.PS2Emulator.HWController.X86
                 0xFD,                               // std
                 0xF3, 0xA4,                         // rep  movsb
                 0xFC,                               // cld
-                0xEB, 0x02,                         // jmp  done
-                0xF3, 0xA4,                         // forward: rep movsb
+                0xEB, (byte)CopyCore.Length,        // jmp  done
+                .. CopyCore,                        // forward:
                 0x5F,                               // done: pop rdi
                 0x5E,                               // pop rsi
                 0xC3                                // ret
             ];
 
-            nint memory = VirtualAlloc(
-                0,
-                (nuint)code.Length,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE);
+            nint memory = SystemMemory.Allocate((nuint)code.Length, executable: true);
 
             if (memory == 0)
-                throw new OutOfMemoryException("VirtualAlloc failed for native memory move routine.");
+                throw new OutOfMemoryException("Executable memory allocation failed for native memory move routine.");
 
             fixed (byte* source = code)
                 Buffer.MemoryCopy(source, (void*)memory, code.Length, code.Length);

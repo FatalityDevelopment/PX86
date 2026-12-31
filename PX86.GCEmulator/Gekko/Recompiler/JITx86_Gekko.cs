@@ -11,12 +11,6 @@ namespace PX86.GCEmulator.Gekko
     public static unsafe partial class JITx86_Gekko
     {
         public static int DefaultLinearScanLimit = 2048;
-        private const uint CommitReserve = 0x3000, CommitOnly = 0x1000, ReserveOnly = 0x2000, Decommit = 0x4000;
-        private const uint PageNoAccess = 0x01;
-        private const uint PageReadWrite = 0x04;
-        private const uint PageExecuteRead = 0x20;
-        private const uint PageExecuteReadWrite = 0x40;
-        private const uint Release = 0x8000;
         // One executable arena, reserved when the native chain is created and
         // committed in steps as it fills (CommitArena). A full arena flushes
         // the code cache from the dispatcher (no compiled block is running).
@@ -25,15 +19,6 @@ namespace PX86.GCEmulator.Gekko
         private static nint executableArena;
         private static int executableArenaUsed, coldArenaUsed;
         private static bool executableArenaFull;
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern nint VirtualAlloc(nint address, nuint bytes, uint type, uint protect);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool VirtualProtect(nint address, nuint bytes, uint protect, out uint oldProtect);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool VirtualFree(nint address, nuint bytes, uint type);
 
         // x64 code that adjusts RSP or calls another function is non-leaf code.
         // Windows requires a registered RUNTIME_FUNCTION/UNWIND_INFO to unwind

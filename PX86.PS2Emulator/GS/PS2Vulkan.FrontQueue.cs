@@ -35,6 +35,9 @@ namespace PX86.PS2Emulator.GS
         // pushed everything else (the CPUs' own code first) out of a small shared cache. The
         // full size stays for the frames in which the worker does fall behind. Looked at once
         // per FrontRewindStep, as it reads the worker's position.
+        // How far ahead of a record's vertices the worker asks for them: another core wrote them,
+        // and a processor's own read-ahead stops at each 4 KB page.
+        internal const int ReadAheadBytes = 512;
         internal const int FrontRewindBytes = 1 << 20, FrontRewindStep = 1 << 16;
 
         // One queue for the process (the emitted GIF publish addresses it): the records, the
@@ -45,8 +48,9 @@ namespace PX86.PS2Emulator.GS
         // [0] tail, [1] the head last read; [8] the worker's head; [16] FrontCellLimit: a record
         // ending at or before this tail needs no look at the ring's end, the rewind or the
         // worker's head (the emitted reserve sets it; tails only grow, so it stays true whoever
-        // queues), [17] the records' address, [18] the pending tag; [24] on, the wake cells.
-        internal const int FrontCellLimit = 16, FrontCellData = 17, FrontCellPendingTag = 18, FrontCellWake = 24;
+        // queues), [17] the records' address, [18] the pending tag, [19] where a recent record starts
+        // (the emitted reserve sets it with the limit); [24] on, the wake cells.
+        internal const int FrontCellLimit = 16, FrontCellData = 17, FrontCellPendingTag = 18, FrontCellRecent = 19, FrontCellWake = 24;
         internal static readonly long* FrontQueuePositions = AllocFrontCells();
         internal static readonly long* FrontWakeCells = FrontQueuePositions + FrontCellWake;
         private static long* AllocFrontCells()
@@ -131,6 +135,7 @@ namespace PX86.PS2Emulator.GS
             frontQueueIndex[1] = 0;
             frontQueueIndex[8] = 0;
             frontQueueIndex[FrontCellLimit] = 0;
+            frontQueueIndex[FrontCellRecent] = 0;
             lastPresentTail = 0;
             *FrontPendingTag = 0;
             vkRenderer.FrontRunOne = FrontRunOne;

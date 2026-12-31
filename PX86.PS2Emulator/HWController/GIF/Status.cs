@@ -76,6 +76,17 @@ namespace PX86.PS2Emulator.HWController
 
             stat = BuildStat();
 
+            GifRuntimeState* s = runState;
+            ulong* live = (ulong*)s->Tag, done = (ulong*)s->CommittedTag;
+            if (((s->Stat ^ s->CommittedStat) | (s->Ctrl ^ s->CommittedCtrl) | (s->Mode ^ s->CommittedMode) |
+                 (s->Cnt ^ s->CommittedCnt) | (s->P3cnt ^ s->CommittedP3cnt) | (s->P3tag ^ s->CommittedP3tag)) == 0 &&
+                ((live[0] ^ done[0]) | (live[1] ^ done[1])) == 0)
+                return;
+            CommitChangedRegisters();
+        }
+
+        private void CommitChangedRegisters()
+        {
             if (stat != committedStat) { RAM.HW_REGS[STAT >> 2] = stat; committedStat = stat; }
             if (ctrl != committedCtrl) { RAM.HW_REGS[CTRL >> 2] = ctrl; committedCtrl = ctrl; }
             if (mode != committedMode) { RAM.HW_REGS[MODE >> 2] = mode; committedMode = mode; }

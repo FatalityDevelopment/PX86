@@ -6,7 +6,7 @@ namespace PX86.GCEmulator.GX
     {
         private int CreateInstance()
         {
-            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" });
+            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", GraphicsSystem.SurfaceExtension });
             fixed (byte* name = "PX86 GameCube\0"u8)
             {
                 var application = new VkApplicationInfo
@@ -30,15 +30,10 @@ namespace PX86.GCEmulator.GX
                 instanceApi = new VkInstanceApi(instance);
             }
 
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = graphics.HInstance,
-                hwnd = graphics.WindowHandle,
-            };
-            VkResult createSurface = instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface);
+            VkResult createSurface = graphics.CreateSurface(instanceApi, out surface);
             if (createSurface != VkResult.Success)
             {
-                ErrorContext = $"vkCreateWin32SurfaceKHR failed: {createSurface}.";
+                ErrorContext = $"Creating the Vulkan surface failed: {createSurface}.";
                 return -2;
             }
 

@@ -73,21 +73,21 @@ namespace PX86.PS2Emulator.VU.VU1
         {
             if (snapshotFs) x.Mov32(target, X64Reg.RSP, Reg.ScratchVf + p.L_FSF * 4);
             else if (_smartEmit && _smartVfCache[p.L_FS] >= 0) x.Pextrd(target, (byte)_smartVfCache[p.L_FS], (byte)p.L_FSF);
-            else x.Mov32(target, Reg.Vu, Vu.VF + p.L_FS * 16 + p.L_FSF * 4);
+            else x.Mov32(target, VfBase(p.L_FS), VfDisp(p.L_FS) + p.L_FSF * 4);
         }
 
         private static void LoadLowerFsScalarXmm(X64Emitter x, byte xmm, in VU1.VU_ICacheEntry p, bool snapshotFs)
         {
             if (snapshotFs) x.MovdXmmFromMem32(xmm, X64Reg.RSP, Reg.ScratchVf + p.L_FSF * 4);
             else if (_smartEmit && _smartVfCache[p.L_FS] >= 0) x.Insertps(xmm, (byte)_smartVfCache[p.L_FS], (byte)((p.L_FSF << 6) | 0x0E));
-            else x.MovdXmmFromMem32(xmm, Reg.Vu, Vu.VF + p.L_FS * 16 + p.L_FSF * 4);
+            else x.MovdXmmFromMem32(xmm, VfBase(p.L_FS), VfDisp(p.L_FS) + p.L_FSF * 4);
         }
 
         private static void LoadLowerFtScalarXmm(X64Emitter x, byte xmm, in VU1.VU_ICacheEntry p, bool snapshotFt)
         {
             if (snapshotFt) x.MovdXmmFromMem32(xmm, X64Reg.RSP, Reg.ScratchFt);
             else if (_smartEmit && _smartVfCache[p.L_FT] >= 0) x.Insertps(xmm, (byte)_smartVfCache[p.L_FT], (byte)((p.L_FTF << 6) | 0x0E));
-            else x.MovdXmmFromMem32(xmm, Reg.Vu, Vu.VF + p.L_FT * 16 + p.L_FTF * 4);
+            else x.MovdXmmFromMem32(xmm, VfBase(p.L_FT), VfDisp(p.L_FT) + p.L_FTF * 4);
         }
 
         private static bool EmitLower(X64Emitter x, in VU1.VU_ICacheEntry p, int index,
@@ -133,6 +133,12 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (p.L_FT == 0 || p.L_DEST == 0) return true;
                     // A result still in the EFU pipe is not visible yet: the reader
                     // takes the value P held before that operation started.
+                    if (_smartPDue)
+                    {
+                        LoadBroadcast(x, 0, Reg.Vu, Vu.P);
+                        StoreVector(x, p.L_FT, p.L_DEST);
+                        return true;
+                    }
                     x.MovdXmmFromMem32(0, Reg.Vu, Vu.P);
                     x.CmpMem32Imm8(Reg.State, St.PBusy, 0);
                     int settled = x.JleRel32Placeholder();
@@ -167,8 +173,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (p.L_IT == 0) return true;
                     EmitBackupVI(x, p.L_IT);
                     LoadLowerFsScalar(x, RAX, in p, snapshotFs);
-                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
-                    if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                    WriteVI(x, p.L_IT, RAX);
                     return true;
 
                 case L.ASM_LOWER_XGKICK:
@@ -188,8 +193,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (p.L_IT == 0) return true;
                     x.Movzx32FromMem16(RAX, Reg.Vu,
                         p.LowerIndex == L.ASM_LOWER_XTOP ? Vu.TOP : Vu.ITOP);
-                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
-                    if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                    WriteVI(x, p.L_IT, RAX);
                     return true;
 
                 default:
@@ -294,8 +298,7 @@ namespace PX86.PS2Emulator.VU.VU1
 
             // The result lands in Q only when the pipeline drains, so it is parked
             // here and published by the cycle routine.
-            x.MovdReg32FromXmm(RAX, 0);
-            x.MovMem32(Reg.State, St.PendingQ, RAX);
+            x.MovdStore(Reg.State, St.PendingQ, 0);
             x.MovMem32(Reg.State, St.PendingQStatus, R8);
             x.MovMem32Imm32(Reg.State, St.PendingQValid, 1);
             x.MovMem32Imm32(Reg.State, St.QBusy, rsqrt ? 13 : 7);
@@ -402,7 +405,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     x.PxorXmm(1, 1);
                     x.Ucomiss(0, 1);
-                    negative = x.JbRel32Placeholder();
+                    negative = x.JccRel8Placeholder(0x82);
                     x.Sqrtss(0, 0);
                 }
                 if (reciprocal)
@@ -415,21 +418,22 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.MovdquReg(0, 1);
                     x.PatchRel32(zero, x.Position);
                 }
-                if (negative >= 0) x.PatchRel32(negative, x.Position);
+                if (negative >= 0) x.PatchRel8(negative, x.Position);
 
-                latency = op switch
-                {
-                    L.ASM_LOWER_ESADD => 11,
-                    L.ASM_LOWER_ERLENG => 24,
-                    L.ASM_LOWER_ELENG or L.ASM_LOWER_ERSADD or L.ASM_LOWER_ERSQRT => 18,
-                    _ => 12,
-                };
+                latency = ShortEfuLatency(op);
             }
 
-            x.MovdReg32FromXmm(RAX, 0);
-            x.MovMem32(Reg.Vu, Vu.P, RAX);
+            x.MovdStore(Reg.Vu, Vu.P, 0);
             x.MovMem32Imm32(Reg.State, St.PBusy, latency);
         }
+
+        private static int ShortEfuLatency(int op) => op switch
+        {
+            L.ASM_LOWER_ESADD => 11,
+            L.ASM_LOWER_ERLENG => 24,
+            L.ASM_LOWER_ELENG or L.ASM_LOWER_ERSADD or L.ASM_LOWER_ERSQRT => 18,
+            _ => 12,
+        };
 
         // atan(x) around pi/4, in the coefficient order microVU applies.
         private static void EmitAtan(X64Emitter x, in VU1.VU_ICacheEntry p)
@@ -504,12 +508,12 @@ namespace PX86.PS2Emulator.VU.VU1
                     int lane = ((p.L_DEST & 0xE) == 0)
                         ? 3
                         : ((p.L_DEST & 0x4) != 0 ? 1 : 0) | ((p.L_DEST & 0x2) != 0 ? 2 : 0);
-                    if (_smartEmit && p.L_IT == _smartViCache)
+                    // A VI in a register is the sign-extended low half.
+                    if (ViHost(p.L_IT, out X64Reg loaded))
                     {
-                        // The cached VI is the sign-extended low half: load it that way and
-                        // store the half from the register.
-                        x.Movsx32FromMem16(Reg.Cache, Reg.Data, at + lane * 4);
-                        x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, Reg.Cache);
+                        x.Movsx32FromMem16(loaded, Reg.Data, at + lane * 4);
+                        if (!_smartV2Emit)
+                            x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, loaded);
                     }
                     else
                     {
@@ -521,7 +525,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (op is L.ASM_LOWER_ISW or L.ASM_LOWER_ISWR)
                 {
                     if (p.L_IT == 0) x.Xor32RegReg(RAX, RAX);
-                    else if (_smartEmit && p.L_IT == _smartViCache) x.Movzx32FromReg16(RAX, Reg.Cache);
+                    else if (ViHost(p.L_IT, out X64Reg stored)) x.Movzx32FromReg16(RAX, stored);
                     else x.Movzx32FromMem16(RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
                     for (int lane = 0; lane < 4; lane++)
                         if ((p.L_DEST & (8 >> lane)) != 0)
@@ -538,15 +542,12 @@ namespace PX86.PS2Emulator.VU.VU1
                         if (p.L_DEST == 15)
                             x.MovdquStore(Reg.Data, at, cachedFs);
                         else
-                        {
-                            x.MovdquLoad(5, Reg.Data, at);
-                            x.Blendps(5, cachedFs, BlendMask(p.L_DEST));
-                            x.MovdquStore(Reg.Data, at, 5);
-                        }
+                            x.StoreLanesBaseIndex(Reg.Data, X64Reg.RSP, at, cachedFs, BlendMask(p.L_DEST));
                         return;
                     }
                     LoadLowerFsVector(x, 0, in p, snapshotFs);
-                    StoreVectorAt(x, Reg.Data, at, p.L_DEST);
+                    if (p.L_DEST == 15) x.MovdquStore(Reg.Data, at, 0);
+                    else x.StoreLanesBaseIndex(Reg.Data, X64Reg.RSP, at, 0, BlendMask(p.L_DEST));
                     return;
                 }
                 if (suppressVector || p.L_FT == 0 || p.L_DEST == 0)
@@ -561,9 +562,51 @@ namespace PX86.PS2Emulator.VU.VU1
                 return;
             }
 
+            // smartV2 forms the address in a register that needs no REX prefix.
+            X64Reg addr = !_smartV2Emit ? R8
+                : vectorStore || op is L.ASM_LOWER_LQ or L.ASM_LOWER_LQD or L.ASM_LOWER_LQI ? RAX : RCX;
+            // Whole qwords at VI + offset: the add and half the shift in one LEA, the rest in the
+            // access's scale. The mask keeps the ten bits the address wraps in, one up.
+            if (_smartV2Emit && p.L_DEST == 15 && p.L_IMM11 != 0 &&
+                (op == L.ASM_LOWER_LQ || op == L.ASM_LOWER_SQ && !snapshotFs))
+            {
+                if (!vectorStore && (suppressVector || p.L_FT == 0))
+                    return;
+                X64Reg index = RAX;
+                if (ViHost(addressReg, out X64Reg based)) index = based;
+                else ReadVI(x, RAX, addressReg);
+                x.Lea32Index2(RAX, index, p.L_IMM11 * 2);
+                x.And32Imm(RAX, 0x7FE);
+                byte value = 0;
+                int cached = _smartVfCache[vectorStore ? p.L_FS : p.L_FT];
+                if (cached >= 0) value = (byte)cached;
+                if (vectorStore)
+                {
+                    if (cached < 0) LoadLowerFsVector(x, 0, in p, snapshotFs);
+                    x.MovdquStoreBaseIndex(Reg.Data, RAX, value, 3);
+                }
+                else
+                {
+                    x.MovdquLoadBaseIndex(value, Reg.Data, RAX, 3);
+                    if (cached < 0) x.MovdquStore(VfBase(p.L_FT), VfDisp(p.L_FT), 0);
+                }
+                return;
+            }
+            X64Reg step = addr == RAX ? R8 : RAX;
             if ((pre || post) && addressReg != 0) EmitBackupVI(x, addressReg);
             bool offsetFolded = false;
-            if (_smartV2Emit && (pre || post) && addressReg != 0 && addressReg != _smartViCache)
+            if (_smartV2Emit && (pre || post) && ViHost(addressReg, out X64Reg stepped))
+            {
+                if (post)
+                    x.MovReg32Reg32(addr, stepped);
+                x.Add32Imm(stepped, pre ? -1 : 1);
+                x.Movsx32FromReg16(stepped, stepped);
+                if (pre)
+                    x.MovReg32Reg32(addr, stepped);
+                pre = false;
+                post = false;
+            }
+            else if (_smartV2Emit && (pre || post) && addressReg != 0)
             {
                 // smartV2: the step is one 16-bit add on the register file and the address
                 // a zero-extending load (only its low ten bits are used): --VI loads after
@@ -571,51 +614,51 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (pre)
                 {
                     x.Add16MemImm(Reg.Vu, Vu.VI + addressReg * 2, -1);
-                    x.Movzx32FromMem16(R8, Reg.Vu, Vu.VI + addressReg * 2);
+                    x.Movzx32FromMem16(addr, Reg.Vu, Vu.VI + addressReg * 2);
                 }
                 else
                 {
-                    x.Movzx32FromMem16(R8, Reg.Vu, Vu.VI + addressReg * 2);
+                    x.Movzx32FromMem16(addr, Reg.Vu, Vu.VI + addressReg * 2);
                     x.Add16MemImm(Reg.Vu, Vu.VI + addressReg * 2, 1);
                 }
                 pre = false;
                 post = false;
             }
-            else if (_smartEmit && !pre && !post && addressReg != 0 && addressReg == _smartViCache &&
+            else if (!pre && !post && ViHost(addressReg, out X64Reg offsetBase) &&
                 op is L.ASM_LOWER_LQ or L.ASM_LOWER_SQ or L.ASM_LOWER_ILW or L.ASM_LOWER_ISW && p.L_IMM11 != 0)
             {
                 // The cached VI plus the offset in one LEA: the ADD below is folded in.
-                x.Lea32(R8, Reg.Cache, p.L_IMM11);
+                x.Lea32(addr, offsetBase, p.L_IMM11);
                 offsetFolded = true;
             }
             else
-                ReadVI(x, R8, addressReg);
+                ReadVI(x, addr, addressReg);
             if (pre)
             {
                 // The decrement is part of effective-address formation even for VI0.
                 // VI0 only suppresses the architectural write-back.  Thus (--VI0)
                 // becomes 0xFFFF and the later 10-bit VU1 qword mask selects 0x3FF.
-                x.Add32Imm(R8, -1);
+                x.Add32Imm(addr, -1);
                 if (addressReg != 0)
                 {
-                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + addressReg * 2, R8);
-                    if (_smartEmit && addressReg == _smartViCache) { x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, r8w
+                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + addressReg * 2, addr);
+                    if (ViHost(addressReg, out X64Reg down)) x.Movsx32FromReg16(down, addr);
                 }
             }
             if (post && addressReg != 0)
             {
-                x.MovReg32Reg32(RAX, R8);
-                x.Add32Imm(RAX, 1);
-                x.MovMem16FromReg16(Reg.Vu, Vu.VI + addressReg * 2, RAX);
-                if (_smartEmit && addressReg == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                x.MovReg32Reg32(step, addr);
+                x.Add32Imm(step, 1);
+                x.MovMem16FromReg16(Reg.Vu, Vu.VI + addressReg * 2, step);
+                if (ViHost(addressReg, out X64Reg up)) x.Movsx32FromReg16(up, step);
             }
             if (op is L.ASM_LOWER_LQ or L.ASM_LOWER_SQ or L.ASM_LOWER_ILW or L.ASM_LOWER_ISW &&
                 !(_smartV2Emit && p.L_IMM11 == 0) && !offsetFolded)
-                x.Add32Imm(R8, p.L_IMM11);
+                x.Add32Imm(addr, p.L_IMM11);
 
             // VU1 data memory is 16 KB of quadwords and the address wraps inside it.
-            x.And32Imm(R8, 0x3FF);
-            x.Shl32Imm(R8, 4);
+            x.And32Imm(addr, 0x3FF);
+            x.Shl32Imm(addr, 4);
 
             // smartV2: a full-vector LQ/SQ addresses [data + offset] directly -- no ADD --
             // and an LQ into a VF the run keeps in a register loads straight into it.
@@ -624,22 +667,22 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (suppressVector || p.L_FT == 0)
                     return;
                 if (_smartVfCache[p.L_FT] >= 0)
-                    x.MovdquLoadBaseIndex((byte)_smartVfCache[p.L_FT], Reg.Data, R8);
+                    x.MovdquLoadBaseIndex((byte)_smartVfCache[p.L_FT], Reg.Data, addr);
                 else
                 {
-                    x.MovdquLoadBaseIndex(0, Reg.Data, R8);
-                    x.MovdquStore(Reg.Vu, Vu.VF + p.L_FT * 16, 0);
+                    x.MovdquLoadBaseIndex(0, Reg.Data, addr);
+                    x.MovdquStore(VfBase(p.L_FT), VfDisp(p.L_FT), 0);
                 }
                 return;
             }
             if (_smartV2Emit && p.L_DEST == 15 && vectorStore && !snapshotFs)
             {
                 if (_smartVfCache[p.L_FS] >= 0)
-                    x.MovdquStoreBaseIndex(Reg.Data, R8, (byte)_smartVfCache[p.L_FS]);
+                    x.MovdquStoreBaseIndex(Reg.Data, addr, (byte)_smartVfCache[p.L_FS]);
                 else
                 {
                     LoadLowerFsVector(x, 0, in p, snapshotFs);
-                    x.MovdquStoreBaseIndex(Reg.Data, R8, 0);
+                    x.MovdquStoreBaseIndex(Reg.Data, addr, 0);
                 }
                 return;
             }
@@ -652,14 +695,15 @@ namespace PX86.PS2Emulator.VU.VU1
                     int lane = ((p.L_DEST & 0xE) == 0)
                         ? 3
                         : ((p.L_DEST & 0x4) != 0 ? 1 : 0) | ((p.L_DEST & 0x2) != 0 ? 2 : 0);
-                    if (p.L_IT == _smartViCache)
+                    if (ViHost(p.L_IT, out X64Reg loaded))
                     {
-                        x.Movsx32FromMem16BaseIndexDisp(Reg.Cache, Reg.Data, R8, lane * 4);
-                        x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, Reg.Cache);
+                        x.Movsx32FromMem16BaseIndexDisp(loaded, Reg.Data, addr, lane * 4);
+                        if (!_smartV2Emit)
+                            x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, loaded);
                     }
                     else
                     {
-                        x.Mov32BaseIndexDisp(RAX, Reg.Data, R8, lane * 4);
+                        x.Mov32BaseIndexDisp(RAX, Reg.Data, addr, lane * 4);
                         x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
                     }
                     return;
@@ -667,16 +711,16 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (op is L.ASM_LOWER_ISW or L.ASM_LOWER_ISWR)
                 {
                     if (p.L_IT == 0) x.Xor32RegReg(RAX, RAX);
-                    else if (p.L_IT == _smartViCache) x.Movzx32FromReg16(RAX, Reg.Cache);
+                    else if (ViHost(p.L_IT, out X64Reg stored)) x.Movzx32FromReg16(RAX, stored);
                     else x.Movzx32FromMem16(RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
                     for (int lane = 0; lane < 4; lane++)
                         if ((p.L_DEST & (8 >> lane)) != 0)
-                            x.MovMem32BaseIndexDisp(Reg.Data, R8, lane * 4, RAX);
+                            x.MovMem32BaseIndexDisp(Reg.Data, addr, lane * 4, RAX);
                     return;
                 }
                 if (vectorStore)
                 {
-                    // A partial store (a full one returned above): merge into the qword.
+                    // A partial store (a full one returned above).
                     if (p.L_DEST == 0)
                         return;
                     byte value = 0;
@@ -684,14 +728,12 @@ namespace PX86.PS2Emulator.VU.VU1
                         value = (byte)_smartVfCache[p.L_FS];
                     else
                         LoadLowerFsVector(x, 0, in p, snapshotFs);
-                    x.MovdquLoadBaseIndexDisp(5, Reg.Data, R8, 0);
-                    x.Blendps(5, value, BlendMask(p.L_DEST));
-                    x.MovdquStoreBaseIndexDisp(Reg.Data, R8, 0, 5);
+                    x.StoreLanesBaseIndex(Reg.Data, addr, 0, value, BlendMask(p.L_DEST));
                     return;
                 }
                 if (suppressVector || p.L_FT == 0 || p.L_DEST == 0)
                     return;
-                x.MovdquLoadBaseIndexDisp(0, Reg.Data, R8, 0);
+                x.MovdquLoadBaseIndexDisp(0, Reg.Data, addr, 0);
                 StoreVector(x, p.L_FT, p.L_DEST);
                 return;
             }
@@ -707,15 +749,14 @@ namespace PX86.PS2Emulator.VU.VU1
                     ? 3
                     : ((p.L_DEST & 0x4) != 0 ? 1 : 0) | ((p.L_DEST & 0x2) != 0 ? 2 : 0);
                 x.Mov32(RAX, R8, lane * 4);
-                x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
-                if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                WriteVI(x, p.L_IT, RAX);
             }
             else if (op is L.ASM_LOWER_ISW or L.ASM_LOWER_ISWR)
             {
                 // smartV2: one zero-extending load instead of sign-extend + mask.
                 if (_smartV2Emit && p.L_IT != 0)
                 {
-                    if (p.L_IT == _smartViCache) x.Movzx32FromReg16(RAX, Reg.Cache);
+                    if (ViHost(p.L_IT, out X64Reg stored)) x.Movzx32FromReg16(RAX, stored);
                     else x.Movzx32FromMem16(RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
                 }
                 else
@@ -880,19 +921,25 @@ namespace PX86.PS2Emulator.VU.VU1
                 }
                 else
                     ReadVisibleFlag(x, Vu.MacPipe, Vu.FlagReady, St.CommittedMac, St.CommittedFlagReady);
-                if (_smartV2Emit && op != L.ASM_LOWER_FMEQ && p.L_IS != 0 && p.L_IS != _smartViCache)
+                if (_smartV2Emit && op != L.ASM_LOWER_FMEQ && ViHost(p.L_IS, out X64Reg mask))
+                {
+                    if (op == L.ASM_LOWER_FMAND) x.And32RegReg(RAX, mask);
+                    else x.Or32RegReg(RAX, mask);
+                    WriteVI(x, target, RAX);
+                    return;
+                }
+                if (_smartV2Emit && op != L.ASM_LOWER_FMEQ && p.L_IS != 0)
                 {
                     // smartV2: only the low 16 bits are stored, so a 16-bit AND/OR on the
                     // register file is the whole op -- in place when VIt is VIs.
                     byte form = op == L.ASM_LOWER_FMAND ? (byte)0x21 : (byte)0x09;
-                    if (target == p.L_IS && target != _smartViCache)
+                    if (target == p.L_IS)
                     {
                         x.Alu16MemReg(form, Reg.Vu, Vu.VI + target * 2, RAX);
                         return;
                     }
                     x.Alu16RegMem((byte)(form + 2), RAX, Reg.Vu, Vu.VI + p.L_IS * 2);
-                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + target * 2, RAX);
-                    if (target == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                    WriteVI(x, target, RAX);
                     return;
                 }
                 x.And32Imm(RAX, 0xFFFF);
@@ -911,8 +958,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 else { x.Cmp32Imm(RAX, p.L_IMM12 & 0xFFF); x.SetccReg8(0x94, RAX); x.Movzx32FromReg8(RAX, RAX); }
             }
 
-            x.MovMem16FromReg16(Reg.Vu, Vu.VI + target * 2, RAX);
-            if (_smartEmit && target == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+            WriteVI(x, target, RAX);
         }
 
         // Picks the newest flag-pipe entry that has actually reached its ready cycle,
@@ -969,12 +1015,40 @@ namespace PX86.PS2Emulator.VU.VU1
         // ------------------------------------------------------------------
         //  Integer unit
         // ------------------------------------------------------------------
+        // The register a program keeps a VI in, sign-extended, for its whole run.
+        private static bool ViHost(int reg, out X64Reg host)
+        {
+            int kept = _smartEmit ? _smartViHost[reg] : -1;
+            host = (X64Reg)Math.Max(kept, 0);
+            return kept >= 0;
+        }
+
+        // VI = the low 16 bits of src. smartV2 leaves a kept VI's slot to the flush on the way out.
+        private static void WriteVI(X64Emitter x, int reg, X64Reg src)
+        {
+            bool held = ViHost(reg, out X64Reg host);
+            if (!held || !_smartV2Emit)
+                x.MovMem16FromReg16(Reg.Vu, Vu.VI + reg * 2, src);
+            if (held)
+                x.Movsx32FromReg16(host, src);
+        }
+
         private static void ReadVI(X64Emitter x, X64Reg dst, int reg)
         {
             if (reg == 0) x.Xor32RegReg(dst, dst);
-            // smartVU keeps one hot VI, sign-extended, in RDI for the whole run.
-            else if (_smartEmit && reg == _smartViCache) x.MovReg32Reg32(dst, Reg.Cache);
+            else if (ViHost(reg, out X64Reg host)) x.MovReg32Reg32(dst, host);
             else x.Movsx32FromMem16(dst, Reg.Vu, Vu.VI + reg * 2);
+        }
+
+        private static void ReadVIPlus(X64Emitter x, X64Reg dst, int reg, int add)
+        {
+            if (reg == 0) x.MovReg32Imm32(dst, add);
+            else if (add != 0 && ViHost(reg, out X64Reg host)) x.Lea32(dst, host, add);
+            else
+            {
+                ReadVI(x, dst, reg);
+                if (add != 0) x.Add32Imm(dst, add);
+            }
         }
 
         // An integer result is not visible to a branch for two cycles; the branch
@@ -1038,11 +1112,18 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (p.LowerIndex == L.ASM_LOWER_ISUB && p.L_IS == 0)
                         x.Neg32(RAX);
                 }
-                x.MovMem16FromReg16(Reg.Vu, Vu.VI + target * 2, RAX);
-                if (target == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                WriteVI(x, target, RAX);
                 return;
             }
-            if (immediate && _smartV2Emit && p.L_IS == target && target != _smartViCache)
+            bool targetHeld = ViHost(target, out X64Reg kept);
+            if (immediate && _smartV2Emit && p.L_IS == target && targetHeld)
+            {
+                int add = p.LowerIndex == L.ASM_LOWER_IADDI ? p.L_IMM5 : p.L_IMM15;
+                x.Add32Imm(kept, p.LowerIndex == L.ASM_LOWER_ISUBIU ? -add : add);
+                x.Movsx32FromReg16(kept, kept);
+                return;
+            }
+            if (immediate && _smartV2Emit && p.L_IS == target)
             {
                 // VI += imm on itself: one 16-bit add in memory (wraps exactly as the
                 // 16-bit store of the 32-bit sum did).
@@ -1052,12 +1133,13 @@ namespace PX86.PS2Emulator.VU.VU1
             }
             if (immediate && _smartV2Emit && p.L_IS == 0)
             {
-                // VI00 + imm: a constant -- one 16-bit store (and the cached copy).
+                // VI00 + imm: a constant.
                 int imm = p.LowerIndex == L.ASM_LOWER_IADDI ? p.L_IMM5 : p.L_IMM15;
                 int value = p.LowerIndex == L.ASM_LOWER_ISUBIU ? -imm : imm;
-                x.MovMem16Imm16(Reg.Vu, Vu.VI + target * 2, value);
-                if (target == _smartViCache)
-                    x.MovReg32Imm32(Reg.Cache, (short)value);
+                if (targetHeld)
+                    x.MovReg32Imm32(kept, (short)value);
+                else
+                    x.MovMem16Imm16(Reg.Vu, Vu.VI + target * 2, value);
                 return;
             }
             if (!immediate && _smartV2Emit)
@@ -1071,7 +1153,21 @@ namespace PX86.PS2Emulator.VU.VU1
                     L.ASM_LOWER_IAND => 0x21,
                     _ => 0x09,
                 };
-                if (target != _smartViCache &&
+                if (targetHeld && target == p.L_IS && ViHost(p.L_IT, out X64Reg other))
+                {
+                    // Both in registers; AND and OR of two sign-extended values are sign-extended.
+                    switch (p.LowerIndex)
+                    {
+                        case L.ASM_LOWER_IADD: x.Add32RegReg(kept, other); break;
+                        case L.ASM_LOWER_ISUB: x.Sub32RegReg(kept, other); break;
+                        case L.ASM_LOWER_IAND: x.And32RegReg(kept, other); break;
+                        case L.ASM_LOWER_IOR: x.Or32RegReg(kept, other); break;
+                    }
+                    if (p.LowerIndex is L.ASM_LOWER_IADD or L.ASM_LOWER_ISUB)
+                        x.Movsx32FromReg16(kept, kept);
+                    return;
+                }
+                if (!targetHeld &&
                     (target == p.L_IS || (target == p.L_IT && p.LowerIndex != L.ASM_LOWER_ISUB)))
                 {
                     // VI op= other: one read, one read-modify-write.
@@ -1079,12 +1175,11 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.Alu16MemReg(memForm, Reg.Vu, Vu.VI + target * 2, RAX);
                     return;
                 }
-                if (p.L_IT != 0 && p.L_IT != _smartViCache)
+                if (p.L_IT != 0 && !ViHost(p.L_IT, out _))
                 {
                     ReadVI(x, RAX, p.L_IS);
                     x.Alu16RegMem((byte)(memForm + 2), RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
-                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + target * 2, RAX);
-                    if (target == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                    WriteVI(x, target, RAX);
                     return;
                 }
             }
@@ -1105,8 +1200,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     case L.ASM_LOWER_IOR: x.Or32RegReg(RAX, RCX); break;
                 }
             }
-            x.MovMem16FromReg16(Reg.Vu, Vu.VI + target * 2, RAX);
-            if (_smartEmit && target == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+            WriteVI(x, target, RAX);
         }
 
         // ------------------------------------------------------------------
@@ -1199,8 +1293,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Add32Imm(RAX, 8);
                 x.Shr32Imm(RAX, 3);
                 x.PatchRel32(normalLink, x.Position);
-                x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
-                if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                WriteVI(x, p.L_IT, RAX);
             }
 
             // A branch that issues inside another branch's delay pair does not take

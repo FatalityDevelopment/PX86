@@ -85,9 +85,6 @@ public sealed unsafe partial class DSP
         private static DSP? gp, ep;
         private const int ArenaSize = 64 * 1024 * 1024, CommitSize = 1024 * 1024;
         private const int CodeLimit = ArenaSize - 4096;
-        [DllImport("kernel32.dll")] private static extern nint VirtualAlloc(nint address, nuint size, uint type, uint protection);
-        [DllImport("kernel32.dll")] private static extern int VirtualFree(nint address, nuint size, uint type);
-        [DllImport("kernel32.dll")] private static extern int FlushInstructionCache(nint process, nint address, nuint size);
         [DllImport("kernel32.dll")] private static extern byte RtlAddFunctionTable(nint table, uint count, ulong baseAddress);
         [DllImport("kernel32.dll")] private static extern byte RtlDeleteFunctionTable(nint table);
 
@@ -114,8 +111,8 @@ public sealed unsafe partial class DSP
                 (byte*)&c->FaultAddress-(byte*)c != 116)
                 return Error(dsp, "native state layout mismatch.");
             dsp.used = dsp.committed = 0;
-            dsp.arena = VirtualAlloc(0, ArenaSize, 0x2000, 0x01);
-            if (dsp.arena == 0 || VirtualAlloc(dsp.arena + CodeLimit, 4096, 0x1000, 0x40) == 0)
+            dsp.arena = SystemMemory.Reserve(ArenaSize);
+            if (dsp.arena == 0 || !SystemMemory.Commit(dsp.arena + CodeLimit, 4096, executable: true))
                 return Error(dsp, "executable arena allocation failed.");
             dsp.entries = (nint*)NativeMemory.AllocZeroed(4096, (nuint)sizeof(nint));
             dsp.owners = (Owner**)NativeMemory.AllocZeroed(4096, (nuint)sizeof(nint));
@@ -160,11 +157,11 @@ public sealed unsafe partial class DSP
             if (end>dsp.committed)
             {
                 int next=Math.Min(CodeLimit,(end+CommitSize-1)&-CommitSize);
-                if (VirtualAlloc(dsp.arena+dsp.committed,(nuint)(next-dsp.committed),0x1000,0x40)==0) return false;
+                if (!SystemMemory.Commit(dsp.arena+dsp.committed,(nuint)(next-dsp.committed),executable:true)) return false;
                 dsp.committed=next;
             }
             fixed(byte* source=e.Code) Buffer.MemoryCopy(source,(void*)(dsp.arena+dsp.used),e.Length,e.Length);
-            if (FlushInstructionCache((nint)(-1),dsp.arena+dsp.used,(nuint)e.Length)==0) return false;
+            if (!SystemMemory.FlushCode(dsp.arena+dsp.used,(nuint)e.Length)) return false;
             dsp.used=(end+15)&-16;
             return true;
         }
@@ -172,7 +169,7 @@ public sealed unsafe partial class DSP
         {
             dsp.RunX86Chain = null;
             if (dsp.unwindTable != 0) RtlDeleteFunctionTable(dsp.unwindTable);
-            if (dsp.arena != 0) VirtualFree(dsp.arena, 0, 0x8000);
+            if (dsp.arena != 0) SystemMemory.Free(dsp.arena);
             if (dsp.entries != null) NativeMemory.Free(dsp.entries);
             if (dsp.owners != null) NativeMemory.Free(dsp.owners);
             if (dsp.nativeContext != null) NativeMemory.Free(dsp.nativeContext);

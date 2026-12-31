@@ -8,16 +8,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
     {
     public static unsafe class JITx86ExecutableMemory
     {
-        private const uint MEM_COMMIT = 0x1000;
-        private const uint MEM_RESERVE = 0x2000;
-        private const uint PAGE_EXECUTE_READWRITE = 0x40;
-        private const uint MEM_RELEASE = 0x8000;
 
-        private const int PROT_READ = 1;
-        private const int PROT_WRITE = 2;
-        private const int PROT_EXEC = 4;
-        private const int MAP_PRIVATE = 2;
-        private const int MAP_ANON = 0x20;
 
         private readonly struct AllocationRecord
         {
@@ -36,22 +27,10 @@ namespace PX86.PS2Emulator.IOP.Recompiler
         private static readonly object AllocationLock = new object();
 
         [DllImport("kernel32", SetLastError = true)]
-        private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
-
-        [DllImport("kernel32", SetLastError = true)]
-        private static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
-
-        [DllImport("kernel32", SetLastError = true)]
         private static extern bool RtlAddFunctionTable(IntPtr table, uint count, ulong baseAddress);
 
         [DllImport("kernel32")]
         private static extern bool RtlDeleteFunctionTable(IntPtr table);
-
-        [DllImport("libc", SetLastError = true)]
-        private static extern IntPtr mmap(IntPtr addr, UIntPtr length, int prot, int flags, int fd, IntPtr offset);
-
-        [DllImport("libc", SetLastError = true)]
-        private static extern int munmap(IntPtr addr, UIntPtr length);
 
         public static IntPtr Allocate(byte[] code)
         {
@@ -85,13 +64,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 ? functionTableOffset + 12
                 : codeLength;
 
-            IntPtr mem;
-            if (windows)
-                mem = VirtualAlloc(IntPtr.Zero, (UIntPtr)allocationSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-            else
-                mem = mmap(IntPtr.Zero, (UIntPtr)allocationSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, IntPtr.Zero);
-
-            if (mem == IntPtr.Zero || mem.ToInt64() == -1)
+            IntPtr mem = SystemMemory.Allocate((nuint)allocationSize, executable: true);
+            if (mem == IntPtr.Zero)
                 throw new InvalidOperationException("JITx86 executable memory allocation failed.");
 
             NativeHelpers.Copy(code, (void*)mem, codeLength);
@@ -107,7 +81,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 if (!RtlAddFunctionTable(functionTable, 1, unchecked((ulong)mem.ToInt64())))
                 {
-                    VirtualFree(mem, UIntPtr.Zero, MEM_RELEASE);
+                    SystemMemory.Free(mem);
                     throw new InvalidOperationException("RtlAddFunctionTable failed for IOP RunX86Chain.");
                 }
             }

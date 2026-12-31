@@ -57,7 +57,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // addresses all of it through one base register and nothing is copied in or out
         // around a native invocation -- the interpreter and the chain share this memory.
         // Booleans are int-sized: native code tests and sets them with plain 32-bit moves.
-        [StructLayout(LayoutKind.Explicit, Size = 0x240)]
+        [StructLayout(LayoutKind.Explicit, Size = 0x250)]
         public unsafe struct RuntimeState
         {
             // ---- execution ----
@@ -128,9 +128,9 @@ namespace PX86.PS2Emulator.VU.VU1
             // The staging buffer's fill level, and its pinned base. The buffer is
             // written by the emitted transfer loop, so both live here rather than as
             // managed fields; it is never reallocated, so the pin is permanent.
-            [FieldOffset(0xB0)] public int XgkickStagingQwords;
+            [FieldOffset(0x228)] public int XgkickStagingQwords;
             [FieldOffset(0xB4)] public int XgkickMergeFinal;
-            [FieldOffset(0xB8)] public ulong XgkickStagingBase;
+            [FieldOffset(0x220)] public ulong XgkickStagingBase;
 
             // The GIF's own emitted PATH1 admission entry, published by the GIF when
             // it builds it. The emitted drain calls straight through this slot, so
@@ -244,13 +244,13 @@ namespace PX86.PS2Emulator.VU.VU1
             // After a rewind: the qword address + 1 of the packet the publish gave back first,
             // which goes out on its own (0 = none) -- else it would be deferred again, forever.
             [FieldOffset(0x21C)] public int XgkickMergeSkip;
-            // smartV2: the cycle of the last store the drain did not have to run before, with
-            // bit 63 set (0 = none). The per-store drains would have run there: the next event,
+            // smartV2: the cycle of the last store the drain did not have to run before, counted
+            // back from SmartEventLimit + XgkickMarkBias (0 = none). The per-store drains would have run there: the next event,
             // XGKICK or exit replays that drain first, with the credit of that cycle, so every
             // point outside the run sees the transfer exactly where they would have left it.
             // MarkRest holds the credit paid after the mark across the replay.
-            [FieldOffset(0x220)] public ulong XgkickMarkTime;
-            [FieldOffset(0x228)] public int XgkickExtentLen;
+            [FieldOffset(0xB8)] public ulong XgkickMarkTime;
+            [FieldOffset(0xB0)] public int XgkickExtentLen;
             // The merged batch's last deferred packet that is not the EOP packet: its qword
             // offset from XgkickMergeStart. The GIF publish hands the packets before it to the
             // GS worker as one record and walks only this one (and the EOP packet) itself.
@@ -266,6 +266,9 @@ namespace PX86.PS2Emulator.VU.VU1
             // at; the entry stubs of a placement set this, and the image adds it to every VU1
             // code address it hands out.
             [FieldOffset(0x238)] public int SmartImageDelta;
+            // smartV2, one invocation: its exit block, and the COUNT its budget ends at.
+            [FieldOffset(0x240)] public ulong SmartExit;
+            [FieldOffset(0x248)] public int SmartCountTarget;
 
         }
     }

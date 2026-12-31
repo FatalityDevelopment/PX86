@@ -176,7 +176,17 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
     }
 
-    internal sealed class VkColorTarget
+    // What the renderer's page index needs of a view.
+    internal abstract class VkPagedSurface
+    {
+        public uint BaseBytes;         // FRAME or ZBUF base (the cache key)
+        public uint Fbw;
+        public uint Psm;
+        public int Height;
+        public int PageOrder;          // place in the surface list
+    }
+
+    internal sealed class VkColorTarget : VkPagedSurface
     {
         // Bumped on every change to Dirty (AddDirtyRect, ClearDirty).
         public int DirtyVersion;
@@ -194,10 +204,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // pooling with the image and is freed when the image is destroyed.
         public VkDescriptorSet ResolveSet;
         public int Width;
-        public int Height;
-        public uint BaseBytes;         // FRAME base (the cache key)
-        public uint Fbw;
-        public uint Psm;
         public bool Initialized;       // false until first clear/draw/preload
         // Another surface's draw wrote GS pages this target holds; the writers still own
         // those pixels (resolved on the next use). The blocks they wrote are in Dirty
@@ -1088,7 +1094,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         }
     }
 
-    internal sealed class VkDepthTarget
+    internal sealed class VkDepthTarget : VkPagedSurface
     {
         // The image's own size: Width/Height (GS pixels) at the renderer's scale.
         public int PhysWidth, PhysHeight;
@@ -1099,10 +1105,6 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public VkImageView DepthReadView; // depth aspect only (depth-as-texture, Phase 3+)
         public VkDescriptorSet ResolveSet; // resolve-to-VRAM set naming DepthReadView; dies with the image
         public int Width;
-        public int Height;
-        public uint BaseBytes;
-        public uint Fbw;
-        public uint Psm;
         public int MaxDrawnY;
         public int Age;
         public uint CandidateStamp;          // renderer page-index dedupe without HashSet
@@ -1162,6 +1164,41 @@ namespace PX86.PS2Emulator.GS.Vulkan
     internal sealed class VkSurfaceCache : IDisposable
     {
         public ulong Generation { get; private set; }
+        // Generation without the changes that only made another view of a base the active one:
+        // those are listed in ViewSwaps, in order.
+        public ulong StructureGeneration { get; private set; }
+
+        public struct ViewSwap
+        {
+            public VkColorTarget Color, PreviousColor;
+            public VkDepthTarget Depth, PreviousDepth;
+        }
+
+        private readonly ViewSwap[] viewSwaps = new ViewSwap[16];
+        private int viewSwapCount;
+        public ReadOnlySpan<ViewSwap> ViewSwaps => viewSwaps.AsSpan(0, viewSwapCount);
+
+        public void ClearViewSwaps()
+        {
+            viewSwaps.AsSpan(0, viewSwapCount).Clear();
+            viewSwapCount = 0;
+        }
+
+        private void ChangeStructure()
+        {
+            Generation++;
+            StructureGeneration++;
+        }
+
+        private void NoteViewSwap(ViewSwap swap)
+        {
+            Generation++;
+            if (viewSwapCount == viewSwaps.Length)
+                StructureGeneration++;
+            else
+                viewSwaps[viewSwapCount++] = swap;
+        }
+
         // Color views given another format of the same storage (CT24, CT32) in place: the surface
         // list is the same, which formats share bits is not.
         public ulong RetagCount { get; private set; }
@@ -1440,7 +1477,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             if (changed)
-                Generation++;
+                ChangeStructure();
         }
 
         // Remove exactly this view. Views of other pitches/formats at the same base (the
@@ -1478,7 +1515,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
             }
             if (changed)
-                Generation++;
+                ChangeStructure();
         }
 
         public void RemoveDepth(uint key)
@@ -1502,7 +1539,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             }
 
             if (changed)
-                Generation++;
+                ChangeStructure();
         }
 
         private void DrainRetiredTargets()
@@ -1708,6 +1745,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     VkColorTarget replacement = TakeAlternateColor(key, fbw, psm);
                     alternateColorTargets.Add(existing);
+                    bool known = replacement != null;
 
                     if (replacement == null)
                     {
@@ -1729,8 +1767,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     replacement.Psm = psm;
 
                     colorTargets[key] = replacement;
+                    if (known)
+                        NoteViewSwap(new ViewSwap { Color = replacement, PreviousColor = existing });
+                    else
+                        ChangeStructure();
                     existing = replacement;
-                    Generation++;
                 }
                 else if (existing.Psm != psm)
                 {
@@ -1754,7 +1795,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
                 existing.Psm = psm;
                 colorTargets[key] = existing;
-                Generation++;
+                ChangeStructure();
             }
 
             if (existing.Width >= w && existing.Height >= h)
@@ -1806,7 +1847,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             DestroyColor(existing);
             colorTargets[key] = grown;
-            Generation++;
+            ChangeStructure();
             return grown;
         }
 
@@ -1851,7 +1892,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 trimmed.ValidX0 = trimmed.ValidY0 = trimmed.ValidX1 = trimmed.ValidY1 = 0;
             DestroyColor(old);
             colorTargets[key] = trimmed;
-            Generation++;
+            ChangeStructure();
         }
 
         public VkDepthTarget GetOrCreateDepth(uint key, int width, int height, uint fbw, uint zpsm, VkCommandBuffer cmd)
@@ -1867,6 +1908,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 {
                     VkDepthTarget replacement = TakeAlternateDepth(key, fbw, zpsm);
                     alternateDepthTargets.Add(existing);
+                    bool known = replacement != null;
 
                     if (replacement == null)
                     {
@@ -1882,8 +1924,11 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     // overlapping write marks the affected pages dirty.
 
                     depthTargets[key] = replacement;
+                    if (known)
+                        NoteViewSwap(new ViewSwap { Depth = replacement, PreviousDepth = existing });
+                    else
+                        ChangeStructure();
                     existing = replacement;
-                    Generation++;
                 }
             }
             else
@@ -1900,7 +1945,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                     });
                 }
                 depthTargets[key] = existing;
-                Generation++;
+                ChangeStructure();
             }
 
             if (existing.Width >= w && existing.Height >= h)
@@ -1937,7 +1982,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 });
             DestroyDepth(existing);
             depthTargets[key] = grown;
-            Generation++;
+            ChangeStructure();
             return grown;
         }
 
@@ -2054,7 +2099,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 RetireDepth(target);
             depthTargets.Clear();
 
-            Generation++;
+            ChangeStructure();
         }
 
         // CSR RESET retains alternate GPU target views. A new game cannot:

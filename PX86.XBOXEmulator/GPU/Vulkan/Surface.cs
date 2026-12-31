@@ -669,7 +669,6 @@ namespace PX86.XBOXEmulator.GPU
                 surfaceRetire = (surfaceRetire + 1) % NV2A.SurfaceSlots;
                 retired = true;
             }
-            if (retired) batchRetired.Set();
             return 0;
         }
 
@@ -693,21 +692,18 @@ namespace PX86.XBOXEmulator.GPU
             return WaitSurfaceGPU(value);
         }
 
-        private int WaitSurfaceGPU(ulong value, ulong timeout = ulong.MaxValue)
+        private int WaitSurfaceGPU(ulong value)
         {
-            VkSemaphore semaphore = timeline;
-            var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &value };
             long start = Stopwatch.GetTimestamp();
-            VkResult status = api.vkWaitSemaphores(&wait, timeout);
+            VkResult status = GraphicsWait.Semaphore(api, timeline, value);
             Interlocked.Add(ref retireTicks, Stopwatch.GetTimestamp() - start);
-            if (status != VkResult.Success && status != VkResult.Timeout) { ErrorContext = $"Xbox NV2A surface retirement: {status}."; return -2; }
+            if (status != VkResult.Success) { ErrorContext = $"Xbox NV2A surface retirement: {status}."; return -2; }
             // Both submission classes signal the same ordered timeline. Retire
             // earlier completed scanouts even when the requested surface is busy.
             int retired = CollectSurfaceSlots();
             if (retired < 0) return retired;
             retired = CollectPresentedSlots();
-            if (retired < 0) return retired;
-            return status == VkResult.Timeout ? 1 : 0;
+            return retired < 0 ? retired : 0;
         }
 
         private int WaitSurfaceSlot(SurfaceSlot slot)
@@ -736,7 +732,6 @@ namespace PX86.XBOXEmulator.GPU
         // ---- Console side of the decoded batch ring -------------------------
         // Never publishes on a host schedule: only HandOff (full ring, oldest
         // batch only), SynchronizeGPU (all) and renderer synchronization.
-        private readonly AutoResetEvent batchRetired = new(false);
         private int syncRequest;
 
         private int HandOff()
@@ -775,13 +770,11 @@ namespace PX86.XBOXEmulator.GPU
             long start = Stopwatch.GetTimestamp();
             Volatile.Write(ref syncRequest, 1);
             signal.Set();
-            // A guest barrier is a short wait for already submitted work:
-            // poll instead of sleeping through a scheduler quantum.
-            for (int spins = 0; Volatile.Read(ref batch.State) is 1 or 2; spins++)
+            for (int spins = 1; Volatile.Read(ref batch.State) is 1 or 2; spins++)
             {
                 if (Volatile.Read(ref result) < 0 || !running) return -2;
-                if (spins < 4096) Thread.SpinWait(32);
-                else { Volatile.Write(ref syncRequest, 1); signal.Set(); batchRetired.WaitOne(1); }
+                Thread.SpinWait(32);
+                if ((spins & 4095) == 0) { Volatile.Write(ref syncRequest, 1); signal.Set(); }
             }
             Interlocked.Add(ref guestWaitTicks, Stopwatch.GetTimestamp() - start);
             return 0;

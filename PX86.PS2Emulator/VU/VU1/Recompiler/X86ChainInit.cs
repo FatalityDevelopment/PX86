@@ -28,7 +28,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // exported RunX86Chain entry. Both entrances derive the same unsigned debt
             // independently and join only at the shared prologue label.
             int syncEntry = x.Position;
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.CmpMem32Imm8(R11, St.Running, 0);
             int syncIdle = x.JzRel32Placeholder();
             x.CmpMem32Imm8(R11, St.InRun, 0);
@@ -47,7 +47,7 @@ namespace PX86.PS2Emulator.VU.VU1
             int runEntry = x.Position;
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.Mov32(RDX, R11, St.Count);
             x.Sub32RegReg(RCX, RDX);
             // Clamp signed modular debt, not the unsigned clock values themselves.
@@ -108,8 +108,8 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(mxcsrAlreadySet, x.Position);
 
             x.MovReg32Reg32(Reg.Limit, RCX);              // invocation budget for now
-            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers);
-            x.MovReg64Imm64(Reg.State, (long)_vu.runState);
+            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers + Vu.Base);
+            x.MovReg64Imm64(Reg.State, (long)_vu.runState + St.Base);
 
             // XMM6-XMM8 are nonvolatile under the Windows x64 ABI. Preserve the host
             // values once, then carry ACC/Q/I as fixed mirrors across every pair block.
@@ -266,7 +266,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.AddRspImm32(8);
             x.Cmp32Imm(RAX, 0);
             int xgkickToExit = x.JzRel32Placeholder();
-            // RBP is nonvolatile and still holds the invocation's transient COUNT target.
+            // R14 is nonvolatile and still holds the invocation's transient COUNT target.
             x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.BudgetExpired);
             int xgkickToDispatch = x.JmpRel32Placeholder();
 
@@ -573,11 +573,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32Imm32(R11, SD.Backend, backend);
             x.MovMem32(R11, SD.Requested, RCX);
 
-            x.MovReg64Imm64(R10, (long)_vu.runState);
+            x.MovReg64Imm64(R10, (long)_vu.runState + St.Base);
             x.Mov32(RDX, R10, St.Count);
             x.MovMem32(R11, SD.StartCount, RDX);
 
-            x.MovReg64Imm64(R10, (long)_vu.v1registers);
+            x.MovReg64Imm64(R10, (long)_vu.v1registers + Vu.Base);
             x.Mov32(RDX, R10, Vu.Position);
             x.Shl32Imm(RDX, 2);
             x.MovMem32(R11, SD.StartPc, RDX);

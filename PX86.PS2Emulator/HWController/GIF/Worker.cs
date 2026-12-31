@@ -58,7 +58,6 @@ namespace PX86.PS2Emulator.HWController
 
         private readonly ConcurrentQueue<WorkerCommand> workerCommands = new();
         private readonly AutoResetEvent workerWake = new(false);
-        private readonly AutoResetEvent workerProgress = new(false);
         private Thread workerThread;
         private volatile bool workerStop;
         private int workerThreadId;
@@ -233,14 +232,14 @@ namespace PX86.PS2Emulator.HWController
                 return;
 
             // Commands can sit below the wake-batching threshold with the worker
-            // asleep; kick it or this wait would deadlock on workerProgress.
+            // asleep; kick it or this wait would never end.
             Interlocked.Exchange(ref workerQueuedUnits, 0);
             workerWake.Set();
 
             if (maxWaitMs < 0)
             {
                 while (Volatile.Read(ref workerCompletedSequence) < target)
-                    workerProgress.WaitOne();
+                    Thread.SpinWait(16);
                 return;
             }
 
@@ -253,7 +252,7 @@ namespace PX86.PS2Emulator.HWController
                 long left = deadline - Environment.TickCount64;
                 if (left <= 0)
                     return;
-                workerProgress.WaitOne((int)Math.Min(left, 10));
+                Thread.SpinWait(16);
             }
         }
 
@@ -372,7 +371,6 @@ namespace PX86.PS2Emulator.HWController
                 if (completedThrough != 0)
                 {
                     Volatile.Write(ref workerCompletedSequence, completedThrough);
-                    workerProgress.Set();
                 }
 
                 if (!hadWork &&
@@ -454,15 +452,15 @@ namespace PX86.PS2Emulator.HWController
                 case WorkerCommandType.Path2Qword: EnqueuePath2Qword(command.Lo, command.Hi, command.Flag); break;
                 case WorkerCommandType.Path3Qword: EnqueuePath3Qword(command.Lo, command.Hi); break;
                 case WorkerCommandType.Path2BulkWords:
-                    path2Queue.EnqueueBulkFromWords(command.Words, 0, command.Count, ref gifEnqueueSeq, command.Flag ? (byte)1 : (byte)0);
+                    path2Queue.EnqueueBulkFromWords(command.Words, 0, command.Count, command.Flag ? (byte)1 : (byte)0);
                     FinishPath2BulkEnqueue();
                     break;
                 case WorkerCommandType.Path3BulkWords:
-                    path3Queue.EnqueueBulkFromWords(command.Words, 0, command.Count, ref gifEnqueueSeq);
+                    path3Queue.EnqueueBulkFromWords(command.Words, 0, command.Count);
                     FinishPath3BulkEnqueue();
                     break;
                 case WorkerCommandType.Path3BulkUlongs:
-                    path3Queue.EnqueueBulkFromUlongs(command.Ulongs, command.Count, ref gifEnqueueSeq);
+                    path3Queue.EnqueueBulkFromUlongs(command.Ulongs, command.Count);
                     FinishPath3BulkEnqueue();
                     break;
                 case WorkerCommandType.XgkickPath1:

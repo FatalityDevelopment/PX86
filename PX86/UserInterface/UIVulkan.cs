@@ -58,8 +58,7 @@ namespace PX86
                 CreateInstance();
                 if (!offscreen)
                 {
-                    var surfaceInfo = new VkWin32SurfaceCreateInfoKHR { hinstance = Marshal.GetHINSTANCE(typeof(UIVulkan).Module), hwnd = hwnd };
-                    Check(instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+                    Check(VulkanSurface.Create(instanceApi, hwnd, out surface), "Creating the Vulkan surface");
                 }
                 CreateDevice();
                 CreateFrames();
@@ -85,7 +84,7 @@ namespace PX86
 
         private void CreateInstance()
         {
-            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" });
+            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", VulkanSurface.Extension });
             fixed (byte* name = "PX86 UI\0"u8)
             {
                 var application = new VkApplicationInfo { pApplicationName = name, pEngineName = name, apiVersion = VkVersion.Version_1_3 };
@@ -187,7 +186,7 @@ namespace PX86
             VkImageUsageFlags required = VkImageUsageFlags.TransferSrc | VkImageUsageFlags.ColorAttachment;
             if ((caps.supportedUsageFlags & required) != required)
                 throw new InvalidOperationException("The UI surface does not support Vulkan color-attachment rendering.");
-            if ((caps.supportedCompositeAlpha & VkCompositeAlphaFlagsKHR.Opaque) == 0)
+            if ((caps.supportedCompositeAlpha & VulkanSurface.Alpha) == 0)
                 throw new InvalidOperationException("The UI surface does not support opaque Vulkan presentation.");
 
             instanceApi.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, out uint formatCount);
@@ -197,7 +196,7 @@ namespace PX86
             bool foundFormat = false;
             foreach (var candidate in formats)
             {
-                if (candidate.format != VkFormat.B8G8R8A8Unorm) continue;
+                if (candidate.format != VulkanSurface.Format) continue;
                 format = candidate;
                 foundFormat = true;
                 break;
@@ -232,8 +231,8 @@ namespace PX86
                 imageArrayLayers = 1,
                 imageUsage = required,
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = mode,
                 clipped = true,
                 oldSwapchain = swapchain,

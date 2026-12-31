@@ -589,7 +589,7 @@ namespace PX86.N64Emulator.HWController
                 commandBufferInfoCount = 1, pCommandBufferInfos = &commandInfo
             };
             if (api.vkQueueSubmit2(queue, submit, frameFence) != VkResult.Success ||
-                api.vkWaitForFences(frameFence, true, ulong.MaxValue) != VkResult.Success)
+                GraphicsWait.Fence(api, frameFence) != VkResult.Success)
                 return false;
             void* mapped = null;
             if (api.vkMapMemory(tmemReadbackMemory, 0, 4096, 0, &mapped) != VkResult.Success)
@@ -627,7 +627,7 @@ namespace PX86.N64Emulator.HWController
                 commandBufferInfoCount = 1, pCommandBufferInfos = &commandInfo
             };
             if (api.vkQueueSubmit2(queue, submit, frameFence) != VkResult.Success ||
-                api.vkWaitForFences(frameFence, true, ulong.MaxValue) != VkResult.Success)
+                GraphicsWait.Fence(api, frameFence) != VkResult.Success)
                 return false;
             tmemInitialized = true;
             return true;
@@ -676,7 +676,7 @@ namespace PX86.N64Emulator.HWController
             var commandInfo = new VkCommandBufferSubmitInfo { commandBuffer = command };
             var submit = new VkSubmitInfo2 { commandBufferInfoCount = 1, pCommandBufferInfos = &commandInfo };
             if (api.vkQueueSubmit2(queue, submit, frameFence) != VkResult.Success ||
-                api.vkWaitForFences(frameFence, true, ulong.MaxValue) != VkResult.Success)
+                GraphicsWait.Fence(api, frameFence) != VkResult.Success)
                 return false;
             void* mapped = null;
             if (api.vkMapMemory(coverageReadbackMemory, 0, CoverageSize, 0, &mapped) != VkResult.Success)
@@ -717,7 +717,7 @@ namespace PX86.N64Emulator.HWController
             var commandInfo = new VkCommandBufferSubmitInfo { commandBuffer = command };
             var submit = new VkSubmitInfo2 { commandBufferInfoCount = 1, pCommandBufferInfos = &commandInfo };
             if (api.vkQueueSubmit2(queue, submit, frameFence) != VkResult.Success ||
-                api.vkWaitForFences(frameFence, true, ulong.MaxValue) != VkResult.Success)
+                GraphicsWait.Fence(api, frameFence) != VkResult.Success)
                 return false;
             coverageInitialized = true;
             return true;
@@ -939,15 +939,17 @@ namespace PX86.N64Emulator.HWController
 
             var built = new VkPipeline[jobs.Count];
             int failed = 0;
+            VkPipelineCache saved = PipelineCacheFile.Open(instanceApi, physicalDevice, api, "N64", out string path, out nuint size);
             ShaderBuild.Run(jobs.Count, Environment.ProcessorCount, jobs.Count, i =>
             {
                 var job = jobs[i];
                 if (job.Compile(out byte[] spirv, out string error) < 0)
                     ErrorContext = error;
-                else if (CreateComputePipeline(spirv, out built[i], job.Name) == 0)
+                else if (CreateComputePipeline(spirv, saved, out built[i], job.Name) == 0)
                     return;
                 Interlocked.Exchange(ref failed, 1);
             });
+            PipelineCacheFile.Close(api, saved, path, size);
             // The fields own every pipeline that was created, also after a failure.
             for (int variant = 0; variant < RDPSegments.TileVariants; variant++)
             {
@@ -963,7 +965,7 @@ namespace PX86.N64Emulator.HWController
             return failed != 0 ? -2 : 0;
         }
 
-        private int CreateComputePipeline(byte[] spirv, out VkPipeline pipeline, string name)
+        private int CreateComputePipeline(byte[] spirv, VkPipelineCache saved, out VkPipeline pipeline, string name)
         {
             pipeline = VkPipeline.Null;
             VkResult result;
@@ -982,7 +984,7 @@ namespace PX86.N64Emulator.HWController
                             stage = VkShaderStageFlags.Compute, module = module, pName = entry
                         }
                     };
-                    result = api.vkCreateComputePipeline(VkPipelineCache.Null, info, out pipeline);
+                    result = api.vkCreateComputePipeline(saved, info, out pipeline);
                     api.vkDestroyShaderModule(module);
                 }
             }
@@ -1842,6 +1844,32 @@ namespace PX86.N64Emulator.HWController
             return MergeRDRAMIntervals(rdramWritebackIntervals, intervals, rdramWritebackRegions);
         }
 
+        // The writeback regions with short gaps closed: the rows of a picture become one piece.
+        // Only for copies that may hold more than the batch draws; a gap's words do not change.
+        private const ulong RegionGap = 2048;
+        private VkBufferCopy[] rdramWritebackRuns = new VkBufferCopy[64];
+        private int BuildWritebackRuns(int writebackCount)
+        {
+            if (rdramWritebackRuns.Length < writebackCount)
+                Array.Resize(ref rdramWritebackRuns, Math.Max(rdramWritebackRuns.Length * 2, writebackCount));
+            int runs = 0;
+            for (int i = 0; i < writebackCount; i++)
+            {
+                ref VkBufferCopy region = ref rdramWritebackRegions[i];
+                if (runs != 0)
+                {
+                    ref VkBufferCopy last = ref rdramWritebackRuns[runs - 1];
+                    if (region.srcOffset <= last.srcOffset + last.size + RegionGap)
+                    {
+                        last.size = Math.Max(last.size, region.srcOffset + region.size - last.srcOffset);
+                        continue;
+                    }
+                }
+                rdramWritebackRuns[runs++] = region;
+            }
+            return runs;
+        }
+
         // Copies this batch's RDRAM inputs into its slot's staging now and points the
         // upload regions at the copies. A range a still-running batch writes back is left
         // out: GPU-local RDRAM already holds that batch's result there (guest RDRAM gets it
@@ -1883,7 +1911,7 @@ namespace PX86.N64Emulator.HWController
             }
             ulong used = 0;
             int frozen = 0;
-            int k = 0;
+            int k = 0, lastRange = -1;
             for (int r = 0; r < uploadCount; r++)
             {
                 ulong start = rdramUploadRegions[r].srcOffset;
@@ -1900,11 +1928,23 @@ namespace PX86.N64Emulator.HWController
                         continue;
                     }
                     ulong next = k < rangeCount ? Math.Min(end, runningRanges[k] >> 32) : end;
+                    // A short gap with no running range in it is copied along: one piece.
+                    if (lastRange == k && frozen != 0)
+                    {
+                        ref VkBufferCopy last = ref snapshotRegions[frozen - 1];
+                        ulong lastEnd = last.dstOffset + last.size;
+                        if (start - lastEnd <= RegionGap)
+                            start = lastEnd;
+                    }
                     ulong bytes = next - start;
                     if (used + bytes > UploadBytes || frozen == snapshotRegions.Length)
                         return -1;
                     Buffer.MemoryCopy(RAM.RDRAMPtr + start, staging + used, bytes, bytes);
-                    snapshotRegions[frozen++] = new VkBufferCopy { srcOffset = slotBase + used, dstOffset = start, size = bytes };
+                    if (lastRange == k && frozen != 0 && snapshotRegions[frozen - 1].dstOffset + snapshotRegions[frozen - 1].size == start)
+                        snapshotRegions[frozen - 1].size += bytes;
+                    else
+                        snapshotRegions[frozen++] = new VkBufferCopy { srcOffset = slotBase + used, dstOffset = start, size = bytes };
+                    lastRange = k;
                     used += bytes;
                     start = next;
                 }
@@ -2027,6 +2067,7 @@ namespace PX86.N64Emulator.HWController
             // including its padded/unaligned final word. Unknown formats
             // retain the original full upload for correctness.
             int uploadCount = rdramLocalEnabled ? BuildRDRAMUpload(count, writebackCount) : 0;
+            int runCount = asyncRdp ? BuildWritebackRuns(writebackCount) : 0;
             if (metrics)
                 phaseStart = SystemMetrics.Mark(ref SystemMetrics.RdpBins, -1, phaseStart);
             var before = new VkMemoryBarrier2
@@ -2076,8 +2117,8 @@ namespace PX86.N64Emulator.HWController
                     };
                     var uploadsDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &uploadsDone };
                     api.vkCmdPipelineBarrier2(command, &uploadsDependency);
-                    fixed (VkBufferCopy* regions = rdramWritebackRegions)
-                        api.vkCmdCopyBuffer(command, rdramLocalBuffer, rdramBeforeBuffer, (uint)writebackCount, regions);
+                    fixed (VkBufferCopy* regions = rdramWritebackRuns)
+                        api.vkCmdCopyBuffer(command, rdramLocalBuffer, rdramBeforeBuffer, (uint)runCount, regions);
                 }
                 // The regions this batch writes back while it runs.
                 if (slotWriteback[slot] == null || slotWriteback[slot].Length < writebackCount)
@@ -2183,6 +2224,7 @@ namespace PX86.N64Emulator.HWController
                         // commits the hardware-visible RDRAM updates.
                         EnsureEnhancedReady();
                         RDPSegment enhancedSegment = segment;
+                        enhancedSegment.EnhancedShifts = enhancedShifts;
                         enhancedSegment.TilesX = (uint)renderScale;
                         enhancedSegment.TilesY = BitConverter.SingleToUInt32Bits((float)renderScale);
                         if (segment.EnhancedBinBase != uint.MaxValue)
@@ -2279,10 +2321,10 @@ namespace PX86.N64Emulator.HWController
                     api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &guestSet, 0, null);
                     api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, rdpWritebackPipeline);
                     uint* range = stackalloc uint[2];
-                    for (int r = 0; r < writebackCount; r++)
+                    for (int r = 0; r < runCount; r++)
                     {
-                        range[0] = (uint)(rdramWritebackRegions[r].srcOffset >> 2);
-                        range[1] = (uint)(rdramWritebackRegions[r].size >> 2);
+                        range[0] = (uint)(rdramWritebackRuns[r].srcOffset >> 2);
+                        range[1] = (uint)(rdramWritebackRuns[r].size >> 2);
                         api.vkCmdPushConstants(command, pipelineLayout, VkShaderStageFlags.Compute, 0, 8, range);
                         api.vkCmdDispatch(command, (range[1] + 255u) / 256u, 1, 1);
                     }

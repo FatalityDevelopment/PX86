@@ -14,6 +14,7 @@ namespace PX86.PS1Emulator
         public GrpcAdapter Grpc { get; }
         public static Program? instance;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         internal PS1Vulkan renderer = null!;
         public bool VideoLost => renderer?.Result < 0;
         public Processor cpu = null!;
@@ -39,11 +40,12 @@ namespace PX86.PS1Emulator
         private static bool ReplacementBios => !PX86.Menus.ConsoleSettings.Playstation1.UseBIOS || BiosFile.Length == 0;
         private static string BiosFile => Settings.GetString("bios_file", ConsoleName)?.Trim() ?? string.Empty;
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
 
         public string ReadError() => ErrorMessageString;
@@ -58,7 +60,7 @@ namespace PX86.PS1Emulator
             Directory.CreateDirectory(Path.Combine(directory, "RomData"));
             renderer = new PS1Vulkan(gs);
             renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
-            if (ShaderBuild.Of("PS1", 2, renderer.Init) < 0)
+            if (ShaderBuild.Of("PS1", 4, renderer.Init) < 0)
             {
                 ErrorMessageString = renderer.ErrorContext;
                 renderer.Dispose();
@@ -111,8 +113,8 @@ namespace PX86.PS1Emulator
             SidePanel.AddButton("SwapDisc", "Resources/SidePanel/SwapDisc.png", "Swap Disc", 4, PX86.SidePanel.Alignment.Top, SidePanel.ShowDiscSwap);
             SidePanel.AddStateButton("ControllerPadState",
             [
-                new("Resources/SidePanel/PS1AnalogOff.png", "Controller Pad State (Analog Off)", SidePanel.ShowControllerPadState),
-                new("Resources/SidePanel/PS1AnalogOn.png", "Controller Pad State (Analog On)", SidePanel.ShowControllerPadState)
+                new("Resources/SidePanel/PS1AnalogOff.png", "Analog: Off", SidePanel.ShowControllerPadState),
+                new("Resources/SidePanel/PS1AnalogOn.png", "Analog: On", SidePanel.ShowControllerPadState)
             ], 0, 3, PX86.SidePanel.Alignment.Center);
         }
 
@@ -775,9 +777,9 @@ namespace PX86.PS1Emulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.PS1, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.PS1, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.PS1, PX86.Menus.ConsoleSettings.Playstation1.Console, "Console-00.png",
                 new PX86.Menus.ConsoleSettings.Playstation1(),
                 [

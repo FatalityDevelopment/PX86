@@ -3,6 +3,92 @@ https://px86.net/
 
 
 ================================================================================
+ VERSION 1.0.3a
+================================================================================
+
+IMPROVED
+
+  PlayStation 2
+    - Less work for the processor in games that use the second vector unit
+      a lot.
+    - Less work for the processor when textures and other data are sent to
+      the graphics side.
+    - Shorter hitches when a game loads new code.
+    - Less work for the graphics card, most of all at high render sizes.
+    - The I/O processor costs next to nothing while it only waits.
+    - The Metrics window slows a game down less while it is open.
+    - Fewer separate draws and render passes in some games, which costs the
+      processor less.
+    - The console output shows the graphics card found, its driver and the
+      optimizations used for it. On NVIDIA cards work is handed to the
+      driver less often, which costs the processor less.
+
+  PlayStation 1
+    - Much less work for the graphics card at every render size. Pixels that
+      end up hidden behind others are no longer drawn first.
+
+  Game Boy Advance
+    - Much less work for the graphics card, most of all at high render sizes.
+
+  SEGA Saturn
+    - Much less work for the graphics card. The backgrounds are worked out
+      once for each of the console's own pixels at every render size.
+
+  Nintendo 64
+    - Less work for the graphics card and the processor when a picture is
+      copied between the console's memory and the graphics card.
+    - Less work for the graphics card when it draws at high render sizes.
+    - Starts sooner once it has been started before with the same graphics
+      driver.
+
+  All consoles
+    - Emulation goes on sooner after it had to wait for the graphics card.
+
+CHANGED
+
+  PlayStation 1
+    - The analog button in the side panel says "Analog: On" or "Analog: Off".
+
+  User interface
+    - The user interface and inputs have been separated into their own
+      Windows subsystem.
+    - A game that was asked for locks the menu until it runs, and a message
+      says that the console is starting.
+    - Refreshing the box art shows how far it is.
+
+FIXED
+
+  PlayStation 2
+    - Some games closed with an error on processors without AVX.
+
+  GameCube
+    - A game that places other memory at the lowest addresses could close PX86
+      or read the wrong data.
+    - A picture was lost when the screen was still busy with the one before.
+
+  Nintendo 64
+    - Pixels were missing along the edges of shapes, which gave them a jagged
+      look.
+    - Colors looked grainy at the console's own picture size: its filter
+      against that was missing.
+    - Emulation stopped when a game used cartridge addresses that nothing is
+      connected to.
+
+  Xbox
+    - Some shift and rotate instructions left the processor's flags wrong,
+      so a game could go on in the wrong place.
+
+  SEGA Dreamcast
+    - PX86 stopped responding when a game crashed in a way that kept raising
+      new errors.
+    - A loop that waits for memory to change could wait longer than it had to.
+
+  PlayStation 1 and SEGA Saturn
+    - The picture fell further and further behind the game while the graphics
+      card could not keep up.
+
+
+================================================================================
  VERSION 1.0.2c
 ================================================================================
 

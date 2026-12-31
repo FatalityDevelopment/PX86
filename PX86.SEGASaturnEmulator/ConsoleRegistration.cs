@@ -4,9 +4,9 @@ namespace PX86.SEGASaturnEmulator
 {
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.Saturn, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.Saturn, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.Saturn, PX86.Menus.ConsoleSettings.SEGASaturn.Console, "Console-13.png",
                 new PX86.Menus.ConsoleSettings.SEGASaturn(), [
                     new ConsoleMenuAction("Insert Disc", "insert_game", 1),

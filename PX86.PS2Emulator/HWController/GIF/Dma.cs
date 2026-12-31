@@ -90,8 +90,7 @@ namespace PX86.PS2Emulator.HWController
                     uint byteOffset = inlineAddr & DmaScratchMask;
                     uint contiguousQwc = (DmaScratchMask + 1u - byteOffset) >> 4;
                     uint chunk = inlineRemaining < contiguousQwc ? inlineRemaining : contiguousQwc;
-                    ulong enqueueSeqSpr = ReserveEnqueueSequence(checked((int)chunk));
-                    path3Queue.EnqueueBulkFromPointer(RAM.EE_SCRATCHPAD + (byteOffset >> 2), checked((int)chunk), ref enqueueSeqSpr);
+                    path3Queue.EnqueueBulkFromPointer(RAM.EE_SCRATCHPAD + (byteOffset >> 2), checked((int)chunk));
                     inlineAddr = IncrementDmaAddress(inlineAddr, chunk * 16u);
                     inlineRemaining -= chunk;
                 }
@@ -101,8 +100,7 @@ namespace PX86.PS2Emulator.HWController
                     uint contiguousQwc = (DmaMainMask + 1u - byteOffset) >> 4;
                     uint chunk = inlineRemaining < contiguousQwc ? inlineRemaining : contiguousQwc;
                     global::PX86.PS2Emulator.GS.PS2Vulkan.FinishDownloads();
-                    ulong enqueueSeqMain = ReserveEnqueueSequence(checked((int)chunk));
-                    path3Queue.EnqueueBulkFromPointer(RAM.EE + (byteOffset >> 2), checked((int)chunk), ref enqueueSeqMain);
+                    path3Queue.EnqueueBulkFromPointer(RAM.EE + (byteOffset >> 2), checked((int)chunk));
                     inlineAddr = IncrementDmaAddress(inlineAddr, chunk * 16u);
                     inlineRemaining -= chunk;
                 }

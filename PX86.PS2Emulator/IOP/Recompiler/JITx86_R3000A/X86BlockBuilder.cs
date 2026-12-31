@@ -558,6 +558,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
 
                 bool likely = IsLikelyBranch(ref op);
                 bool link = IsLinkBranch(ref op);
+                bool spins = !link && target == branchIndex && branchIndex == startIndex && delay.u32 == 0;
                 if (link)
                 {
                     EmitLinkWrite(x, p, 31, op.iIndex);
@@ -583,7 +584,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                         if (!delayTerminated)
                         {
                             if (terminalTaken)
-                                X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
+                                X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target, spins);
                             else
                                 patches.Add(new BranchPatch { Rel32 = EmitJump(x, p), TargetIndex = target });
                         }
@@ -641,7 +642,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 if (!takenDelayTerminated)
                 {
                     if (terminalTaken)
-                        X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target);
+                        X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, target, spins);
                     else
                         EmitLastJump(x, p, patches, target);
                 }

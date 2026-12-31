@@ -91,14 +91,12 @@ namespace PX86.PS2Emulator.HWController
         {
             public readonly ulong Lo;
             public readonly ulong Hi;
-            public readonly ulong Seq;
             public readonly byte Flags;
 
-            public QueuedQword(ulong lo, ulong hi, ulong seq, byte flags = 0)
+            public QueuedQword(ulong lo, ulong hi, byte flags = 0)
             {
                 Lo = lo;
                 Hi = hi;
-                Seq = seq;
                 Flags = flags;
             }
         }
@@ -109,12 +107,10 @@ namespace PX86.PS2Emulator.HWController
         private sealed unsafe class QwordRing
         {
             // Payload is stored as packed 16-byte qwords so DMA/VIF/GIF bulk input can
-            // be copied into the ring directly by the native copier. Sequence metadata
-            // remains separate because it is not part of the raw GIF payload.
+            // be copied into the ring directly by the native copier.
             // Native storage, allocated once for the process: the payload (two ulongs a
-            // qword), each qword's publication sequence and its flag byte.
+            // qword) and each qword's flag byte (PATH2's DIRECTHL).
             private readonly ulong* payload;
-            private readonly ulong* sequence;
             private readonly byte* flags;
             private readonly int capacity;
             private int headLocal;
@@ -179,13 +175,12 @@ namespace PX86.PS2Emulator.HWController
             // Pinning is permanent and safe because the ring never reallocates -- an
             // overflowing run is clamped to the free space rather than growing the ring.
             public void BindRing(int* headSlot, int* tailSlot, int* maskSlot, int* capacitySlot,
-                ulong* payloadBase, ulong* sequenceBase, ulong* flagsBase)
+                ulong* payloadBase, ulong* flagsBase)
             {
                 int currentHead = head;
                 int currentTail = tail;
 
                 *payloadBase = (ulong)payload;
-                *sequenceBase = (ulong)sequence;
                 *flagsBase = (ulong)flags;
 
                 *maskSlot = mask;
@@ -208,7 +203,6 @@ namespace PX86.PS2Emulator.HWController
                     size <<= 1;
 
                 payload = (ulong*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)size * 16u);
-                sequence = (ulong*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)size * 8u);
                 flags = (byte*)System.Runtime.InteropServices.NativeMemory.AllocZeroed((nuint)size);
                 this.capacity = size;
                 mask = size - 1;
@@ -229,7 +223,6 @@ namespace PX86.PS2Emulator.HWController
             {
                 Clear();
                 PageRelease.Clear(payload, (nuint)capacity * 16u);
-                PageRelease.Clear(sequence, (nuint)capacity * 8u);
                 PageRelease.Clear(flags, (nuint)capacity);
             }
 
@@ -241,13 +234,12 @@ namespace PX86.PS2Emulator.HWController
                 int pi = tail << 1;
                 payload[pi] = value.Lo;
                 payload[pi + 1] = value.Hi;
-                sequence[tail] = value.Seq;
                 flags[tail] = value.Flags;
                 tail = (tail + 1) & mask;
                 AddCount(1);
             }
 
-            public int EnqueueBulkFromWords(uint[] words, int wordOffset, int qwordCount, ref ulong nextSequence, byte qwordFlags = 0)
+            public int EnqueueBulkFromWords(uint[] words, int wordOffset, int qwordCount, byte qwordFlags = 0)
             {
                 if (qwordCount <= 0)
                     return 0;
@@ -270,11 +262,9 @@ namespace PX86.PS2Emulator.HWController
                             (nuint)payload, 0u, checked((uint)second * 16u));
                 }
 
-                nextSequence = NativeHelpers.FillSequence(sequence, tail, nextSequence, first);
                 new Span<byte>(flags + tail, first).Fill(qwordFlags);
                 if (second != 0)
                 {
-                    nextSequence = NativeHelpers.FillSequence(sequence, 0, nextSequence, second);
                     new Span<byte>(flags, second).Fill(qwordFlags);
                 }
 
@@ -284,7 +274,7 @@ namespace PX86.PS2Emulator.HWController
             }
 
             // Same as EnqueueBulkFromWords, from native memory (VIF's retained input).
-            public unsafe int EnqueueBulkFromPointer(uint* words, int qwordCount, ref ulong nextSequence, byte qwordFlags = 0)
+            public unsafe int EnqueueBulkFromPointer(uint* words, int qwordCount, byte qwordFlags = 0)
             {
                 if (qwordCount <= 0)
                     return 0;
@@ -304,11 +294,9 @@ namespace PX86.PS2Emulator.HWController
                     NativeHelpers.Copy((nuint)words, checked((uint)first * 16u), (nuint)payload, 0u,
                         checked((uint)second * 16u));
 
-                nextSequence = NativeHelpers.FillSequence(sequence, tail, nextSequence, first);
                 new Span<byte>(flags + tail, first).Fill(qwordFlags);
                 if (second != 0)
                 {
-                    nextSequence = NativeHelpers.FillSequence(sequence, 0, nextSequence, second);
                     new Span<byte>(flags, second).Fill(qwordFlags);
                 }
 
@@ -317,7 +305,7 @@ namespace PX86.PS2Emulator.HWController
                 return qwordCount;
             }
 
-            public void EnqueueBulkFromUlongs(ulong[] qwords, int qwordCount, ref ulong nextSequence, byte qwordFlags = 0)
+            public void EnqueueBulkFromUlongs(ulong[] qwords, int qwordCount, byte qwordFlags = 0)
             {
                 if (qwordCount <= 0)
                     return;
@@ -347,11 +335,9 @@ namespace PX86.PS2Emulator.HWController
                             (nuint)payload, 0u, checked((uint)second * 16u));
                 }
 
-                nextSequence = NativeHelpers.FillSequence(sequence, tail, nextSequence, first);
                 new Span<byte>(flags + tail, first).Fill(qwordFlags);
                 if (second != 0)
                 {
-                    nextSequence = NativeHelpers.FillSequence(sequence, 0, nextSequence, second);
                     new Span<byte>(flags, second).Fill(qwordFlags);
                 }
 
@@ -389,9 +375,6 @@ namespace PX86.PS2Emulator.HWController
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-            public ulong PeekSequence() => sequence[head];
-
-            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
             public byte PeekFlags() => flags[head];
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -426,9 +409,8 @@ namespace PX86.PS2Emulator.HWController
                     data[offset++] = (byte)hi; data[offset++] = (byte)(hi >> 8); data[offset++] = (byte)(hi >> 16); data[offset++] = (byte)(hi >> 24);
                     data[offset++] = (byte)(hi >> 32); data[offset++] = (byte)(hi >> 40); data[offset++] = (byte)(hi >> 48); data[offset++] = (byte)(hi >> 56);
 
-                    ulong seq = sequence[idx];
-                    data[offset++] = (byte)seq; data[offset++] = (byte)(seq >> 8); data[offset++] = (byte)(seq >> 16); data[offset++] = (byte)(seq >> 24);
-                    data[offset++] = (byte)(seq >> 32); data[offset++] = (byte)(seq >> 40); data[offset++] = (byte)(seq >> 48); data[offset++] = (byte)(seq >> 56);
+                    data.AsSpan(offset, 8).Clear();     // was an order number
+                    offset += 8;
 
                     data[offset++] = flags[idx];
                 }
@@ -466,33 +448,14 @@ namespace PX86.PS2Emulator.HWController
                         | ((ulong)stateData[offset + 7] << 56);
                     offset += 8;
 
-                    ulong seq = (ulong)stateData[offset]
-                        | ((ulong)stateData[offset + 1] << 8)
-                        | ((ulong)stateData[offset + 2] << 16)
-                        | ((ulong)stateData[offset + 3] << 24)
-                        | ((ulong)stateData[offset + 4] << 32)
-                        | ((ulong)stateData[offset + 5] << 40)
-                        | ((ulong)stateData[offset + 6] << 48)
-                        | ((ulong)stateData[offset + 7] << 56);
-                    offset += 8;
+                    offset += 8;     // was an order number
 
                     byte flag = stateData[offset++];
 
-                    Enqueue(new QueuedQword(lo, hi, seq, flag));
+                    Enqueue(new QueuedQword(lo, hi, flag));
                 }
             }
         }
-
-        // Monotonic publication order for the asynchronous path rings.  The worker may
-        // have whole future bursts resident at once, so this order is part of preserving
-        // producer-visible GIF ordering at packet boundaries.
-        // The order PATH1, PATH2 and PATH3 qwords were published in. Each ring has one
-        // producer, but this counter is shared between them, so with VU1 on its own
-        // thread it is claimed atomically: ReserveEnqueueSequence hands out a block and
-        // the caller fills it. Ordering between the paths still comes from the syncs --
-        // DMAC brings VU1 level before starting a PATH3 transfer -- not from this.
-        // The publication counter, in the run state (the emitted PATH3 enqueue claims from it too).
-        private ref ulong gifEnqueueSeq => ref runState->EnqueueSeq;
 
         // Called by a thread that is waiting on VU1 and has found it blocked on PATH1
         // admission. Bounded, because the caller is in a wait loop and will come back.
@@ -507,17 +470,6 @@ namespace PX86.PS2Emulator.HWController
         internal void DrainForVuThread()
         {
             AdvanceQueuedPathsCore(4096, 4096);
-        }
-
-        private ulong ReserveEnqueueSequence(int qwordCount)
-        {
-            if (qwordCount <= 0)
-                return (ulong)System.Threading.Interlocked.Read(ref System.Runtime.CompilerServices.Unsafe.As<ulong, long>(ref gifEnqueueSeq));
-
-            long claimed = System.Threading.Interlocked.Add(
-                ref System.Runtime.CompilerServices.Unsafe.As<ulong, long>(ref gifEnqueueSeq),
-                qwordCount);
-            return (ulong)claimed - (ulong)qwordCount;
         }
 
         // A path's parser state, held in GifRuntimeState (GifPathNative) so the emitted

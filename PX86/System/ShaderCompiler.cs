@@ -19,15 +19,12 @@ namespace PX86
     // GLSL to SPIR-V for every renderer. A source is compiled once: the result is kept in
     // vk_shader_cache under the hash of the text and options that made it. Callable from
     // several threads at once.
-    public static class ShaderCompiler
+    public static partial class ShaderCompiler
     {
         private const int TargetVulkan = 0;
-        private const uint Vulkan13 = (1u << 22) | (3u << 12);
         private const int OptimizePerformance = 2;
         private const uint SpirvMagic = 0x07230203;
 
-        // Raise with every new shaderc_shared.dll: cached shaders with another stamp are built again.
-        private const uint CompilerStamp = 1;
         private const uint CacheMagic = 0x43535850; // "PXSC", then the stamp, then the SPIR-V
         private const int CacheHeader = 8;
 
@@ -101,7 +98,7 @@ namespace PX86
                     error = "The Vulkan shader compiler could not be initialized.";
                     return -2;
                 }
-                shaderc.SetTarget(options, TargetVulkan, Vulkan13);
+                shaderc.SetTarget(options, TargetVulkan, TargetVersion);
                 if (optimize) shaderc.SetOptimization(options, OptimizePerformance);
                 result = shaderc.Compile(compiler, text, (UIntPtr)text.Length, (int)kind,
                     Encoding.UTF8.GetBytes(name + "\0"), "main\0"u8.ToArray(), options);
@@ -190,37 +187,6 @@ namespace PX86
                         return loaded = new Library(module);
                 throw new InvalidOperationException("shaderc_shared.dll was not found beside PX86, in VULKAN_SDK or in an installed Vulkan SDK.");
             }
-        }
-
-        private static IEnumerable<string> Candidates()
-        {
-            const string File = "shaderc_shared.dll";
-            yield return Path.Combine(ProgramFolder.Files, File);
-            yield return Path.Combine(ProgramFolder.Files, "runtimes", "win-x64", "native", File);
-            var sdks = new List<string?>
-            {
-                Environment.GetEnvironmentVariable("VULKAN_SDK"),
-                Environment.GetEnvironmentVariable("VULKAN_SDK", EnvironmentVariableTarget.User),
-                Environment.GetEnvironmentVariable("VULKAN_SDK", EnvironmentVariableTarget.Machine)
-            };
-            foreach (string root in new[]
-            {
-                @"C:\VulkanSDK",
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VulkanSDK"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "VulkanSDK")
-            })
-            {
-                try
-                {
-                    if (Directory.Exists(root))
-                        sdks.AddRange(Directory.GetDirectories(root).OrderByDescending(static sdk => sdk, StringComparer.OrdinalIgnoreCase));
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-            }
-            foreach (string? sdk in sdks)
-                if (!string.IsNullOrWhiteSpace(sdk))
-                    yield return Path.Combine(sdk, "Bin", File);
-            yield return File;
         }
     }
 }

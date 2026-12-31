@@ -200,7 +200,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (vuThreadStatePauseRequested)
                 {
                     vuThreadStatePaused.Set();
-                    vuThreadStateResume.Wait();
+                    while (!vuThreadStateResume.IsSet) Thread.SpinWait(16);
                     vuThreadStatePaused.Reset();
                     continue;
                 }
@@ -284,7 +284,7 @@ namespace PX86.PS2Emulator.VU.VU1
             vuThreadStatePaused.Reset();
             vuThreadStateResume.Reset();
             vuThreadStatePauseRequested = true;
-            vuThreadStatePaused.Wait();
+            while (!vuThreadStatePaused.IsSet) Thread.SpinWait(16);
             return true;
         }
 

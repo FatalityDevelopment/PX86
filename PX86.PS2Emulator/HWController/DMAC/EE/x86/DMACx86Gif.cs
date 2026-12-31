@@ -35,7 +35,7 @@ namespace PX86.PS2Emulator.HWController
         // The handler's frame while it runs (a bus error unwinds to it).
         private static readonly long* AbortCell = (long*)NativeMemory.AllocZeroed(8);
         // A wrapped or out-of-RAM payload is gathered here first (QWC is 16 bits).
-        private static readonly byte* GatherBuffer = (byte*)NativeMemory.AlignedAlloc(0x10000 * 16, 64);
+        internal static readonly byte* GatherBuffer = (byte*)NativeMemory.AlignedAlloc(0x10000 * 16, 64);
         // VU1 for the level-up before a transfer: [0] its RuntimeState (0: none yet),
         // [1] the sync to call, [2] nonzero: call it without the level test (VU1 on its own
         // thread, or the sync not resolved yet).
@@ -621,6 +621,7 @@ namespace PX86.PS2Emulator.HWController
             abort.Place(x);
             x.MovReg64Imm64(RAX, (long)AbortCell);
             x.Mov64(X64Reg.RSP, RAX, 0);
+            EmitGifCell(x, 12);                                       // SettlePath3Lent
             x.MovReg32Imm32(RCX, 2);
             x.MovReg64Imm64(RAX, CancelEntry);
             x.CallReg(RAX);

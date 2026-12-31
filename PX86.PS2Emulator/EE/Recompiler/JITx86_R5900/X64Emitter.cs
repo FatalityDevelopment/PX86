@@ -151,7 +151,7 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
-        public readonly NativeCodeBuffer Code = new NativeCodeBuffer(4 * 1024 * 1024);
+        public readonly NativeCodeBuffer Code = new NativeCodeBuffer(16 * 1024 * 1024);
         // Where the last chain COUNT retirement (ADD R15D, imm) starts and ends, and its
         // cycles: a delay slot emitted straight after its branch's retirement folds it in.
         public int LastRetireStart = -1, LastRetireEnd = -1, LastRetireCycles;
@@ -763,6 +763,17 @@ namespace PX86.PS2Emulator.EE
             ModRmDisp32(Low3(dst), baseReg, disp);
         }
 
+        // LEA dst, [index * 2 + disp]
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Lea32Index2(X64Reg dst, X64Reg index, int disp)
+        {
+            RexBaseIndex(false, dst, index, X64Reg.RAX, false);
+            U8(0x8D);
+            U8((byte)(0x04 | (Low3(dst) << 3)));
+            U8((byte)(0x40 | (Low3(index) << 3) | 5));
+            I32(disp);
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Lea64(X64Reg dst, X64Reg baseReg, int disp)
         {
@@ -1252,6 +1263,12 @@ namespace PX86.PS2Emulator.EE
                 return;
             }
 
+            if (dst == X64Reg.RAX)
+            {
+                U8(0x25);
+                I32(imm);
+                return;
+            }
             Rex(false, (X64Reg)4, dst);
             U8(0x81);
             U8((byte)(0xE0 | Low3(dst)));
@@ -2040,6 +2057,15 @@ namespace PX86.PS2Emulator.EE
             ModRmRegReg(Low3(dst), src);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void Movsx32FromReg16(X64Reg dst, X64Reg src)
+        {
+            Rex(false, dst, src);
+            U8(0x0F);
+            U8(0xBF);
+            ModRmRegReg(Low3(dst), src);
+        }
+
         // or dword [base + disp], src
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Sub32MemReg(X64Reg baseReg, int disp, X64Reg src)
@@ -2445,7 +2471,7 @@ namespace PX86.PS2Emulator.EE
         }
         // VPSLLVD dst, src, count (AVX2): a count of 32 or more gives zero.
         public void Vpsllvd(byte dst, byte src, byte count) => VexRRR(2, 1, 0x47, dst, src, count);
-        public void VmovdquLoad(byte dst, X64Reg b, int disp) => VexRRM(1, 2, 0x6F, dst, 0, b, disp);
+        public void VmovdquLoad(byte dst, X64Reg b, int disp) => MovdquLoad(dst, b, disp);
         // VPSRAD dst, src, imm8 (VEX.128.66.0F 72 /4 ib: the destination is VEX.vvvv).
         public void Vpsrad(byte dst, byte src, byte imm)
         {
@@ -2455,10 +2481,15 @@ namespace PX86.PS2Emulator.EE
             U8(imm);
         }
 
-        public void Vandps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x54, dst, src1, src2);
-        public void Vaddps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x58, dst, src1, src2);
-        public void Vmulps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x59, dst, src1, src2);
-        public void Vsubps(byte dst, byte src1, byte src2) => VexRRR(1, 0, 0x5C, dst, src1, src2);
+        // The two-operand form where it is the same operation: no longer, often a byte shorter.
+        private void ArithPs(byte op, byte dst, byte src1, byte src2)
+        {
+            if (dst == src1) XmmRegOp(0x00, op, dst, src2);
+            else VexRRR(1, 0, op, dst, src1, src2);
+        }
+        public void Vaddps(byte dst, byte src1, byte src2) => ArithPs(0x58, dst, src1, src2);
+        public void Vmulps(byte dst, byte src1, byte src2) => ArithPs(0x59, dst, src1, src2);
+        public void Vsubps(byte dst, byte src1, byte src2) => ArithPs(0x5C, dst, src1, src2);
         public void Vpcmpgtd(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0x66, dst, src1, src2);
         public void Vpxor(byte dst, byte src1, byte src2) => VexRRR(1, 1, 0xEF, dst, src1, src2);
         public void VpminsdMem(byte dst, byte src1, X64Reg b, int disp) => VexRRM(2, 1, 0x39, dst, src1, b, disp);
@@ -2542,7 +2573,7 @@ namespace PX86.PS2Emulator.EE
         {
             AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, shiftOff, c23Off, shiftXmm);
             Vblendvps(t1, b, a, t3);     // the smaller
-            Vandps(t1, t1, t2);
+            Vpand(t1, t1, t2);
             Vblendvps(t2, a, b, t3);     // the larger
             Vaddps(dst, t2, t1);
         }
@@ -2552,9 +2583,9 @@ namespace PX86.PS2Emulator.EE
             int eOff, int shiftOff, int c23Off, byte shiftXmm = 0xFF)
         {
             AlignMaskAvx(a, b, t1, t2, t3, constBase, eOff, shiftOff, c23Off, shiftXmm);
-            Vandps(t1, a, t2);
+            Vpand(t1, a, t2);
             Vblendvps(t1, a, t1, t3);
-            Vandps(t2, b, t2);
+            Vpand(t2, b, t2);
             Vblendvps(t2, t2, b, t3);
             Vsubps(dst, t1, t2);
         }
@@ -2580,6 +2611,14 @@ namespace PX86.PS2Emulator.EE
         {
             if (High(baseReg)) U8(0x41);
             U8(0x0F); U8(0x0D);
+            ModRmDisp32(1, baseReg, disp);
+        }
+
+        // PREFETCHT0 [base + disp]: the same for reading.
+        public void PrefetchT0(X64Reg baseReg, int disp)
+        {
+            if (High(baseReg)) U8(0x41);
+            U8(0x0F); U8(0x18);
             ModRmDisp32(1, baseReg, disp);
         }
 
@@ -2646,18 +2685,16 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void MovdquLoad(byte dstXmm, X64Reg baseReg, int disp)
         {
-            XmmMemOp(0xF3, 0x6F, dstXmm, baseReg, disp);
+            XmmMemOp(0x00, 0x10, dstXmm, baseReg, disp);
         }
 
-        // A register-to-register copy is the same 128 bits under any move; MOVAPS has no
-        // prefix byte, so it encodes one byte shorter than MOVDQU.
+        // The same 128 bits under any move: MOVUPS and MOVAPS have no prefix byte.
         public void MovdquReg(byte dstXmm, byte srcXmm) => XmmRegOp(0x00, 0x28, dstXmm, srcXmm);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void MovdquStore(X64Reg baseReg, int disp, byte srcXmm)
         {
-            // F3 0F 7F /r : store xmm in r/m128. reg field = src xmm.
-            XmmMemOp(0xF3, 0x7F, srcXmm, baseReg, disp);
+            XmmMemOp(0x00, 0x11, srcXmm, baseReg, disp);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2769,6 +2806,33 @@ namespace PX86.PS2Emulator.EE
             U8(lane);
         }
 
+        // The chosen lanes (bit 0 = x) of an XMM to [base + index + disp], the others untouched.
+        // No load: reading a qword just after one of its lanes was stored stalls the read.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public void StoreLanesBaseIndex(X64Reg baseReg, X64Reg index, int disp, byte srcXmm, int lanes)
+        {
+            if ((lanes & 3) == 3) StoreHalfOrLane(0, 0x13, 0, baseReg, index, disp, srcXmm);
+            else if ((lanes & 1) != 0) StoreHalfOrLane(0xF3, 0x11, 0, baseReg, index, disp, srcXmm);
+            else if ((lanes & 2) != 0) StoreHalfOrLane(0x66, 0x17, 1, baseReg, index, disp + 4, srcXmm);
+            if ((lanes & 12) == 12) StoreHalfOrLane(0, 0x17, 0, baseReg, index, disp + 8, srcXmm);
+            else if ((lanes & 4) != 0) StoreHalfOrLane(0x66, 0x17, 2, baseReg, index, disp + 8, srcXmm);
+            else if ((lanes & 8) != 0) StoreHalfOrLane(0x66, 0x17, 3, baseReg, index, disp + 12, srcXmm);
+        }
+
+        // MOVLPS, MOVHPS, MOVSS or (lane != 0) EXTRACTPS to memory. RSP as the index: none.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private void StoreHalfOrLane(byte prefix, byte opcode, byte lane, X64Reg baseReg, X64Reg index, int disp, byte srcXmm)
+        {
+            if (prefix != 0) U8(prefix);
+            RexBaseIndex(false, (X64Reg)(srcXmm & 15), index, baseReg, false);
+            U8(0x0F);
+            if (lane != 0) U8(0x3A);
+            U8(opcode);
+            if (index == X64Reg.RSP) ModRmDisp32((byte)(srcXmm & 7), baseReg, disp);
+            else ModRmBaseIndex((byte)(srcXmm & 7), baseReg, index, disp);
+            if (lane != 0) U8(lane);
+        }
+
         // insertps dst, src, imm (SSE4.1): imm[7:6] source lane, [5:4] destination lane,
         // [3:0] lanes of dst zeroed.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -2790,6 +2854,12 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void Blendps(byte dstXmm, byte srcXmm, byte imm)
         {
+            if (UseAvx && ((dstXmm | srcXmm) & 8) != 0)
+            {
+                VexRRR(3, 1, 0x0C, dstXmm, dstXmm, srcXmm);
+                U8(imm);
+                return;
+            }
             U8(0x66);
             byte rex = 0x40;
             if ((dstXmm & 8) != 0) rex |= 0x04;
@@ -3198,23 +3268,21 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public void MovdquLoadBaseIndex(byte dstXmm, X64Reg baseReg, X64Reg index)
+        public void MovdquLoadBaseIndex(byte dstXmm, X64Reg baseReg, X64Reg index, byte scale = 0)
         {
-            U8(0xF3);
             RexBaseIndex(false, (X64Reg)(dstXmm & 15), index, baseReg, false);
             U8(0x0F);
-            U8(0x6F);
-            ModRmBaseIndex((byte)(dstXmm & 7), baseReg, index, 0);
+            U8(0x10);
+            ModRmBaseIndex((byte)(dstXmm & 7), baseReg, index, 0, scale);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        public void MovdquStoreBaseIndex(X64Reg baseReg, X64Reg index, byte srcXmm)
+        public void MovdquStoreBaseIndex(X64Reg baseReg, X64Reg index, byte srcXmm, byte scale = 0)
         {
-            U8(0xF3);
             RexBaseIndex(false, (X64Reg)(srcXmm & 15), index, baseReg, false);
             U8(0x0F);
-            U8(0x7F);
-            ModRmBaseIndex((byte)(srcXmm & 7), baseReg, index, 0);
+            U8(0x11);
+            ModRmBaseIndex((byte)(srcXmm & 7), baseReg, index, 0, scale);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -3295,20 +3363,18 @@ namespace PX86.PS2Emulator.EE
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void MovdquLoadBaseIndexDisp(byte dstXmm, X64Reg baseReg, X64Reg index, int disp)
         {
-            U8(0xF3);
             RexBaseIndex(false, (X64Reg)(dstXmm & 15), index, baseReg, false);
             U8(0x0F);
-            U8(0x6F);
+            U8(0x10);
             ModRmBaseIndex((byte)(dstXmm & 7), baseReg, index, disp);
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         public void MovdquStoreBaseIndexDisp(X64Reg baseReg, X64Reg index, int disp, byte srcXmm)
         {
-            U8(0xF3);
             RexBaseIndex(false, (X64Reg)(srcXmm & 15), index, baseReg, false);
             U8(0x0F);
-            U8(0x7F);
+            U8(0x11);
             ModRmBaseIndex((byte)(srcXmm & 7), baseReg, index, disp);
         }
 

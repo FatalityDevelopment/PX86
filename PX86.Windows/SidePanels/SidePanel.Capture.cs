@@ -39,14 +39,6 @@ namespace PX86
             DeleteObject(pen);
         }
 
-        // System Settings > Gameplay > Screenshots; relative paths are under the application.
-        internal static string NewScreenshotPath(string console)
-        {
-            string folder = Settings.GetString("gameplay_screenshot_folder") ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(folder)) folder = "Screenshots";
-            return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, folder, console + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + ".png"));
-        }
-
         public bool CaptureScreenshot() => CaptureScreenshot(out _);
 
         internal bool CaptureScreenshot(out string savedPath)

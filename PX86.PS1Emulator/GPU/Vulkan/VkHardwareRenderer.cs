@@ -48,19 +48,19 @@ namespace PX86.PS1Emulator.GPU
         private VkDescriptorPool pool;
         private VkDescriptorSet set, alternateSet;
         private VkPipelineLayout pipelineLayout;
-        private VkPipeline pipeline, imageTransferPipeline;
+        private VkPipeline pipeline, batchPipeline, comparePipeline, imageTransferPipeline, boundPipeline;
         private int pendingScanoutWidth, pendingScanoutHeight;
         private ulong boundRecording;
         private const int MaxBatchDraws = 512;
+        // The draws of a submission, read by the card where they are written: first the corners of all, then the draws.
+        private const int DrawListDraws = MaxBatchDraws * VkGpuDevice.FramesInFlight;
+        private const int DrawListBytes = DrawListDraws * (sizeof(ulong) + 128);
+        private byte* drawList;
+        private int drawListUsed;
+        private ulong drawListRecording;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RasterPush { public Draw Command; public int Numerator, Denominator; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct Rect { public int Left, Top, Right, Bottom; }
-
-        [DllImport("user32.dll")]
-        private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
 
         private int InitializeGPU()
         {
@@ -69,8 +69,10 @@ namespace PX86.PS1Emulator.GPU
             vram = device.CreateBuffer(VramBytes, storage, VkMemoryPropertyFlags.DeviceLocal, out vramMemory, out _);
             transfer = device.CreateBuffer(VramBytes, storage, VkMemoryPropertyFlags.DeviceLocal, out transferMemory, out _);
             readback = device.CreateBuffer(VramBytes / 2, storage, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent, out readMemory, out readMapped);
-            drawBuffer = device.CreateBuffer((ulong)(MaxBatchDraws * sizeof(Draw)), storage,
-                VkMemoryPropertyFlags.DeviceLocal, out drawMemory, out _);
+            VkMemoryPropertyFlags written = VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent;
+            drawBuffer = device.CreateBuffer(DrawListBytes, storage,
+                device.HasMemoryType(written | VkMemoryPropertyFlags.DeviceLocal) ? written | VkMemoryPropertyFlags.DeviceLocal : written, out drawMemory, out void* drawMapped);
+            drawList = (byte*)drawMapped;
             frameDifference = device.CreateBuffer(sizeof(uint), storage, VkMemoryPropertyFlags.DeviceLocal,
                 out frameDifferenceMemory, out _);
             frameResult = device.CreateBuffer((ulong)(VkGpuDevice.FramesInFlight * sizeof(uint)), VkBufferUsageFlags.TransferDst,
@@ -120,6 +122,8 @@ namespace PX86.PS1Emulator.GPU
 
             imageTransferPipeline = CreateComputePipeline(VkShaders.ImageTransfer, "ps1_image_transfer");
             pipeline = CreateComputePipeline(VkShaders.Raster, "ps1_native_raster");
+            batchPipeline = CreateComputePipeline(VkShaders.RasterBatch, "ps1_raster_batch");
+            comparePipeline = CreateComputePipeline(VkShaders.Compare, "ps1_compare");
 
             device.BeginRecording();
             api.vkCmdFillBuffer(device.CurrentCommandBuffer, vram, 0, VramBytes, 0);
@@ -190,7 +194,7 @@ namespace PX86.PS1Emulator.GPU
             buffers[0] = new VkDescriptorBufferInfo { buffer = vram, range = VramBytes };
             buffers[1] = new VkDescriptorBufferInfo { buffer = transfer, range = VramBytes };
             buffers[2] = new VkDescriptorBufferInfo { buffer = readback, range = VramBytes / 2 };
-            buffers[3] = new VkDescriptorBufferInfo { buffer = drawBuffer, range = (ulong)(MaxBatchDraws * sizeof(Draw)) };
+            buffers[3] = new VkDescriptorBufferInfo { buffer = drawBuffer, range = DrawListBytes };
             buffers[4] = new VkDescriptorBufferInfo { buffer = scaledVram, range = Enhanced ? ScaledBytes : 4 };
             buffers[5] = new VkDescriptorBufferInfo { buffer = scaledTransfer, range = Enhanced ? ScaledBytes : 4 };
             buffers[6] = new VkDescriptorBufferInfo { buffer = frameDifference, range = sizeof(uint) };
@@ -218,12 +222,13 @@ namespace PX86.PS1Emulator.GPU
 
         }
 
-        private void BindRaster()
+        private void BindRaster(VkPipeline wanted)
         {
-            if (boundRecording == device.RecordingSerial) return;
+            if (boundRecording == device.RecordingSerial && boundPipeline == wanted) return;
             boundRecording = device.RecordingSerial;
+            boundPipeline = wanted;
             VkDescriptorSet descriptors = set;
-            device.Api.vkCmdBindPipeline(device.CurrentCommandBuffer, VkPipelineBindPoint.Compute, pipeline);
+            device.Api.vkCmdBindPipeline(device.CurrentCommandBuffer, VkPipelineBindPoint.Compute, wanted);
             device.Api.vkCmdBindDescriptorSets(device.CurrentCommandBuffer, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &descriptors, 0, null);
         }
 
@@ -241,8 +246,8 @@ namespace PX86.PS1Emulator.GPU
                 api.vkCmdPushConstants(cmd, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(RasterPush), &push);
                 api.vkCmdDispatch(cmd, (uint)(draw.Width + 7) / 8, (uint)(nativeRows + 7) / 8, 1);
             }
+            // The second pass writes none of what the first one reads or writes: they run side by side.
             if (!Enhanced) return;
-            device.GlobalMemoryBarrier();
             int width = draw.Width, height = draw.Height;
             if (draw.Kind is 0 or 1 or 9)
             {
@@ -282,7 +287,7 @@ namespace PX86.PS1Emulator.GPU
         private void SeedScaledVRAM()
         {
             if (!Enhanced) return;
-            BindRaster();
+            BindRaster(pipeline);
             DispatchRaster(new Draw { Kind = 11, Width = 1024, Height = 512 });
             device.GlobalMemoryBarrier();
         }
@@ -342,13 +347,25 @@ namespace PX86.PS1Emulator.GPU
         // primitives in original GP0 order. Texture feedback and transfers split batches.
         private void RecordDrawBatch(Job[] jobs, int first, int count)
         {
-            Draw* commands = stackalloc Draw[MaxBatchDraws];
+            device.BeginRecording();
+            if (drawListRecording != device.RecordingSerial)
+            {
+                drawListRecording = device.RecordingSerial;
+                drawListUsed = 0;
+            }
+            int start = device.GuestSlot * MaxBatchDraws + drawListUsed;
+            drawListUsed += count;
+            uint* corners = (uint*)drawList + start * 2;
+            Draw* commands = (Draw*)(drawList + DrawListDraws * sizeof(ulong)) + start;
             int left = 1024, top = 512, right = 0, bottom = 0;
 
             for (int i = 0; i < count; i++)
             {
                 Draw draw = jobs[first + i].Command;
                 commands[i] = draw;
+                corners[i * 2] = (uint)(draw.Left | draw.Top << 16);
+                corners[i * 2 + 1] = (uint)(draw.Left + draw.Width | draw.Top + draw.Height << 16) |
+                    ((draw.Flags & 4) != 0 || (draw.Mode & 4096) != 0 ? 0x80000000u : 0u);
                 left = Math.Min(left, draw.Left);
                 top = Math.Min(top, draw.Top);
                 right = Math.Max(right, draw.Left + draw.Width);
@@ -365,23 +382,13 @@ namespace PX86.PS1Emulator.GPU
                 Top = top,
                 Width = right - left,
                 Height = bottom - top,
-                Count = (uint)count
+                Count = (uint)count,
+                Start = (uint)start
             };
 
-            device.BeginRecording();
-            VkDeviceApi api = device.Api;
-            VkCommandBuffer cmd = device.CurrentCommandBuffer;
-            device.GlobalMemoryBarrier();
-            api.vkCmdUpdateBuffer(cmd, drawBuffer, 0, (ulong)(count * sizeof(Draw)), commands);
             device.GlobalMemoryBarrier();
 
-            if (boundRecording != device.RecordingSerial)
-            {
-                boundRecording = device.RecordingSerial;
-                VkDescriptorSet descriptors = set;
-                api.vkCmdBindPipeline(cmd, VkPipelineBindPoint.Compute, pipeline);
-                api.vkCmdBindDescriptorSets(cmd, VkPipelineBindPoint.Compute, pipelineLayout, 0, 1, &descriptors, 0, null);
-            }
+            BindRaster(batchPipeline);
 
             DispatchRaster(batch);
             Interlocked.Add(ref draws, count);
@@ -500,7 +507,7 @@ namespace PX86.PS1Emulator.GPU
             }
             else
             {
-                BindRaster();
+                BindRaster(pipeline);
                 DispatchRaster(draw);
             }
 
@@ -582,10 +589,9 @@ namespace PX86.PS1Emulator.GPU
                     System.Diagnostics.Stopwatch.GetTimestamp() - lastPresentationTicks < HostPresentInterval) ||
                 !device.PresentationSlotAvailable())
                 return;
-            if (!GetClientRect(host.WindowHandle, out Rect rect))
+            if (host.WindowHandle == IntPtr.Zero)
                 return;
-            int width = rect.Right - rect.Left;
-            int height = rect.Bottom - rect.Top;
+            (int width, int height) = host.GetClientSize();
             if (!device.AcquireSwapchainImage(width, height))
                 return;
             int nativeWidth = pendingScanoutWidth, nativeHeight = pendingScanoutHeight;
@@ -605,7 +611,7 @@ namespace PX86.PS1Emulator.GPU
             if (compare)
             {
                 device.GlobalMemoryBarrier();
-                BindRaster();
+                BindRaster(comparePipeline);
                 var push = new RasterPush { Command = new Draw { Kind = 13, Width = nativeWidth, Height = nativeHeight },
                     Numerator = scaleNumerator, Denominator = scaleDenominator };
                 api.vkCmdPushConstants(cmd, pipelineLayout, VkShaderStageFlags.Compute, 0, (uint)sizeof(RasterPush), &push);
@@ -706,6 +712,8 @@ namespace PX86.PS1Emulator.GPU
             VkDeviceApi api = device.Api;
             if (imageTransferPipeline != VkPipeline.Null) api.vkDestroyPipeline(imageTransferPipeline);
             if (pipeline != VkPipeline.Null) api.vkDestroyPipeline(pipeline);
+            if (batchPipeline != VkPipeline.Null) api.vkDestroyPipeline(batchPipeline);
+            if (comparePipeline != VkPipeline.Null) api.vkDestroyPipeline(comparePipeline);
             if (pipelineLayout != VkPipelineLayout.Null) api.vkDestroyPipelineLayout(pipelineLayout);
             if (pool != VkDescriptorPool.Null) api.vkDestroyDescriptorPool(pool);
             if (setLayout != VkDescriptorSetLayout.Null) api.vkDestroyDescriptorSetLayout(setLayout);
@@ -716,6 +724,7 @@ namespace PX86.PS1Emulator.GPU
             if (frameResultMemory != VkDeviceMemory.Null) api.vkFreeMemory(frameResultMemory);
             if (frameDifferenceMemory != VkDeviceMemory.Null) api.vkFreeMemory(frameDifferenceMemory);
             if (readMapped != null) api.vkUnmapMemory(readMemory);
+            if (drawList != null) api.vkUnmapMemory(drawMemory);
             if (readback != VkBuffer.Null) api.vkDestroyBuffer(readback);
             if (transfer != VkBuffer.Null) api.vkDestroyBuffer(transfer);
             if (drawBuffer != VkBuffer.Null) api.vkDestroyBuffer(drawBuffer);

@@ -7,7 +7,6 @@ namespace PX86.NDSEmulator.HWController
 {
     public sealed unsafe partial class PPUVulkan
     {
-        private readonly AutoResetEvent captureReady = new(false);
         private int captureLine = -1, captureResult;
         private readonly ushort[] capturePixels = new ushort[PPU.ScreenWidth * PPU.ScreenHeight];
         private bool captureWhole3D, rawCaptureValid, rawSourceKnown;
@@ -115,7 +114,8 @@ namespace PX86.NDSEmulator.HWController
             captureCount = count;
             Volatile.Write(ref captureLine, line);
             frameSignal.Set();
-            captureReady.WaitOne();
+            while (Volatile.Read(ref captureLine) >= 0 && renderRunning)
+                Thread.SpinWait(16);
             CaptureWaitTicks += Stopwatch.GetTimestamp() - start;
             return captureResult;
         }
@@ -128,9 +128,7 @@ namespace PX86.NDSEmulator.HWController
             if (submittedFrames != 0)
             {
                 ulong completed = submittedFrames;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                if (api.vkWaitSemaphores(&wait, ulong.MaxValue) != VkResult.Success) return CaptureFailure("wait for previous submission", line);
+                if (GraphicsWait.Semaphore(api, timeline, completed) != VkResult.Success) return CaptureFailure("wait for previous submission", line);
             }
             // Only the captured scanlines and the live geometry list are read by this
             // shader. Avoid uploading the other scanline snapshots.
@@ -173,9 +171,12 @@ namespace PX86.NDSEmulator.HWController
             api.vkCmdPipelineBarrier2(command, &dependency);
             if (api.vkEndCommandBuffer(command) != VkResult.Success) return CaptureFailure("end command buffer", line);
             var info = new VkCommandBufferSubmitInfo { commandBuffer = command };
-            var submit = new VkSubmitInfo2 { commandBufferInfoCount = 1, pCommandBufferInfos = &info };
+            ulong nextValue = submittedFrames + 1;
+            var signal = new VkSemaphoreSubmitInfo { semaphore = timeline, value = nextValue, stageMask = VkPipelineStageFlags2.AllCommands };
+            var submit = new VkSubmitInfo2 { commandBufferInfoCount = 1, pCommandBufferInfos = &info, signalSemaphoreInfoCount = 1, pSignalSemaphoreInfos = &signal };
             if (api.vkQueueSubmit2(queue, submit, VkFence.Null) != VkResult.Success) return CaptureFailure("submit", line);
-            if (api.vkQueueWaitIdle(queue) != VkResult.Success) return CaptureFailure("wait for capture", line);
+            submittedFrames = nextValue;
+            if (GraphicsWait.Semaphore(api, timeline, nextValue) != VkResult.Success) return CaptureFailure("wait for capture", line);
             uint* output = captureReadbackMapped;
             for (int x = first; x < end; x++) capturePixels[x] = (ushort)output[x];
             return 0;

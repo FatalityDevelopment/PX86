@@ -167,9 +167,24 @@ namespace PX86.PS2Emulator.GS
             if (*FrontPendingTag != 0)
                 FlushPendingTag();
             TransferWrites found = default;
-            FindTransferWrites(Volatile.Read(ref frontQueueIndex[8]), frontQueueIndex[0], ref found);
             for (int i = 0; i < at; i++)
                 found.Note((uint)words[i * 2 + 1], words[i * 2]);
+            if (!found.Blt || !found.Reg)
+            {
+                TransferWrites queued = default;
+                long head = Volatile.Read(ref frontQueueIndex[8]);
+                long recent = Math.Max(head, frontQueueIndex[FrontCellRecent]);
+                FindTransferWrites(recent, frontQueueIndex[0], ref queued);
+                if (recent > head && !((found.Blt || queued.Blt) && (found.Reg || queued.Reg)))
+                {
+                    TransferWrites older = default;
+                    FindTransferWrites(head, recent, ref older);
+                    if (!queued.Blt) { queued.Blt = older.Blt; queued.BltValue = older.BltValue; }
+                    if (!queued.Reg) { queued.Reg = older.Reg; queued.RegValue = older.RegValue; }
+                }
+                if (!found.Blt) { found.Blt = queued.Blt; found.BltValue = queued.BltValue; }
+                if (!found.Reg) { found.Reg = queued.Reg; found.RegValue = queued.RegValue; }
+            }
             ulong blt = found.Blt ? found.BltValue : bitbltbuf;
             ulong reg = found.Reg ? found.RegValue : trxreg;
 

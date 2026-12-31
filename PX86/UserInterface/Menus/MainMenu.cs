@@ -120,7 +120,7 @@ namespace PX86.Menus
         private bool importActive;
         private double importCompletedSeconds;
         private int importPercent;
-        private string importStage = string.Empty;
+        private string importStage = string.Empty, progressTitle = "IMPORTING GAMES";
         private int importedGameCount;
         private int importedArtworkCount;
         private int skippedGameCount;
@@ -215,6 +215,11 @@ namespace PX86.Menus
         private long playSessionTicks;
         private Task? statsSaving;
         private string pendingPlayPath = string.Empty;
+        // A game was asked for: the menu takes nothing else until it runs or could not start.
+        private volatile bool starting;
+        private int startingCompletions;
+        private bool Locked => starting || refreshingArtwork != null;
+        private static readonly UIRect StartingBounds = new(130, 192, 380, 76);
         private byte pendingPlayConsoleType;
         // Runtime-only disc selection. This is never written into Games.gdb.
         private readonly ConcurrentDictionary<Consoles, string> insertedDiscs = new();
@@ -228,12 +233,13 @@ namespace PX86.Menus
         private int discDialogHover;
         private string noticeTitle = string.Empty;
         private string noticeText = string.Empty;
+        private volatile Tuple<string, string>? requestedNotice;
         // Does what needed the missing file, with the one that was located.
         private Action<string>? missingFileFound;
 
         private (UIRect Bounds, string Caption, int Choice)[] DiscDialogButtons => discConfirmation switch
         {
-            DiscConfirmation.Notice => [(DiscNoBounds, "OK", 1)],
+            DiscConfirmation.Notice => [(DiscNoBounds, "OKAY", 1)],
             DiscConfirmation.MissingFile => [(new UIRect(224, 270, 83, 32), "Locate", 1), (new UIRect(332, 270, 83, 32), "Cancel", 3)],
             DiscConfirmation.AddPrograms => [(new UIRect(224, 350, 83, 32), "Add", 1), (new UIRect(332, 350, 83, 32), "Cancel", 3)],
             _ => [(DiscYesBounds, "Yes", 1), (DiscNoBounds, "No", 2), (DiscCancelBounds, "Cancel", 3)]
@@ -336,6 +342,7 @@ namespace PX86.Menus
 
         public override void OnHide()
         {
+            starting = false;
             searchFocused = false;
             searchSelectAll = false;
             draggingConsole = false;
@@ -426,10 +433,16 @@ namespace PX86.Menus
         public override void OnAnimationFrame(double elapsedSeconds, double deltaSeconds)
         {
             UpdateStreamButton();
+            if (starting && Volatile.Read(ref CrossThreadCMD.UICompletions) != startingCompletions && !CrossThreadCMD.UIHandling) starting = false;
             // It waits until nothing is being done here that leaving the page would undo.
             if (UpdateCheck.HasNews && NavigationLayer == 0 && !HasTextFocus && LibrarySettled && !discSequenceActive && importingGame == null &&
                 savingLibrary == null && !draggingConsole && !draggingGame && !draggingListScrollbar && !draggingDetailedScrollbar)
                 UpdateFound?.Invoke();
+            if (requestedNotice is { } requested)
+            {
+                requestedNotice = null;
+                ShowNotice(requested.Item1.ToUpperInvariant(), requested.Item2);
+            }
             if (CrossThreadCMD.ReadAck(out bool succeeded))
             {
                 if (pendingManualInsert.HasValue)
@@ -538,6 +551,9 @@ namespace PX86.Menus
                 }
                 if (updated == 0)
                     status = completed.IsCompletedSuccessfully ? "No artwork received from GameDB." : "GameDB artwork refresh failed.";
+                importCompletedSeconds = 1.5;
+                Volatile.Write(ref importPercent, 100);
+                Volatile.Write(ref importStage, updated > 0 ? $"Artwork refreshed: {updated}/{completed.Result.Count}." : status);
                 hoveredArtwork = -1;
                 UpdateButtons();
             }
@@ -740,6 +756,16 @@ namespace PX86.Menus
 
         public override void DrawOverlay(UIRenderContext canvas)
         {
+            if (starting)
+            {
+                if (GameConsole.IsInitialized(GameConsole.ActiveType)) return;
+                canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 125);
+                canvas.BlurBackdrop(StartingBounds);
+                canvas.Tint(StartingBounds, Background, 210);
+                canvas.DrawText("Initializing console, please wait...", StartingBounds, 16, true, MainText);
+                return;
+            }
+
             if (editingPatches)
             {
                 DrawPatchEditor(canvas);
@@ -758,7 +784,7 @@ namespace PX86.Menus
                 return;
             }
 
-            if (importActive || importCompletedSeconds > 0)
+            if (importActive || importCompletedSeconds > 0 || refreshingArtwork != null)
             {
                 DrawImportProgress(canvas);
                 return;
@@ -827,6 +853,9 @@ namespace PX86.Menus
                 canvas.DrawText(caption, bounds, 14, hovered, hovered ? MainText : SecondaryText);
             }
         }
+
+        // Shown with the next frame of the menu.
+        public void RequestNotice(string title, string text) => requestedNotice = Tuple.Create(title, text);
 
         private void ShowNotice(string title, string text)
         {
@@ -1009,7 +1038,7 @@ namespace PX86.Menus
             canvas.Tint(new UIRect(0, 0, 640, 448), 0x00000000, 115);
             canvas.Tint(dialog, Background, 236);
             canvas.DrawLine(92, 168, 548, 168, Accent);
-            canvas.DrawText("IMPORTING GAMES", new UIRect(116, 185, 310, 28), 19, true, MainText, true);
+            canvas.DrawText(progressTitle, new UIRect(116, 185, 310, 28), 19, true, MainText, true);
             canvas.DrawText(percent + "%", new UIRect(435, 185, 84, 28), 20, true, Accent);
             canvas.DrawText(stage, new UIRect(118, 222, 405, 23), 12, false, SecondaryText, true);
             canvas.Fill(track, Panel, 4);
@@ -1487,7 +1516,15 @@ namespace PX86.Menus
             }
             if (entries.Length == 0) return;
             refreshingArtworkConsole = consoles[selectedConsole].ConsoleType;
-            refreshingArtwork = GameDB.ResolveLibraryArtworkAsync(entries, refreshingArtworkConsole);
+            progressTitle = "REFRESHING BOX ART";
+            importCompletedSeconds = 0;
+            Volatile.Write(ref importPercent, 0);
+            Volatile.Write(ref importStage, "Connecting to GameDB...");
+            refreshingArtwork = GameDB.ResolveLibraryArtworkAsync(entries, refreshingArtworkConsole, (fraction, stage) =>
+            {
+                Volatile.Write(ref importPercent, (int)(fraction * 100));
+                Volatile.Write(ref importStage, stage);
+            });
             hoveredArtwork = -1;
             status = $"Checking GameDB for artwork ({entries.Length})...";
             UpdateButtons();
@@ -1922,6 +1959,7 @@ namespace PX86.Menus
 
         public override bool OnPointerDown(UIRenderContext canvas, int x, int y)
         {
+            if (Locked) return true;
             if (settingsTransition > 0 && settingsTransition < 1) return true;
             if (importingGame != null) return true;
 
@@ -2389,6 +2427,7 @@ namespace PX86.Menus
 
         public override bool OnMouseWheel(UIRenderContext canvas, int x, int y, int steps)
         {
+            if (Locked) return true;
             if (discConfirmation != DiscConfirmation.None)
             {
                 if (discConfirmation == DiscConfirmation.AddPrograms) ScrollPrograms(-steps * 3);
@@ -2425,13 +2464,14 @@ namespace PX86.Menus
             return false;
         }
 
-        public override bool CapturesHostKeyboard() => searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || editingGameSettings ||
+        public override bool CapturesHostKeyboard() => Locked || searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || editingGameSettings ||
             quickSlotsOpen || (settingsTransition > 0 && settingsTransition < 1);
 
-        public override bool OnHostKeyUp(int key) => searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || quickSlotsOpen;
+        public override bool OnHostKeyUp(int key) => Locked || searchFocused || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 || quickSlotsOpen;
 
         public override bool OnHostKeyDown(int key, bool controlDown)
         {
+            if (Locked) return true;
             if (discConfirmation != DiscConfirmation.None)
             {
                 if (key == 0x1B) CompleteDiscConfirmation(3);
@@ -2611,6 +2651,7 @@ namespace PX86.Menus
 
         public override bool OnHostCharacter(char character)
         {
+            if (Locked) return true;
             if (quickSlotsOpen || pendingDeleteIndex >= 0 || discConfirmation != DiscConfirmation.None) return true;
             if (settingsTransition > 0 && settingsTransition < 1) return true;
             if (!editingGameSettings)
@@ -2723,10 +2764,11 @@ namespace PX86.Menus
             }
         }
 
-        public override bool BlocksUnderlyingControls => discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0;
+        public override bool BlocksUnderlyingControls => Locked || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0;
 
         public override bool OnOverlayPointerDown(UIRenderContext canvas, int x, int y)
         {
+            if (Locked) return true;
             // This runs before regular UI buttons, which bypass OnPointerDown.
             if (!canvas.HitTest(SearchBounds, x, y))
                 searchFocused = searchSelectAll = false;
@@ -2984,6 +3026,7 @@ namespace PX86.Menus
             existingGameCount = 0;
             pickedGameCount = 0;
             importActive = true;
+            progressTitle = "IMPORTING GAMES";
             importCompletedSeconds = 0;
             Volatile.Write(ref importPercent, 0);
             Volatile.Write(ref importStage, stage);
@@ -3617,10 +3660,16 @@ namespace PX86.Menus
 
             // The UI owns the producer side of the host-core mailbox.
             // The emulator takes a stable snapshot and clears UI_MSG_READY after consumption.
+            int completions = Volatile.Read(ref CrossThreadCMD.UICompletions);
             if (!CrossThreadCMD.SendUI(command, filePath, gameTitle, (command == "quick_play") ? quickSlot : -1))
             {
                 status = "The previous command is still pending.";
                 return false;
+            }
+            if (command is not ("insert_game" or "eject_game"))
+            {
+                startingCompletions = completions;
+                starting = true;
             }
             SaveMenuSettings();
             // The host command table is currently stub-only. Launch confirmation

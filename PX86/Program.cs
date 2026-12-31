@@ -7,7 +7,7 @@ using PX86;
 using CdpLaunch = PX86.Grpc.CdpLaunch;
 using GrpcServer = PX86.Grpc.GrpcServer;
 
-internal static class Program
+internal static partial class Program
 {
     [STAThread]
     private static int Main(string[] args)
@@ -164,7 +164,7 @@ internal static class Program
             Interlocked.Exchange(ref exitRequested, 1);
             CrossThreadCMD.GameCMD = (int)CrossThreadCMD.CMD.Exit;
         };
-        Console.CancelKeyPress += cancel;
+        if (osMode == OSMode.Windows) Console.CancelKeyPress += cancel;
 
         try
         {
@@ -287,9 +287,11 @@ internal static class Program
                     }
                     UnifiedMemory.Commit();
                     bool initialized = GameConsole.IsInitialized(GameConsole.ActiveType);
-                    if (!GameConsole.EnsureInitialized(GameConsole.ActiveType))
+                    int ready = GameConsole.EnsureInitialized(GameConsole.ActiveType);
+                    if (ready != 0)
                     {
                         succeeded = false;
+                        if (ready == -3) ui?.ShowNotice(ConsoleLibrary.GetRegisteredName(GameConsole.ActiveType), GameConsole.NotCompatible + ".");
                         if (command is "insert_game" or "eject_game") CrossThreadCMD.Ack(false);
                         CrossThreadCMD.UIHandling = false;
                         Interlocked.Increment(ref CrossThreadCMD.UICompletions);
@@ -564,7 +566,7 @@ internal static class Program
         }
         finally
         {
-            Console.CancelKeyPress -= cancel;
+            if (osMode == OSMode.Windows) Console.CancelKeyPress -= cancel;
             GrpcServer.Stop();
             discord?.StopDiscordPresence();
             try
@@ -761,7 +763,7 @@ internal static class Program
             {
                 if (!typeof(IConsoleRegistration).IsAssignableFrom(type) || type.IsAbstract || type.IsInterface) continue;
                 if (Activator.CreateInstance(type) is IConsoleRegistration registration)
-                    registration.Register(graphics, ui);
+                    registration.Register(graphics, ui, osMode);
             }
         }
         catch (Exception ex)

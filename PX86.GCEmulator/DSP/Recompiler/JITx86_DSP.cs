@@ -162,19 +162,6 @@ namespace PX86.GCEmulator.DSP
             };
         }
 
-        private const uint CommitReserve = 0x3000;
-        private const uint Release = 0x8000;
-        private const uint PageReadWrite = 0x04;
-        private const uint PageExecuteRead = 0x20;
-        private const uint PageExecuteReadWrite = 0x40;
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern nint VirtualAlloc(nint address, nuint bytes, uint type, uint protect);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool VirtualProtect(nint address, nuint bytes, uint protect, out uint oldProtect);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool VirtualFree(nint address, nuint bytes, uint type);
         [DllImport("kernel32.dll", EntryPoint = "RtlAddFunctionTable")]
         private static extern byte RtlAddFunctionTable(nint functionTable, uint count, ulong baseAddress);
         [DllImport("kernel32.dll", EntryPoint = "RtlDeleteFunctionTable")]
@@ -195,7 +182,7 @@ namespace PX86.GCEmulator.DSP
         {
             if (needed <= arenaCommitted) return true;
             int bytes = (needed - arenaCommitted + ArenaCommitStep - 1) & ~(ArenaCommitStep - 1);
-            if (VirtualAlloc(arena + arenaCommitted, (nuint)bytes, 0x1000, PageExecuteReadWrite) == 0) return false; // MEM_COMMIT
+            if (!SystemMemory.Commit(arena + arenaCommitted, (nuint)bytes, executable: true)) return false;
             arenaCommitted += bytes;
             return true;
         }
@@ -216,7 +203,7 @@ namespace PX86.GCEmulator.DSP
             int unwindOffset = (bytes.Length + 3) & ~3;
             int functionOffset = unwindOffset + unwind.Length;
             int size = checked(functionOffset + 12);
-            nint address = VirtualAlloc(0, (nuint)size, CommitReserve, PageReadWrite);
+            nint address = SystemMemory.Allocate((nuint)size);
             if (address == 0) return 0;
             Marshal.Copy(bytes, 0, address, bytes.Length);
             Marshal.Copy(unwind, 0, address + unwindOffset, unwind.Length);
@@ -224,10 +211,10 @@ namespace PX86.GCEmulator.DSP
             function[0] = 0;
             function[1] = (uint)bytes.Length;
             function[2] = (uint)unwindOffset;
-            if (!VirtualProtect(address, (nuint)size, PageExecuteRead, out _) ||
+            if (!SystemMemory.MakeExecutable(address, (nuint)size) ||
                 RtlAddFunctionTable(address + functionOffset, 1, (ulong)(nuint)address) == 0)
             {
-                VirtualFree(address, 0, Release);
+                SystemMemory.Free(address);
                 return 0;
             }
             functionTable = address + functionOffset;
@@ -253,10 +240,10 @@ namespace PX86.GCEmulator.DSP
             if (chainEntry != 0)
             {
                 if (functionTable != 0) RtlDeleteFunctionTable(functionTable);
-                VirtualFree(chainEntry, 0, Release);
+                SystemMemory.Free(chainEntry);
                 chainEntry = functionTable = 0;
             }
-            if (arena != 0) VirtualFree(arena, 0, Release);
+            if (arena != 0) SystemMemory.Free(arena);
             arena = 0;
             arenaUsed = arenaBase = 0;
             ColdReadHandler = ColdWriteHandler = 0;
@@ -294,7 +281,7 @@ namespace PX86.GCEmulator.DSP
                 owner = null;
                 return false;
             }
-            arena = VirtualAlloc(0, (nuint)ArenaSize, 0x2000, 0x01); // MEM_RESERVE, PAGE_NOACCESS
+            arena = SystemMemory.Reserve(ArenaSize);
             arenaUsed = arenaCommitted = 0;
             arenaFull = false;
             if (arena == 0 || !CommitArena(1))

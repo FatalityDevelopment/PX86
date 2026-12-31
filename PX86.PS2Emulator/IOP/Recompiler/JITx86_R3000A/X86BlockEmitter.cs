@@ -112,12 +112,29 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // INTC level to the interrupt footer (mode 2, RDI the target), a spent budget to
             // the finish (RDX the elapsed COUNT), a stale or uncompiled successor to the
             // generic loop (GlobalIndex published).
-            private static void EmitLinkTail(X64Emitter x, long entryPtr, List<int> toFinish, List<int> toLoop)
+            private static void EmitLinkTail(X64Emitter x, long entryPtr, List<int> toFinish, List<int> toLoop, bool spins = false)
             {
                 x.MovReg32Reg32(X64Reg.RDX, X64Reg.R15);
                 x.Sub32(X64Reg.RDX, X64Reg.RSP, ChainCountStartRsp);
                 x.Cmp64(X64Reg.RDX, X64Reg.RSP, ChainCycleLimitRsp);
                 toFinish.Add(x.JgeRel32Placeholder());
+                if (spins)
+                {
+                    // A branch to itself, two cycles a turn: the turns that end before both the
+                    // budget and COUNT == Compare change nothing but COUNT.
+                    x.Mov64(X64Reg.RAX, X64Reg.RSP, ChainCycleLimitRsp);
+                    x.Sub64RegReg(X64Reg.RAX, X64Reg.RDX);
+                    x.Add64Imm(X64Reg.RAX, -1);
+                    x.Mov32(X64Reg.R9, X64Reg.R13, 11 * 4);
+                    x.Sub32RegReg(X64Reg.R9, X64Reg.R15);
+                    x.Sub32Imm(X64Reg.R9, 1);
+                    x.Cmp64RegReg(X64Reg.R9, X64Reg.RAX);
+                    int budgetFirst = x.JaeRel32Placeholder();
+                    x.MovReg64Reg64(X64Reg.RAX, X64Reg.R9);
+                    x.PatchRel32(budgetFirst, x.Position);
+                    x.And32Imm(X64Reg.RAX, -2);
+                    x.Add32RegReg(X64Reg.R15, X64Reg.RAX);
+                }
                 x.MovReg64Imm64(X64Reg.RDI, entryPtr);
                 x.CmpMem8Imm8(X64Reg.RDI, EntryCacheValid, 0);
                 toLoop.Add(x.JzRel32Placeholder());
@@ -165,7 +182,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             // The static-branch link: COUNT/Compare, publish, SetPolling (RDI the source),
             // the interrupt footer's no-interrupt way (wasPolling, the external INTC level not
             // asserted, Cause.IP2 cleared), then the static resume: budget, enter.
-            private static void EmitInPlaceStaticLink(X64Emitter x, X64RegPlan p, long entryPtr, int targetIndex)
+            private static void EmitInPlaceStaticLink(X64Emitter x, X64RegPlan p, long entryPtr, int targetIndex, bool spins = false)
             {
                 var toFinish = new List<int>(1);
                 var toLoop = new List<int>(2);
@@ -179,17 +196,14 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.MovMem8FromReg8(X64Reg.R14, RunStatePollingMode, X64Reg.RDX);
                 int pollingKnown = x.Position;
                 x.MovMem8FromReg8(X64Reg.R14, RunStateWasPolling, X64Reg.RDX);
-                x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcCtrl);
-                x.TestMem32Imm(X64Reg.RAX, 0, 1);
-                int noExternalCtrl = x.JzRel32Placeholder();
                 x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcStat);
                 x.Mov32(X64Reg.RDX, X64Reg.RAX, 0);
                 x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcMask);
                 x.And32(X64Reg.RDX, X64Reg.RAX, 0);
                 int external = x.JnzRel32Placeholder();
-                x.PatchRel32(noExternalCtrl, x.Position);
+                int noExternal = x.Position;
                 x.AndMem32Imm32(X64Reg.R13, 13 * 4, unchecked((int)~0x00000400u));
-                EmitLinkTail(x, entryPtr, toFinish, toLoop);
+                EmitLinkTail(x, entryPtr, toFinish, toLoop, spins);
 
                 // While an interrupt is being served the mode stays what it was.
                 x.PatchRel32(keepPolling, x.Position);
@@ -197,6 +211,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 x.PatchRel32(x.JmpRel32Placeholder(), pollingKnown);
 
                 x.PatchRel32(external, x.Position);
+                x.Mov64(X64Reg.RAX, X64Reg.RSI, CtxIntcCtrl);
+                x.TestMem32Imm(X64Reg.RAX, 0, 1);
+                x.PatchRel32(x.JzRel32Placeholder(), noExternal);
                 x.MovReg64Imm64(X64Reg.RDI, entryPtr);
                 x.MovMem32Imm32(X64Reg.RSP, ChainInterruptModeRsp, 2);
                 x.MovReg64Imm64(X64Reg.R9, (long)_iopChainFooterPtr);
@@ -257,7 +274,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             }
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-            public static void EmitTerminalBranchExitBlock(X64Emitter x, X64RegPlan p, int targetIndex)
+            public static void EmitTerminalBranchExitBlock(X64Emitter x, X64RegPlan p, int targetIndex, bool spins = false)
             {
                 int epilogue = x.Position;
                 x.PatchEpiloguePatches(epilogue);
@@ -275,7 +292,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                     // directly to the dedicated branch linker.  That linker preserves
                     // the existing polling + interrupt boundary before entering target.
                     long entryPtr = p.ICacheBasePtr + ((long)targetIndex * ICacheEntrySize);
-                    EmitInPlaceStaticLink(x, p, entryPtr, targetIndex);
+                    EmitInPlaceStaticLink(x, p, entryPtr, targetIndex, spins);
                     return;
                 }
 

@@ -20,7 +20,6 @@ namespace PX86.PS2Emulator.HWController.X86
         internal static long CopyToEeRoutine => (long)copyToEe;
         internal static long MoveRoutine => (long)move;
         internal static long InvalidateEeRangeRoutine => (long)invalidateEeRange;
-        private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ulong, nuint, ulong> fillSequence;
         private static readonly delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, void> zeroFill;
         private static readonly nint[] vifUnpackV1 = new nint[6];
         private static readonly nint[] vifUnpackV2 = new nint[6];
@@ -66,8 +65,6 @@ namespace PX86.PS2Emulator.HWController.X86
                 PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildMemoryCopyToEe(invalidate), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.Copy);
             move = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, nuint, nuint, void>)
                 PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildMemoryMove(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.Copy);
-            fillSequence = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ulong, nuint, ulong>)
-                PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildSequenceFill(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.SequenceFill);
             zeroFill = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, void>)
                 PX86.PS2Emulator.Debugger.MemoryWatches.Hook(NativeBuilder.BuildZeroFill(), PX86.PS2Emulator.Debugger.MemoryWatches.DmaRoutine.ZeroFill);
             // Index = width slot (32/16/8 => 0/1/2) + (zeroExtend ? 3 : 0).
@@ -504,35 +501,6 @@ namespace PX86.PS2Emulator.HWController.X86
                 offset = 0;
             }
         }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ulong FillSequence(ulong* destination, int elementOffset, ulong firstValue, int elementCount)
-        {
-            if (elementCount <= 0)
-                return firstValue;
-            return fillSequence((nuint)destination, (nuint)(elementOffset * sizeof(ulong)), firstValue, (nuint)elementCount);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ulong FillSequence(
-            ulong[] destination,
-            int elementOffset,
-            ulong firstValue,
-            int elementCount)
-        {
-            if (elementCount <= 0)
-                return firstValue;
-
-            fixed (ulong* destinationPtr = destination)
-            {
-                return fillSequence(
-                    (nuint)destinationPtr,
-                    (nuint)(elementOffset * sizeof(ulong)),
-                    firstValue,
-                    (nuint)elementCount);
-            }
-        }
-
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void VifUnpackV1V2(

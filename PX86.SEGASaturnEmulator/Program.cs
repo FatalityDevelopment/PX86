@@ -11,6 +11,7 @@ namespace PX86.SEGASaturnEmulator
     {
         private const string ConsoleName = PX86.Menus.ConsoleSettings.SEGASaturn.Console;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         internal string ErrorMessageString = string.Empty;
         public SidePanel SidePanel { get; private set; } = null!;
 
@@ -52,9 +53,10 @@ namespace PX86.SEGASaturnEmulator
         internal double RateFps, RateVbs;
         public PX86.Grpc.GrpcAdapter Grpc { get; }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             gs = graphics;
+            this.osMode = osMode;
             instance = this;
             Grpc = new Debugger.Grpc(this);
         }
@@ -113,7 +115,7 @@ namespace PX86.SEGASaturnEmulator
             renderer.SetGraphicsMode(Settings.GetString("graphics_mode", ConsoleName));
             renderer.SetOutputSize(Settings.GetString("output_size", ConsoleName));
             renderer.SetRenderSize(Settings.GetString("render_size", ConsoleName));
-            int result = ShaderBuild.Of("SATURN", 2, renderer.Init);
+            int result = ShaderBuild.Of("SATURN", 5, renderer.Init);
             if (result < 0)
             {
                 ErrorMessageString = renderer.ErrorContext;

@@ -249,7 +249,8 @@ namespace PX86.PS2Emulator
                         if (depth > 0)
                             gpuDepth[gpuTaken++] = depth;
                     }
-                    Thread.Sleep(1);
+                    long next = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 1000;
+                    while (System.Diagnostics.Stopwatch.GetTimestamp() < next) Thread.SpinWait(16);
                 }
             }
             NativeMemory.AlignedFree(context);

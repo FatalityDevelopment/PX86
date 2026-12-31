@@ -12,6 +12,7 @@ namespace PX86.XBOXEmulator
         private const string ConsoleName = PX86.Menus.ConsoleSettings.Xbox.Console;
         private const int HardwareUnavailable = -2;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         public SidePanel SidePanel { get; private set; } = null!;
         internal Processor cpu = null!;
         internal HWController.HWController hw = null!;
@@ -38,9 +39,10 @@ namespace PX86.XBOXEmulator
 
         public PX86.Grpc.GrpcAdapter Grpc { get; }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             gs = graphics;
+            this.osMode = osMode;
             Grpc = new Debugger.Grpc(this);
         }
 
@@ -57,6 +59,8 @@ namespace PX86.XBOXEmulator
 
         public string ReadError() => error;
         public string? MountedDiscPath => initialized ? mountedDiscPath : null;
+
+        public int CheckProcessor() => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64 && OperatingSystem.IsWindows() ? 0 : -3;
 
         public void Init()
         {
@@ -759,13 +763,7 @@ namespace PX86.XBOXEmulator
                         {
                             long waitTarget = target - Stopwatch.Frequency / 4000;
                             while (limitFPS && Turbo.Holds(waitTarget, second))
-                            {
-                                // Pacing waits are host time only. GPU barriers are
-                                // resolved inside the slice, so nothing is serviced here.
-                                // Sleep (high-resolution timer, short chunks) until about
-                                // 1 ms before the target; spin only the remainder.
-                                if (!PacingSleep(waitTarget - Stopwatch.GetTimestamp())) Thread.SpinWait(16);
-                            }
+                                Thread.SpinWait(16);
                         }
                     }
                 }
@@ -859,9 +857,9 @@ namespace PX86.XBOXEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.Xbox, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.Xbox, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.Xbox, PX86.Menus.ConsoleSettings.Xbox.Console, "Console-02.png",
                 new PX86.Menus.ConsoleSettings.Xbox(),
                 [

@@ -164,14 +164,8 @@ namespace PX86.PS2Emulator.GS
         // can rent and the worker can return: one renter, one returner, free-running counters.
         private ref int vkPrimBatchRent => ref front->BatchRent;
         private ref int vkPrimBatchReturn => ref front->BatchReturn;
-        // Set by the renter only while it is blocked on an empty pool, with the return count
-        // it waits for; the returner that reaches it signals the event, so an ordinary
-        // hand-off pays nothing for it.
-        private int vkPrimBatchRenterWaiting;
-        private int vkPrimBatchWaitTarget;
         // Batches a starved renter waits to have back before it runs again.
         private const int VkPrimBatchRefill = 32;
-        private readonly ManualResetEventSlim vkPrimBatchReturned = new ManualResetEventSlim(false);
         private VkPrimitiveBatch vkPendBatchRef;
         private VkPrimitiveBatch vkPendBatch
         {
@@ -205,11 +199,13 @@ namespace PX86.PS2Emulator.GS
 
             // No protected region: it would keep every live local spilled across the
             // whole primitive loop, on every batch.
+            [System.Runtime.CompilerServices.SkipLocalsInit]
             internal unsafe void Execute(Vulkan.VkHardwareRenderer renderer)
             {
                 ref VkPendingPrim items = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(Items);
                 // Pinned: the strip/fan continuation runs read it by address.
                 VkPendingPrim* itemsPtr = (VkPendingPrim*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref items);
+                renderer.SettleTextureFlush(Count);
                 renderer.PreparePrimitiveBatchExtent(Items, Count);
                 bool runs = renderer.ContinuationRunsPossible;
                 for (int i = 0; i < Count; i++)
@@ -294,11 +290,7 @@ namespace PX86.PS2Emulator.GS
             if (rent == Volatile.Read(ref vkPrimBatchReturn))
             {
                 // Every batch is in flight: the worker is the limiter and this thread is a
-                // whole pool ahead of it. Block -- no spinning -- until a refill's worth has
-                // come back. Waiting for each single batch (spin, then the event) woke this
-                // thread for every return, about every 15 us: it held a core spinning while
-                // the worker it waits on needed it, and the worker paid an event Set per
-                // batch. (Never SpinWait's Sleep(1) escalation either: a ~15.6 ms tick.)
+                // whole pool ahead of it. It goes on once a refill's worth has come back.
                 long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (vkRenderer != null && vkRenderer.IsGpuWorkerThread)
                 {
@@ -310,15 +302,8 @@ namespace PX86.PS2Emulator.GS
                 // The worker returns batches; it may be parked below its wake batch.
                 vkRenderer?.WakeGpuWorker();
                 int target = rent + VkPrimBatchRefill;
-                // Dekker pairing with ReturnVkPrimitiveBatch: publish the target and the
-                // waiter (full fence), then re-check the count. Either this sees the count
-                // reached, or the return that reaches it sees the waiter and sets the event.
-                vkPrimBatchReturned.Reset();
-                vkPrimBatchWaitTarget = target;
-                Interlocked.Exchange(ref vkPrimBatchRenterWaiting, 1);
                 while (Volatile.Read(ref vkPrimBatchReturn) - target < 0)
-                    vkPrimBatchReturned.Wait();
-                Volatile.Write(ref vkPrimBatchRenterWaiting, 0);
+                    Thread.SpinWait(16);
                 PrimBatchWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waitStart;
             }
         rentReady:
@@ -348,11 +333,7 @@ namespace PX86.PS2Emulator.GS
                 front->BatchFreeRing[batch.Index] = top;
             }
             while (Interlocked.CompareExchange(ref front->BatchFreeTop, batch.Index, top) != top);
-            // Full fence: the count is visible before the waiter flag is read (see
-            // RentVkPrimitiveBatch).
-            int returned = Interlocked.Increment(ref vkPrimBatchReturn);
-            if (Volatile.Read(ref vkPrimBatchRenterWaiting) != 0 && returned - Volatile.Read(ref vkPrimBatchWaitTarget) >= 0)
-                vkPrimBatchReturned.Set();
+            Interlocked.Increment(ref vkPrimBatchReturn);
         }
 
         // How far one present moves the GIF toward its vsync point. The guest's timing follows
@@ -788,7 +769,6 @@ namespace PX86.PS2Emulator.GS
                 }
                 state.Dispose();
                 vkPrimBatchPool = null;
-                vkPrimBatchReturned.Dispose();
             }
             finally
             {
@@ -2166,6 +2146,12 @@ namespace PX86.PS2Emulator.GS
                 return;
             }
 
+            WriteGifAdEach(words, payloadIndex, end);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private unsafe void WriteGifAdEach(ulong* words, int payloadIndex, int end)
+        {
             // The GIF has already removed SIGNAL/FINISH/LABEL barriers from this batch.
             // Count the whole run once and dispatch ordinary A+D state writes directly,
             // avoiding a managed method call, mask, trace branch, and counter update per qword.
@@ -2424,6 +2410,7 @@ namespace PX86.PS2Emulator.GS
             }
         }
 
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         public void WriteGifRegister(uint reg, ulong value)
         {
             if (QueueFront)
@@ -2867,6 +2854,7 @@ namespace PX86.PS2Emulator.GS
             vkLastBoundDepthFree = depthFree;
         }
 
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         private void VkApplyState(bool forceUntextured = false)
         {
             if (vkHasAppliedConfig && vkLastConfigWasUntextured == forceUntextured)
@@ -4096,7 +4084,6 @@ namespace PX86.PS2Emulator.GS
                 SyncFront();
             }
 
-            int end = payloadIndex + (qwordCount << 1);
             if ((uint)regCount > 16u || (uint)startRegIndex >= (uint)regCount)
                 throw new ArgumentOutOfRangeException(nameof(regCount));
 
@@ -4107,6 +4094,13 @@ namespace PX86.PS2Emulator.GS
                 WritePackedFront(words, payloadIndex, qwordCount, regs, regCount, startRegIndex);
                 return;
             }
+            WritePackedRegistersEach(words, payloadIndex, qwordCount, regs, regCount, startRegIndex);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private unsafe void WritePackedRegistersEach(ulong* words, int payloadIndex, int qwordCount, byte* regs, int regCount, int startRegIndex)
+        {
+            int end = payloadIndex + (qwordCount << 1);
 
             // A segment that starts part-way through a vertex -- which is most of them, since
             // XGKICK hands the GIF 32 qwords at a time and a vertex is 2 or 3 -- finishes that

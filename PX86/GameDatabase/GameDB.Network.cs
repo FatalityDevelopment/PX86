@@ -199,7 +199,7 @@ namespace PX86.GameDatabase
 
         // Refresh covers in an existing game library without reading or hashing ROMs.
         // Games.gdb keeps the user-visible title and path but not the header serial.
-        public static async Task<List<GameInfo>> ResolveLibraryArtworkAsync(GameLibrary.GameEntry[] entries, byte consoleType)
+        public static async Task<List<GameInfo>> ResolveLibraryArtworkAsync(GameLibrary.GameEntry[] entries, byte consoleType, Action<double, string>? progress = null)
         {
             string console = ConsoleName(consoleType);
             var unresolved = new List<GameInfo>();
@@ -222,7 +222,11 @@ namespace PX86.GameDatabase
             }
 
             for (int offset = 0; offset < unresolved.Count; offset += 500)
-                await ResolveGameBatchAsync(unresolved, offset, Math.Min(500, unresolved.Count - offset), CancellationToken.None).ConfigureAwait(false);
+            {
+                int first = offset;
+                await ResolveGameBatchAsync(unresolved, offset, Math.Min(500, unresolved.Count - offset), CancellationToken.None,
+                    progress == null ? null : (fraction, stage) => progress((first + Math.Min(500, unresolved.Count - first) * fraction) / unresolved.Count, stage)).ConfigureAwait(false);
+            }
 
             return unresolved;
         }

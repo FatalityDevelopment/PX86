@@ -30,7 +30,7 @@ namespace PX86.XBOXEmulator.GPU
             bool found = false;
             foreach (VkSurfaceFormatKHR format in formats)
             {
-                if (format.format != VkFormat.B8G8R8A8Unorm && format.format != VkFormat.Undefined)
+                if (format.format != VulkanSurface.Format && format.format != VkFormat.Undefined)
                     continue;
 
                 chosen = format;
@@ -47,9 +47,9 @@ namespace PX86.XBOXEmulator.GPU
             // VK_FORMAT_UNDEFINED means this surface permits the application
             // to select its preferred presentation format.
             if (chosen.format == VkFormat.Undefined)
-                chosen.format = VkFormat.B8G8R8A8Unorm;
+                chosen.format = VulkanSurface.Format;
 
-            if ((caps.supportedCompositeAlpha & VkCompositeAlphaFlagsKHR.Opaque) == 0)
+            if ((caps.supportedCompositeAlpha & VulkanSurface.Alpha) == 0)
             {
                 ErrorContext = "Xbox NV2A window surface does not support opaque presentation.";
                 return -2;
@@ -92,8 +92,8 @@ namespace PX86.XBOXEmulator.GPU
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain
@@ -286,7 +286,7 @@ namespace PX86.XBOXEmulator.GPU
 
             if (acquirePending)
             {
-                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                GraphicsWait.Fence(api, acquireFence);
                 acquirePending = false;
             }
 

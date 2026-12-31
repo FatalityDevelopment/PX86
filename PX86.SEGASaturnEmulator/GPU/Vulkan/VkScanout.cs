@@ -47,12 +47,21 @@ namespace PX86.SEGASaturnEmulator.GPU
             uint* constants = stackalloc uint[7];
             constants[0] = (uint)activeFrameWidth;
             constants[1] = (uint)activeFrameHeight;
-            constants[2] = 0;
+            constants[2] = Enhanced ? (uint)(LayerOffset / 4) : 0;
             constants[3] = (uint)scaleNumerator;
             constants[4] = (uint)scaleDenominator;
             constants[5] = (uint)ScanoutWidth;
             constants[6] = (uint)ScanoutHeight;
             api.vkCmdPushConstants(command, gpuPipelineLayout, VkShaderStageFlags.Compute, 0, 28, constants);
+            if (Enhanced)
+            {
+                // The backgrounds are the same for every output pixel of a native dot: once each.
+                api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, layerPipeline);
+                api.vkCmdDispatch(command, ((uint)activeFrameWidth + 15) / 16, ((uint)activeFrameHeight + 15) / 16, 1);
+                VDP1Barrier(command, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageWrite,
+                    VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderStorageRead);
+            }
+            api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, Enhanced ? composePipeline : gpuPipeline);
             api.vkCmdDispatch(command, ((uint)ScanoutWidth + 15) / 16, ((uint)ScanoutHeight + 15) / 16, 1);
         }
     }

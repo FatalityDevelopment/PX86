@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Vortice.Vulkan;
 
 namespace PX86.PS2Emulator.GS.Vulkan
@@ -17,6 +19,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
         // One region: a slot's writes are copied out before the next slot's begin.
         private byte* shadow;
         private ulong shadowFlushed; // region offset up to which the current slot is copied
+        private ulong heldFrom = ulong.MaxValue; // region offset the next copy stops at (HoldBack)
         private ulong regionOffset; // bump pointer within the current frame's region
         private int currentSlot = -1;
         private string name;
@@ -48,25 +51,56 @@ namespace PX86.PS2Emulator.GS.Vulkan
         {
             if (shadow == null || currentSlot < 0)
                 return;
-            if (shadowFlushed < regionOffset)
+            ulong end = Math.Min(regionOffset, heldFrom);
+            if (shadowFlushed < end)
             {
                 ulong at = (ulong)currentSlot * regionSize + shadowFlushed;
-                System.Buffer.MemoryCopy(shadow + shadowFlushed, mapped + at, regionOffset - shadowFlushed, regionOffset - shadowFlushed);
+                CopyToMapped(shadow + shadowFlushed, mapped + at, (long)(end - shadowFlushed));
             }
-            shadowFlushed = regionOffset;
+            shadowFlushed = end;
+            heldFrom = ulong.MaxValue;
         }
 
-        // After a submission that left a batch pending: what was written from bufferOffset on is
-        // copied again with the next one, since the batch may still be changed before it is
-        // drawn (the wave packer rewrites its indices). No submission so far reads it.
-        public void KeepUnsubmitted(ulong bufferOffset)
+        // Not Buffer.MemoryCopy: its string instructions write memory the graphics card reads
+        // a few bytes at a time.
+        private static void CopyToMapped(byte* from, byte* to, long bytes)
         {
-            if (shadow == null || currentSlot < 0)
+            if (bytes < 32)
+            {
+                for (; bytes >= 4; bytes -= 4, from += 4, to += 4) *(uint*)to = *(uint*)from;
+                for (; bytes > 0; bytes--) *to++ = *from++;
                 return;
-            ulong start = bufferOffset - (ulong)currentSlot * regionSize;
-            if (start < shadowFlushed)
-                shadowFlushed = start;
+            }
+            byte* last = from + bytes - 32;
+            byte* lastTo = to + bytes - 32;
+            for (; from + 96 < last; from += 128, to += 128)
+            {
+                if (Sse.IsSupported)
+                {
+                    Sse.Prefetch0(from + 1024);
+                    Sse.Prefetch0(from + 1088);
+                }
+                Vector256<byte> a = Vector256.Load(from), b = Vector256.Load(from + 32);
+                Vector256<byte> c = Vector256.Load(from + 64), d = Vector256.Load(from + 96);
+                a.Store(to);
+                b.Store(to + 32);
+                c.Store(to + 64);
+                d.Store(to + 96);
+            }
+            for (; from < last; from += 32, to += 32) Vector256.Load(from).Store(to);
+            Vector256.Load(last).Store(lastTo);
         }
+
+        // For the next submission alone: what was written from bufferOffset on is a batch still
+        // being collected. Nothing submitted reads it, and it may still be changed before it is
+        // drawn (the wave packer rewrites its indices): it is copied with the one that draws it.
+        public void HoldBack(ulong bufferOffset)
+        {
+            if (shadow != null && currentSlot >= 0)
+                heldFrom = bufferOffset - (ulong)currentSlot * regionSize;
+        }
+
+        public void ReleaseHeld() => heldFrom = ulong.MaxValue;
 
         // With the device idle and nothing left to submit: the copy holds nothing needed.
         internal void ReleaseShadowPages()

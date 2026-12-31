@@ -15,15 +15,16 @@ namespace PX86.PS2Emulator
     {
         internal struct Phase
         {
-            public double Latency;
-            public double MaxLatency;
-            public double TotalLatency;
+            public long MaxTicks;
+            public long TotalTicks;
             public double LastTotalLatency;
             public double MaxTotalLatency;
             public int CyclesRan;
             public int MinCyclesRan;
             public int MaxCyclesRan;
         }
+
+        internal const int TurnsPerSample = 5;
 
         // Set from the side panel; read by the loop at each slice.
         internal static volatile bool Enabled;
@@ -51,17 +52,14 @@ namespace PX86.PS2Emulator
         // cyclesRan < 0: a phase with no cycle count of its own.
         internal static void Update(ref Phase phase, long cyclesRan, long ticks)
         {
-            double ms = ticks * MsPerTick;
             if (cyclesRan > 0)
             {
                 phase.CyclesRan = (int)cyclesRan;
                 if (phase.CyclesRan > phase.MaxCyclesRan) phase.MaxCyclesRan = phase.CyclesRan;
                 if (phase.CyclesRan < phase.MinCyclesRan || phase.MinCyclesRan == 0) phase.MinCyclesRan = phase.CyclesRan;
             }
-            phase.Latency = ms;
-            if (ms > phase.MaxLatency) phase.MaxLatency = ms;
-            phase.TotalLatency += ms;
-            if (phase.TotalLatency > phase.MaxTotalLatency) phase.MaxTotalLatency = phase.TotalLatency;
+            if (ticks > phase.MaxTicks) phase.MaxTicks = ticks;
+            phase.TotalTicks += ticks * TurnsPerSample;
         }
 
         // Ends the phase that began at `start`; returns the next phase's start.
@@ -73,13 +71,14 @@ namespace PX86.PS2Emulator
         }
 
         private static string Row(string name, in Phase p, bool cycles) =>
-            $"{name,5} {p.LastTotalLatency,6:0.0} / {p.MaxLatency,6:0.0} / {p.MaxTotalLatency,6:0.0}" +
+            $"{name,5} {p.LastTotalLatency,6:0.0} / {p.MaxTicks * MsPerTick,6:0.0} / {Math.Max(p.MaxTotalLatency, p.TotalTicks * MsPerTick),6:0.0}" +
             (cycles ? $" | {p.CyclesRan,5} / {p.MinCyclesRan,5} < {p.MaxCyclesRan,5}" : "");
 
         private static void EndWindow(ref Phase p)
         {
-            p.LastTotalLatency = p.TotalLatency;
-            p.TotalLatency = 0;
+            p.LastTotalLatency = p.TotalTicks * MsPerTick;
+            p.MaxTotalLatency = Math.Max(p.MaxTotalLatency, p.LastTotalLatency);
+            p.TotalTicks = 0;
         }
 
         // Millions per second over the second that just ended; the counts start again.

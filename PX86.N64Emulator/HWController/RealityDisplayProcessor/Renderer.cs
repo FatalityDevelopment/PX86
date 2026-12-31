@@ -343,7 +343,7 @@ namespace PX86.N64Emulator.HWController
                 return 0;
             bool measureFence = SystemMetrics.Enabled;
             long fenceStart = measureFence ? FastClock.Now() : 0;
-            VkResult result = api.vkWaitForFences(lastFence, true, ulong.MaxValue);
+            VkResult result = GraphicsWait.Fence(api, lastFence);
             if (measureFence)
                 SystemMetrics.Update(ref SystemMetrics.RdpFence, -1, FastClock.Now() - fenceStart);
             if (result != VkResult.Success)
@@ -514,7 +514,7 @@ namespace PX86.N64Emulator.HWController
             {
                 bool measureSlot = SystemMetrics.Enabled;
                 long slotStart = measureSlot ? FastClock.Now() : 0;
-                result = api.vkWaitForFences(frameFence, true, ulong.MaxValue);
+                result = GraphicsWait.Fence(api, frameFence);
                 if (measureSlot)
                     SystemMetrics.Update(ref SystemMetrics.RdpSlot, -1, FastClock.Now() - slotStart);
                 if (result != VkResult.Success)

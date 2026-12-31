@@ -4,9 +4,9 @@ namespace PX86.NDSEmulator
 {
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.NDS, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.NDS, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.NDS, "Nintendo DS", "Console-12.png", new PX86.Menus.ConsoleSettings.NintendoDS(),
             [
                 new ConsoleMenuAction("Play (Fast Boot)", "fast_boot", 4),

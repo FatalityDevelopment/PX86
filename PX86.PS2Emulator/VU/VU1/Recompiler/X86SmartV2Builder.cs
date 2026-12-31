@@ -161,6 +161,40 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int k = 0; k < cachedVf.Count; k++)
                 if (((writtenVf >> cachedVf[k]) & 1) != 0)
                     x.MovdquStore(Reg.Vu, Vu.VF + cachedVf[k] * 16, (byte)_smartVfCache[cachedVf[k]]);
+            for (int r = 1; r < 16; r++)
+                if (_smartViHost[r] >= 0 && ((_smartViWritten >> r) & 1) != 0)
+                    x.MovMem16FromReg16(Reg.Vu, Vu.VI + r * 2, (X64Reg)_smartViHost[r]);
+        }
+
+        // The VI the pair writes, 0 for none.
+        private static int ViTarget(in VU1.VU_ICacheEntry p) => p.I_BIT ? 0 : p.LowerIndex switch
+        {
+            L.ASM_LOWER_IADD or L.ASM_LOWER_ISUB or L.ASM_LOWER_IAND or L.ASM_LOWER_IOR => p.L_ID,
+            L.ASM_LOWER_IADDI or L.ASM_LOWER_IADDIU or L.ASM_LOWER_ISUBIU or L.ASM_LOWER_MTIR or
+            L.ASM_LOWER_ILW or L.ASM_LOWER_ILWR or L.ASM_LOWER_SQI or L.ASM_LOWER_SQD or
+            L.ASM_LOWER_FMAND or L.ASM_LOWER_FMEQ or L.ASM_LOWER_FMOR or
+            L.ASM_LOWER_FSAND or L.ASM_LOWER_FSEQ or L.ASM_LOWER_FSOR or L.ASM_LOWER_FCGET or
+            L.ASM_LOWER_BAL or L.ASM_LOWER_JALR or L.ASM_LOWER_XTOP or L.ASM_LOWER_XITOP => p.L_IT,
+            L.ASM_LOWER_LQI or L.ASM_LOWER_LQD => p.L_IS,
+            L.ASM_LOWER_FCAND or L.ASM_LOWER_FCEQ or L.ASM_LOWER_FCOR => 1,
+            _ => 0,
+        };
+
+        // The kept VIs some pair of the program writes.
+        private static uint _smartViWritten;
+
+        private static void EmitLoadKeptVi(X64Emitter x)
+        {
+            for (int r = 1; r < 16; r++)
+                if (_smartViHost[r] >= 0)
+                    x.Movsx32FromMem16((X64Reg)_smartViHost[r], Reg.Vu, Vu.VI + r * 2);
+        }
+
+        private static void EmitSetVfWindow(X64Emitter x)
+        {
+            if (_smartVfWindow < 0)
+                return;
+            x.Lea64(Reg.Cycles, Reg.Vu, Vu.VF + _smartVfWindow * 16 + VfWindowMiddle);
         }
 
         // The program ends, Position set: R13 = now and the cached registers in their slots.
@@ -188,7 +222,6 @@ namespace PX86.PS2Emulator.VU.VU1
             int empty = x.JzRel32Placeholder();
             x.MovMem32(Reg.Vu, Vu.TPC, RAX);
             x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
-            EmitSmartNow(x);                                // R13 = now, as on every way into an entry
             x.JmpReg(R11);
             x.PatchRel32(empty, x.Position);
             EmitJumpToRoutine(x, SmartToDispatchSlot);
@@ -1226,11 +1259,9 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (!cp.I_BIT)
                     writtenVf |= 1u << LowerTarget(in cp);
             }
-            // ---- one hot VI in RDI ------------------------------------------------
-            // SmartVU never dereferences Reg.Cache/RDI. Keep the most frequently READ VI
-            // there for this program. This is intentionally write-through: a write still
-            // updates architectural VI memory and also refreshes RDI when it is the cached
-            // register, so no materialization protocol is added.
+            // the hot VIs in RDI, R14 and R15
+            // Kept as the cached VFs are: loaded where the program is entered, stored where
+            // it is left.
             int[] viScore = ReuseSmartScratch(ref arrayScratch.Ints, 3, 16);
             void ScoreVi(int reg, int weight)
             {
@@ -1271,10 +1302,27 @@ namespace PX86.PS2Emulator.VU.VU1
                 else if (op is >= L.ASM_LOWER_FMAND and <= L.ASM_LOWER_FMOR)
                     ScoreVi(cp.L_IS, w);
             }
-            _smartViCache = -1;
-            for (int r = 1; r < 16; r++)
-                if (viScore[r] != 0 && (_smartViCache < 0 || viScore[r] > viScore[_smartViCache]))
-                    _smartViCache = r;
+            _smartViWritten = 0;
+            for (int i = 0; i < PairCount; i++)
+            {
+                if (!inProgram[i])
+                    continue;
+                int target = ViTarget(in d[i]);
+                ScoreVi(target, pairHotWeight[i]);
+                _smartViWritten |= 1u << target;
+            }
+            Array.Fill(_smartViHost, -1);
+            int keptVi = 0;
+            for (; keptVi < SmartViHosts.Length; keptVi++)
+            {
+                int best = 0;
+                for (int r = 1; r < 16; r++)
+                    if (_smartViHost[r] < 0 && viScore[r] > (best == 0 ? 1 : viScore[best]))
+                        best = r;
+                if (best == 0)
+                    break;
+                _smartViHost[best] = (int)SmartViHosts[keptVi];
+            }
 
             for (int r = 0; r < 32; r++)
                 _smartVfCache[r] = -1;
@@ -1292,18 +1340,41 @@ namespace PX86.PS2Emulator.VU.VU1
                 cachedVf.Add(best);
             }
 
+            // The sixteen registers with the most uses left in memory, of those RBX needs a
+            // long displacement for.
+            _smartVfWindow = -1;
+            int reach = (-128 - Vu.VF) / 16, windowScore = 0;
+            for (int first = 0; first + 16 <= reach; first++)
+            {
+                int score = 0;
+                for (int r = first; r < first + 16; r++)
+                    if (_smartVfCache[r] < 0)
+                        score += vfUses[r];
+                if (score > windowScore)
+                {
+                    windowScore = score;
+                    _smartVfWindow = first;
+                }
+            }
+
             // The cached registers' home slots, in XMM order, for every flush. Unused
             // registers flush into a dummy. Allocated once per compiled program, in the
             // smartV2 range, so it goes when the program's code does.
             long cacheMapAddress = 0;
-            if (cachedVf.Count != 0)
+            if (cachedVf.Count != 0 || keptVi != 0 || _smartVfWindow >= 0)
             {
-                ulong* cacheMap = (ulong*)SmartV2Arena.Take(SmartCacheXmmCount * 8);
-                for (int k = 0; k < SmartCacheXmmCount; k++)
+                ulong* cacheMap = (ulong*)SmartV2Arena.Take((SmartCacheMapWindow + 1) * 8);
+                cacheMap[SmartCacheMapWindow] = (ulong)((byte*)_vu.v1registers + Vu.Base + Vu.VF +
+                    _smartVfWindow * 16 + VfWindowMiddle);
+                for (int k = 0; k < SmartCacheXmmCount + SmartViHosts.Length; k++)
                     cacheMap[k] = (ulong)&_vu.runState->SmartCacheDummy;
                 for (int k = 0; k < cachedVf.Count; k++)
                     cacheMap[_smartVfCache[cachedVf[k]] - SmartCacheFirstXmm] =
-                        (ulong)((byte*)_vu.v1registers + Vu.VF + cachedVf[k] * 16);
+                        (ulong)((byte*)_vu.v1registers + Vu.Base + Vu.VF + cachedVf[k] * 16);
+                for (int r = 1; r < 16; r++)
+                    if (_smartViHost[r] >= 0)
+                        cacheMap[SmartCacheXmmCount + Array.IndexOf(SmartViHosts, (X64Reg)_smartViHost[r])] =
+                            (ulong)((byte*)_vu.v1registers + Vu.Base + Vu.VI + r * 2);
                 cacheMapAddress = (long)cacheMap;
             }
 
@@ -1611,18 +1682,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             continue;
                         int kop = pk.LowerIndex;
                         // Every VI a lower op can write (the full VU list).
-                        int written = kop switch
-                        {
-                            L.ASM_LOWER_IADD or L.ASM_LOWER_ISUB or L.ASM_LOWER_IAND or L.ASM_LOWER_IOR => pk.L_ID,
-                            L.ASM_LOWER_IADDI or L.ASM_LOWER_IADDIU or L.ASM_LOWER_ISUBIU or L.ASM_LOWER_MTIR or
-                            L.ASM_LOWER_ILW or L.ASM_LOWER_ILWR or L.ASM_LOWER_SQI or L.ASM_LOWER_SQD or
-                            L.ASM_LOWER_FMAND or L.ASM_LOWER_FMEQ or L.ASM_LOWER_FMOR or
-                            L.ASM_LOWER_FSAND or L.ASM_LOWER_FSEQ or L.ASM_LOWER_FSOR or L.ASM_LOWER_FCGET or
-                            L.ASM_LOWER_BAL or L.ASM_LOWER_JALR or L.ASM_LOWER_XTOP or L.ASM_LOWER_XITOP => pk.L_IT,
-                            L.ASM_LOWER_LQI or L.ASM_LOWER_LQD => pk.L_IS,
-                            L.ASM_LOWER_FCAND or L.ASM_LOWER_FCEQ or L.ASM_LOWER_FCOR => 1,
-                            _ => 0,
-                        };
+                        int written = ViTarget(in pk);
                         if (written != reg)
                             continue;
                         if (pk.L_IS == 0 && kop is L.ASM_LOWER_IADDIU or L.ASM_LOWER_IADDI or L.ASM_LOWER_ISUBIU)
@@ -1698,45 +1758,135 @@ namespace PX86.PS2Emulator.VU.VU1
                         !d[i].E_BIT && !d[i].T_BIT && !d[i].D_BIT;
                 }
             }
-            // The most cycles a divide can still have to run when each pair issues, over every way
-            // into it: a pair takes at least one cycle. Anything entered from outside the image
-            // can find one just started, and so can everything when a branch sits in a delay pair.
-            int[] qLeft = new int[PairCount];
+            // The most cycles a divide (Q) or an elementary function (P) can still have to run when
+            // each pair issues, over every way the compiled copies come to it: a pair takes at least
+            // one cycle. Everything else comes in through the pair's gate, which tests for it
+            // (qNeed, pNeed) and otherwise runs the live copy, where nothing is assumed.
+            const int QLongest = 13, PLongest = 54;
+            int[] qLeft = ReuseSmartScratch(ref arrayScratch.Ints, 32, PairCount);
+            int[] pLeft = ReuseSmartScratch(ref arrayScratch.Ints, 50, PairCount);
+            // Pairs from each to the nearest read that takes the result as done.
+            int[] qNeed = ReuseSmartScratch(ref arrayScratch.Ints, 33, PairCount);
+            int[] pNeed = ReuseSmartScratch(ref arrayScratch.Ints, 51, PairCount);
+            // Pairs every way into which published the last divide, and those that rely on it.
+            bool[] qDone = ReuseSmartScratch(ref arrayScratch.Bools, 20, PairCount);
+            bool[] qDoneNeed = ReuseSmartScratch(ref arrayScratch.Bools, 21, PairCount);
+            int LandsAt(int i) => i > 0 && inProgram[i - 1] && isBranch[i - 1] && staticTarget[i - 1] is >= 0 and int t &&
+                inProgram[t] ? t : -1;
+            // A Q/P pair with nothing left to wait for in the compiled copies: what it would wait
+            // for is done on every way in, and so is what its own result starts the clock over.
+            bool Settled(int i)
             {
-                const int Longest = 13;
-                bool parked = inProgram[PairCount - 1];
-                for (int i = 0; i < PairCount; i++)
+                if (d[i].I_BIT) return false;
+                int op = d[i].LowerIndex;
+                return op == L.ASM_LOWER_WAITQ ? qDone[i] : op == L.ASM_LOWER_WAITP ? pLeft[i] == 0 :
+                    (LowerWritesQ(op) || LowerWritesP(op)) && qDone[i] && pLeft[i] == 0;
+            }
+            // ... or with both results run out and at most a Q left to publish.
+            bool Due(int i)
+            {
+                if (d[i].I_BIT || Settled(i) || qLeft[i] != 0 || pLeft[i] != 0) return false;
+                int op = d[i].LowerIndex;
+                return op == L.ASM_LOWER_WAITQ || LowerWritesQ(op) || LowerWritesP(op);
+            }
+            int FallsTo(int i) => i + 1 < PairCount && inProgram[i + 1] ? i + 1 : -1;
+            {
+                void Longest(int[] leftAt, bool q)
                 {
-                    if (inProgram[i] && (root[i] || i == 0 || !inProgram[i - 1]))
-                        qLeft[i] = Longest;
-                    parked |= inProgram[i] && isBranch[i] && i > 0 && inProgram[i - 1] && isBranch[i - 1];
+                    for (bool changed = true; changed;)
+                    {
+                        changed = false;
+                        for (int i = 0; i < PairCount; i++)
+                        {
+                            if (!inProgram[i])
+                                continue;
+                            int op = d[i].I_BIT ? -1 : d[i].LowerIndex;
+                            int left = Math.Max(0, leftAt[i] - 1);
+                            if (q && LowerWritesQ(op))
+                                left = op is L.ASM_LOWER_DIV or L.ASM_LOWER_SQRT ? 6 : QLongest - 1;
+                            else if (!q && LowerWritesP(op))
+                                left = (op is L.ASM_LOWER_ESADD or L.ASM_LOWER_ERSADD or L.ASM_LOWER_ELENG or
+                                    L.ASM_LOWER_ERLENG or L.ASM_LOWER_ESUM or L.ASM_LOWER_ERCPR or
+                                    L.ASM_LOWER_ESQRT or L.ASM_LOWER_ERSQRT ? ShortEfuLatency(op) : PLongest) - 1;
+                            for (int e = 0; e < 2; e++)
+                            {
+                                int to = e == 0 ? FallsTo(i) : LandsAt(i);
+                                if (to >= 0 && left > leftAt[to])
+                                {
+                                    leftAt[to] = left;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                 }
-                for (bool changed = !parked; changed;)
+                Longest(qLeft, true);
+                Longest(pLeft, false);
+
+                for (int i = 0; i < PairCount; i++)
+                    if (inProgram[i])
+                    {
+                        if (FallsTo(i) is >= 0 and int f) qDone[f] = true;
+                        if (LandsAt(i) is >= 0 and int t) qDone[t] = true;
+                    }
+                for (bool changed = true; changed;)
                 {
                     changed = false;
-                    for (int i = 0; i < PairCount - 1; i++)
+                    for (int i = 0; i < PairCount; i++)
                     {
                         if (!inProgram[i])
                             continue;
                         int op = d[i].I_BIT ? -1 : d[i].LowerIndex;
-                        int left = LowerWritesQ(op)
-                            ? op is L.ASM_LOWER_DIV or L.ASM_LOWER_SQRT ? 6 : Longest - 1
-                            : System.Math.Max(0, qLeft[i] - 1);
-                        if (left > qLeft[i + 1] && inProgram[i + 1])
+                        if (!LowerWritesQ(op) &&
+                            (qDone[i] || op == L.ASM_LOWER_WAITQ || qLeft[i] == 0 && UpperReadsQ(d[i].UpperIndex)))
+                            continue;
+                        for (int e = 0; e < 2; e++)
                         {
-                            qLeft[i + 1] = left;
-                            changed = true;
+                            int to = e == 0 ? FallsTo(i) : LandsAt(i);
+                            if (to >= 0 && qDone[to])
+                            {
+                                qDone[to] = false;
+                                changed = true;
+                            }
                         }
-                        int target = i > 0 && inProgram[i - 1] && isBranch[i - 1] ? staticTarget[i - 1] : -1;
-                        if (target >= 0 && left > qLeft[target])
+                    }
+                }
+
+                System.Array.Fill(qNeed, QLongest);
+                System.Array.Fill(pNeed, PLongest);
+                for (bool changed = true; changed;)
+                {
+                    changed = false;
+                    for (int i = PairCount - 1; i >= 0; i--)
+                    {
+                        if (!inProgram[i])
+                            continue;
+                        int op = d[i].I_BIT ? -1 : d[i].LowerIndex;
+                        bool readsQ = qLeft[i] == 0 && UpperReadsQ(d[i].UpperIndex);
+                        bool stopsQ = LowerWritesQ(op) || op == L.ASM_LOWER_WAITQ;
+                        bool due = Due(i);
+                        int needQ = readsQ || due ? 0 : QLongest;
+                        bool settled = Settled(i);
+                        bool needDone = (readsQ || settled && op != L.ASM_LOWER_WAITP) && qDone[i];
+                        int needP = due || pLeft[i] == 0 && (op == L.ASM_LOWER_MFP || settled && op != L.ASM_LOWER_WAITQ) ? 0 : PLongest;
+                        for (int e = 0; e < 2; e++)
                         {
-                            qLeft[target] = left;
+                            int to = e == 0 ? FallsTo(i) : LandsAt(i);
+                            if (to < 0)
+                                continue;
+                            if (!stopsQ) needQ = Math.Min(needQ, qNeed[to] + 1);
+                            if (!stopsQ && (!readsQ || qDone[i])) needDone |= qDoneNeed[to];
+                            if (!LowerWritesP(op) && op != L.ASM_LOWER_WAITP) needP = Math.Min(needP, pNeed[to] + 1);
+                        }
+                        if (needQ < qNeed[i] || needP < pNeed[i] || needDone && !qDoneNeed[i])
+                        {
+                            qNeed[i] = needQ;
+                            pNeed[i] = needP;
+                            qDoneNeed[i] = needDone;
                             changed = true;
                         }
                     }
                 }
-                if (parked)
-                    System.Array.Fill(qLeft, Longest);
             }
             {
                 bool[] ringReader = ReuseSmartScratch(ref arrayScratch.Bools, 11, PairCount);
@@ -2249,6 +2399,13 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (altDepth[a] < SmartV2AltDepth)
                     AltEdges(PairCount + a, altPair[a], altDepth[a] + 1);
 
+            // Stores of a fast block with known distances between them are tested against the transfer
+            // in flight together, at the first (EmitXgkickRunCheck); the careful copies test each.
+            bool[] storeInRun = ReuseSmartScratch(ref arrayScratch.Bools, 19, PairCount);
+            int[] storeRunEnd = ReuseSmartScratch(ref arrayScratch.Ints, 52, PairCount);     // of the pair starting one
+            int[] storeRunOf = ReuseSmartScratch(ref arrayScratch.Ints, 53, PairCount);      // -1 = in none
+            var runInside = new List<int>(8);
+            var insidePatch = new List<(int At, int Pair)>();
             // budget blocks (fast copy)
             // The fast copy charges the budget once per block: `add r10, -cost; jle` at the
             // block's first pair, before any of it issues. Past that test R10 stays above zero
@@ -2281,6 +2438,8 @@ namespace PX86.PS2Emulator.VU.VU1
                     if (!supported[k] || d[k].T_BIT || d[k].D_BIT)
                         return true;
                     if (d[k].I_BIT)
+                        return false;
+                    if (fWait[k] == 0 && (Settled(k) || Due(k)))
                         return false;
                     int o = d[k].LowerIndex;
                     return LowerWritesQ(o) || o == L.ASM_LOWER_WAITQ || LowerWritesP(o) || o == L.ASM_LOWER_WAITP ||
@@ -2322,6 +2481,41 @@ namespace PX86.PS2Emulator.VU.VU1
                 }
             }
 
+            void StoreRunCheck(int from, int end)
+            {
+                Span<int> stores = stackalloc int[32];
+                int count = XgkickStoreAddresses(d, from, end, stores, out int last);
+                if (count != 0)
+                    EmitXgkickRunCheck(x, stores[..count],
+                        blockPrefix[last] - blockCost[blockOf[from]] + fStall[last], runInside);
+            }
+
+            System.Array.Fill(storeRunOf, -1);
+            if (XgkickExtentEntry != 0)
+            {
+                Span<int> stores = stackalloc int[32];
+                for (int i = 0; i < PairCount; i++)
+                {
+                    if (!blocked[i] || !IsXgkickCheckedStore(in d[i]))
+                        continue;
+                    int blockEnd = i;
+                    while (blockEnd + 1 < PairCount && blocked[blockEnd + 1] && blockOf[blockEnd + 1] == blockOf[i])
+                        blockEnd++;
+                    int count = XgkickStoreAddresses(d, i, blockEnd, stores, out int last);
+                    if (count > 1)
+                    {
+                        storeRunEnd[i] = last;
+                        for (int k = i; k <= last; k++)
+                        {
+                            storeRunOf[k] = i;
+                            storeInRun[k] = IsXgkickCheckedStore(in d[k]);
+                        }
+                    }
+                    i = last;
+                }
+            }
+
+            var liveOnly = new List<int>(2);           // a gate's ways into its live copy
             for (int mode = 0; mode < 3; mode++)
             for (int iter = 0; iter < (mode == 2 ? altCount : PairCount); iter++)
             {
@@ -2335,11 +2529,48 @@ namespace PX86.PS2Emulator.VU.VU1
                 int fc = alt ? PairCount + iter : i;                 // the copy's pipe arrays
                 int v = alt ? 2 * PairCount + iter : mode * PairCount + i;
                 VU1.VU_ICacheEntry p = d[i];
+                liveOnly.Clear();
                 if (live)
                 {
                     // The gate: the run-time pipe is the one the fast copy was compiled
                     // under, so carry on in fast code.
                     codePos[PairCount + i] = x.Position;
+                    if (qDoneNeed[i])
+                    {
+                        // A result still parked but due is published here: nothing in the live copy
+                        // has to, and every later gate would refuse the program for it.
+                        x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+                        int parked = x.JnzRel32Placeholder(), published = x.Position, liveAt = 2 * PairCount + i;
+                        x.AddColdPath(parked, c =>
+                        {
+                            c.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                            c.Sub64RegReg(RAX, R10);
+                            c.Sub64(RAX, Reg.State, St.SmartAgeCycle);
+                            c.Mov32(RCX, Reg.State, St.QBusy);
+                            c.Cmp64RegReg(RCX, RAX);
+                            c.PatchRel32(c.JgRel32Placeholder(), codePos[liveAt]);
+                            c.MovMem32Imm32(Reg.State, St.QBusy, 0);
+                            EmitInlineCommitQ(c, RAX, RDX);
+                            c.PatchRel32(c.JmpRel32Placeholder(), published);
+                        });
+                    }
+                    else if (qNeed[i] < QLongest)
+                        StillRuns(St.PendingQValid, St.QBusy, qLeft[i]);
+                    if (pNeed[i] < PLongest)
+                        StillRuns(St.PBusy, St.PBusy, pLeft[i]);
+                    void StillRuns(int running, int busy, int left)
+                    {
+                        x.CmpMem32Imm8(Reg.State, running, 0);
+                        int none = x.JzRel32Placeholder();
+                        x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RAX, R10);
+                        x.Sub64(RAX, Reg.State, St.SmartAgeCycle);
+                        x.Add64Imm(RAX, left);
+                        x.Mov32(RCX, Reg.State, busy);
+                        x.Cmp64RegReg(RCX, RAX);
+                        liveOnly.Add(x.JgRel32Placeholder());
+                        x.PatchRel32(none, x.Position);
+                    }
                     x.MovReg64Imm64(RAX, unchecked((long)(((ulong)fIn1[i] << 32) | fIn0[i])));
                     x.Cmp64(RAX, Reg.Vu, Vu.FmacPipe);
                     int gateMiss = x.JnzRel32Placeholder();
@@ -2406,6 +2637,7 @@ namespace PX86.PS2Emulator.VU.VU1
                         x.PatchRel32(otherStage2, x.Position);
                     }
                 }
+                foreach (int j in liveOnly) x.PatchRel32(j, x.Position);
                 codePos[alt ? 3 * PairCount + iter : (live ? 2 * PairCount : 0) + i] = x.Position;
                 _smartPipeLive = live;
                 if (!alt)
@@ -2419,6 +2651,12 @@ namespace PX86.PS2Emulator.VU.VU1
                     {
                         x.Add64Imm(R10, -whole);
                         toCarefulPatch[i] = x.JleRel32Placeholder();
+                    }
+                    if (storeRunOf[i] == i)
+                    {
+                        runInside.Clear();
+                        StoreRunCheck(i, storeRunEnd[i]);
+                        foreach (int j in runInside) insidePatch.Add((j, i));
                     }
                     _smartCycleBias = blockPrefix[i] - whole;
                 }
@@ -2458,7 +2696,9 @@ namespace PX86.PS2Emulator.VU.VU1
                 _smartLowerLatch = lowerLatch[i];
                 _smartFlagReadSlot = flagReadSource[i];
                 _smartStickyOnly = stickyOnly[i];
-                _smartQDue = qLeft[i] == 0;
+                _smartQDue = !live && qLeft[i] == 0;
+                _smartQDone = !live && qDone[i];
+                _smartPDue = !live && pLeft[i] == 0;
                 _smartSkipFlagRing = needsMacStatus[i] && !macStore[i];
                 _smartFlagsAtStopOnly = macStore[i] && !macRing[i];
                 _smartFlagsAfterLower = isBranch[i];
@@ -2472,6 +2712,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 bool qInterlock = !p.I_BIT && (LowerWritesQ(lowerOp) || lowerOp == L.ASM_LOWER_WAITQ);
                 bool pInterlock = !p.I_BIT && (LowerWritesP(lowerOp) || lowerOp == L.ASM_LOWER_WAITP);
                 bool dynamicInterlock = qInterlock || pInterlock;
+                bool settledPair = dynamicInterlock && !live && fWait[fc] == 0 && Settled(i);
+                bool duePair = dynamicInterlock && !live && fWait[fc] == 0 && Due(i);
 
                 // The live copy scans the run-time pipe. The fast copy's stall is the
                 // constant its compile-time pipe gives; if the whole stall would reach
@@ -2487,7 +2729,41 @@ namespace PX86.PS2Emulator.VU.VU1
 
                 // Q/P waits are runtime-variable, so the FMAC stall is charged first and
                 // only this pair's single issue cycle is reserved here.
-                if (dynamicInterlock)
+                if (duePair)
+                {
+                    // Both results have run out by here: only a parked Q is left to publish.
+                    x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+                    int parked = x.JnzRel32Placeholder();
+                    int published = x.Position;
+                    x.AddColdPath(parked, _ =>
+                    {
+                        EmitInlineCommitQ(x, RAX, RDX);
+                        x.PatchRel32(x.JmpRel32Placeholder(), published);
+                    });
+                    x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+                    x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+                    if (LowerWritesQ(lowerOp) || LowerWritesP(lowerOp))
+                    {
+                        x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RAX, R10);
+                        if (staticStall + _smartCycleBias != 0) x.Add64Imm(RAX, staticStall + _smartCycleBias);
+                        x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
+                    }
+                }
+                else if (settledPair)
+                {
+                    // Nothing to wait for: the clock of the result it starts is all there is.
+                    if (!LowerWritesP(lowerOp) && lowerOp != L.ASM_LOWER_WAITQ)
+                        x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+                    if (LowerWritesQ(lowerOp) || LowerWritesP(lowerOp))
+                    {
+                        x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RAX, R10);
+                        if (staticStall + _smartCycleBias != 0) x.Add64Imm(RAX, staticStall + _smartCycleBias);
+                        x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
+                    }
+                }
+                else if (dynamicInterlock)
                 {
                     if (staticStall != 0)
                         x.Add64Imm(R10, -staticStall);
@@ -2500,9 +2776,13 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.Mov32(RAX, Reg.State, St.QBusy);
                     x.Or32(RAX, Reg.State, St.PBusy);
                     int pipesBusy = x.JnzRel32Placeholder();
-                    x.Mov64(RAX, Reg.State, St.SmartEventLimit);
-                    x.Sub64RegReg(RAX, R10);
-                    x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
+                    // A wait arms nothing and leaves that clock be.
+                    if (LowerWritesQ(lowerOp) || LowerWritesP(lowerOp))
+                    {
+                        x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+                        x.Sub64RegReg(RAX, R10);
+                        x.MovMem64(Reg.State, St.SmartAgeCycle, RAX);
+                    }
                     int pipesIdleTail = x.Position;
                     bool predictedWait = !live && fWait[fc] != 0;
                     System.Collections.Generic.List<int> waitJumps = null;
@@ -2532,6 +2812,22 @@ namespace PX86.PS2Emulator.VU.VU1
                         slow.Add(x.JbeRel32Placeholder());
                         x.Cmp64Imm(RAX, 0x7FFFFFFF);
                         slow.Add(x.JaRel32Placeholder());
+                        // Only a P long finished, or one this pair does not wait for.
+                        x.CmpMem32Imm8(Reg.State, St.QBusy, 0);
+                        int qRuns = x.JgRel32Placeholder();
+                        x.Sub32MemReg(Reg.State, St.PBusy, RAX);
+                        int pRuns = x.JgRel32Placeholder();
+                        x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+                        if (qInterlock) x.PatchRel32(pRuns, x.Position);
+                        x.MovMem64(Reg.State, St.SmartAgeCycle, RCX);
+                        x.PatchRel32(x.JmpRel32Placeholder(), pipesIdleTail);
+                        if (!qInterlock)
+                        {
+                            x.PatchRel32(pRuns, x.Position);
+                            x.Add32MemReg(Reg.State, St.PBusy, RAX);
+                            slow.Add(x.JmpRel32Placeholder());
+                        }
+                        x.PatchRel32(qRuns, x.Position);
                         // EDX = Q's countdown at now, R8D = P's, both saturating at 0; nothing is
                         // written until every case that needs the routine has been ruled out.
                         x.Mov32(RDX, Reg.State, St.QBusy);
@@ -2640,8 +2936,10 @@ namespace PX86.PS2Emulator.VU.VU1
                 // A BAL/JALR parked in this delay pair links to the landing branch's
                 // target + 1: known here for a static landing branch, which never spills it.
                 _smartParkedOuterTarget = delayPair && isBranch[i] ? staticTarget[i - 1] : -1;
+                _smartStoreChecked = fastBlock && storeInRun[i];
                 int cost = EmitSmartPair(x, in p, i, staticStall, needsMacStatus[i],
                     delayPair && isBranch[i], dynamicInterlock);
+                _smartStoreChecked = false;
                 if (cost < 0)
                 {
                     if (lineBias != 0)
@@ -2757,6 +3055,8 @@ namespace PX86.PS2Emulator.VU.VU1
             _smartPublishSettled = false;
             _smartStickyOnly = false;
             _smartQDue = false;
+            _smartQDone = false;
+            _smartPDue = false;
             _smartMacDemand = 0xFFFF;
             _smartCycleBias = 0;
             int[] noBranchEntry = ReuseSmartScratch(ref arrayScratch.Ints, 21, 3 * PairCount + SmartV2CopyMax);   // indexed like codePos
@@ -2802,10 +3102,10 @@ namespace PX86.PS2Emulator.VU.VU1
                     // frame and runs the pair -- through the live copy's gate, since only the
                     // run-time pipe knows what reached this PC.
                     genericEntry[i] = x.Position;
+                    EmitSetVfWindow(x);
                     for (int k = 0; k < cachedVf.Count; k++)
-                        x.MovdquLoad((byte)_smartVfCache[cachedVf[k]], Reg.Vu, Vu.VF + cachedVf[k] * 16);
-                    if (_smartViCache >= 0)
-                        x.Movsx32FromMem16(Reg.Cache, Reg.Vu, Vu.VI + _smartViCache * 2);
+                        x.MovdquLoad((byte)_smartVfCache[cachedVf[k]], VfBase(cachedVf[k]), VfDisp(cachedVf[k]));
+                    EmitLoadKeptVi(x);
                     x.MovReg64Imm64(RAX, cacheMapAddress);
                     x.MovMem64(Reg.State, St.SmartCacheMap, RAX);
                     x.Mov32(RAX, Reg.State, St.BranchPending);
@@ -2932,7 +3232,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.MovMem64(Reg.State, St.SmartResume, RAX);
                     EmitSmartNow(x);
                     EmitCallRoutine(x, SmartMaterializeSlot);
-                    x.JmpReg(Reg.Exit);
+                    x.JmpMem(Reg.State, St.SmartExit);
                 }
 
                 // A live FMAC stall reached SmartEvent before this pair issued.  The
@@ -2969,6 +3269,15 @@ namespace PX86.PS2Emulator.VU.VU1
 
                 if (!supported[i])
                     continue;
+
+                // A store run that is not clear of the transfer: the careful copies from here.
+                if (mode == 0 && storeRunOf[i] == i)
+                {
+                    foreach (var (at, pair) in insidePatch)
+                        if (pair == i) x.PatchRel32(at, x.Position);
+                    x.Add64Imm(R10, blockCost[blockOf[i]] - blockPrefix[i]);
+                    x.PatchRel32(x.JmpRel32Placeholder(), codePos[3 * PairCount + carefulOf[i]]);
+                }
 
                 // A block that does not fit the budget: nothing of it has issued. Give back
                 // what was charged and run its careful copy.
@@ -3458,7 +3767,17 @@ namespace PX86.PS2Emulator.VU.VU1
                 int remaining = blockCost[blockOf[c]] - blockPrefix[c];
                 midEntry[c] = x.Position;
                 x.Add64Imm(R10, -remaining);
-                x.PatchRel32(x.JgRel32Placeholder(), codePos[c]);
+                if (storeRunOf[c] >= 0 && storeRunOf[c] != c)
+                {
+                    int spent = x.JleRel32Placeholder();
+                    runInside.Clear();
+                    StoreRunCheck(c, storeRunEnd[storeRunOf[c]]);
+                    x.PatchRel32(x.JmpRel32Placeholder(), codePos[c]);
+                    x.PatchRel32(spent, x.Position);
+                    foreach (int j in runInside) x.PatchRel32(j, x.Position);
+                }
+                else
+                    x.PatchRel32(x.JgRel32Placeholder(), codePos[c]);
                 x.Add64Imm(R10, remaining);
                 x.PatchRel32(x.JmpRel32Placeholder(), codePos[3 * PairCount + carefulOf[c]]);
                 return midEntry[c];
@@ -3507,16 +3826,16 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.PatchRel32(x.JmpRel32Placeholder(), dest);
                     dest = credit;
                 }
-                if ((cachedVf.Count != 0 || _smartViCache >= 0) && immKind[k] is 0 or 1 or 4)
+                if ((cachedVf.Count != 0 || keptVi != 0 || _smartVfWindow >= 0) && immKind[k] is 0 or 1 or 4)
                 {
                     int stub = reloadStub.GetValueOrDefault(dest, -1);
                     if (stub < 0)
                     {
                         stub = x.Position;
+                        EmitSetVfWindow(x);
                         for (int c = 0; c < cachedVf.Count; c++)
-                            x.MovdquLoad((byte)_smartVfCache[cachedVf[c]], Reg.Vu, Vu.VF + cachedVf[c] * 16);
-                        if (_smartViCache >= 0)
-                            x.Movsx32FromMem16(Reg.Cache, Reg.Vu, Vu.VI + _smartViCache * 2);
+                            x.MovdquLoad((byte)_smartVfCache[cachedVf[c]], VfBase(cachedVf[c]), VfDisp(cachedVf[c]));
+                        EmitLoadKeptVi(x);
                         x.MovReg64Imm64(RAX, cacheMapAddress);
                         x.MovMem64(Reg.State, St.SmartCacheMap, RAX);
                         x.PatchRel32(x.JmpRel32Placeholder(), dest);
@@ -3533,7 +3852,8 @@ namespace PX86.PS2Emulator.VU.VU1
             _smartClampedVf = 0;
             _smartClampedLanes = 0;
             _smartAccLanes = 0;
-            _smartViCache = -1;
+            _smartVfWindow = -1;
+            Array.Fill(_smartViHost, -1);
             for (int r = 0; r < 32; r++)
                 _smartVfCache[r] = -1;
 

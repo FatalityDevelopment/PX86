@@ -97,6 +97,7 @@ namespace PX86.PS2Emulator.GS
 
         // What a kernel exit asks for, then the context and batch reloaded for the
         // re-entry at the same qword.
+        [SkipLocalsInit]
         private void ServiceFrontExit(GsPackedRun* run, int mode, int exit)
         {
             if (exit == PackedExitPrepare)

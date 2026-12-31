@@ -56,9 +56,7 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x44)] public int Path1Mask;
         [System.Runtime.InteropServices.FieldOffset(0x48)] public int Path1Capacity;
         [System.Runtime.InteropServices.FieldOffset(0x50)] public ulong Path1Payload;
-        [System.Runtime.InteropServices.FieldOffset(0x58)] public ulong Path1Sequence;
         [System.Runtime.InteropServices.FieldOffset(0x60)] public ulong Path1Flags;
-        [System.Runtime.InteropServices.FieldOffset(0x68)] public ulong EnqueueSeq;
 
         // ---- the GIF's own state, for the emitted PATH1 publish ----
         // The one copy: the managed fields of the same names address these slots.
@@ -122,14 +120,16 @@ namespace PX86.PS2Emulator.HWController
         [System.Runtime.InteropServices.FieldOffset(0x288)] public int Path2Mask;
         [System.Runtime.InteropServices.FieldOffset(0x28C)] public int Path2Capacity;
         [System.Runtime.InteropServices.FieldOffset(0x290)] public ulong Path2Payload;
-        [System.Runtime.InteropServices.FieldOffset(0x298)] public ulong Path2Sequence;
         [System.Runtime.InteropServices.FieldOffset(0x2A0)] public ulong Path2Flags;
         [System.Runtime.InteropServices.FieldOffset(0x2A8)] public int Path3Head;
         [System.Runtime.InteropServices.FieldOffset(0x2AC)] public int Path3Tail;
         [System.Runtime.InteropServices.FieldOffset(0x2B0)] public int Path3Mask;
         [System.Runtime.InteropServices.FieldOffset(0x2B4)] public int Path3Capacity;
         [System.Runtime.InteropServices.FieldOffset(0x2B8)] public ulong Path3Payload;
-        [System.Runtime.InteropServices.FieldOffset(0x2C0)] public ulong Path3Sequence;
+        // Large pieces of a PATH3 transfer whose ring slots stand for memory elsewhere until the
+        // drain that follows (GIFx86.Path3Lent): how many are left, and which is the first.
+        [System.Runtime.InteropServices.FieldOffset(0x2C0)] public int Path3LentCount;
+        [System.Runtime.InteropServices.FieldOffset(0x2C4)] public int Path3LentFirst;
         [System.Runtime.InteropServices.FieldOffset(0x2C8)] public ulong Path3Flags;
         // The PATH3 status retire scheduled last (its event carries the generation it is for).
         [System.Runtime.InteropServices.FieldOffset(0x2D0)] public ulong Path3StatusGeneration;
@@ -195,11 +195,11 @@ namespace PX86.PS2Emulator.HWController
                 runState->Vif1GifWait = (ulong)Vif.instance.Vif1GifWaitSlot;
             path1Queue.BindRing(&runState->Path1Head, &runState->Path1Tail,
                 &runState->Path1Mask, &runState->Path1Capacity,
-                &runState->Path1Payload, &runState->Path1Sequence, &runState->Path1Flags);
+                &runState->Path1Payload, &runState->Path1Flags);
             path2Queue.BindRing(&runState->Path2Head, &runState->Path2Tail, &runState->Path2Mask, &runState->Path2Capacity,
-                &runState->Path2Payload, &runState->Path2Sequence, &runState->Path2Flags);
+                &runState->Path2Payload, &runState->Path2Flags);
             path3Queue.BindRing(&runState->Path3Head, &runState->Path3Tail, &runState->Path3Mask, &runState->Path3Capacity,
-                &runState->Path3Payload, &runState->Path3Sequence, &runState->Path3Flags);
+                &runState->Path3Payload, &runState->Path3Flags);
 
             instance = this;
             path3StatusRetire = AdvanceScheduledPath3StatusClear;
@@ -288,7 +288,7 @@ namespace PX86.PS2Emulator.HWController
                 long seq = NextWorkerSequence();
                 EnqueueWorker(new WorkerCommand { Type = WorkerCommandType.Reset, Sequence = seq, Flag = releaseRingPages });
                 while (Volatile.Read(ref workerCompletedSequence) < seq)
-                    workerProgress.WaitOne();
+                    Thread.SpinWait(16);
                 return;
             }
 
@@ -302,8 +302,6 @@ namespace PX86.PS2Emulator.HWController
             disabledPathMask = 0;
             statCommitBatchDepth = 0;
             statCommitPending = false;
-            gifEnqueueSeq = 0;
-            runState->EnqueueSeq = 0;
             retiredTotal = 0;
             path2StagedPending = 0;
             presentMark = -1;
@@ -635,7 +633,7 @@ namespace PX86.PS2Emulator.HWController
                 return;
             }
 
-            path3Queue.EnqueueBulkFromUlongs(qwords, qwordPairs, ref gifEnqueueSeq);
+            path3Queue.EnqueueBulkFromUlongs(qwords, qwordPairs);
             FinishPath3BulkEnqueue();
         }
 
@@ -659,8 +657,7 @@ namespace PX86.PS2Emulator.HWController
                 return;
             }
 
-            ulong enqueueSeq = ReserveEnqueueSequence(qwordPairs);
-            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref enqueueSeq);
+            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs);
             FinishPath3BulkEnqueue();
         }
 
@@ -693,8 +690,7 @@ namespace PX86.PS2Emulator.HWController
                 return;
             }
 
-            ulong enqueueSeq = ReserveEnqueueSequence(qwordPairs);
-            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref enqueueSeq);
+            path3Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs);
             FinishPath3BulkEnqueueNoDrain();
         }
 
@@ -717,7 +713,7 @@ namespace PX86.PS2Emulator.HWController
                 return;
             }
 
-            path3Queue.EnqueueBulkFromUlongs(qwords, qwordPairs, ref gifEnqueueSeq);
+            path3Queue.EnqueueBulkFromUlongs(qwords, qwordPairs);
             FinishPath3BulkEnqueueNoDrain();
         }
 
@@ -751,7 +747,7 @@ namespace PX86.PS2Emulator.HWController
 
             if (Path2Staged((ulong*)(words + wordOffset), qwordPairs, directHl))
                 return qwordPairs;
-            int accepted = path2Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, ref gifEnqueueSeq, directHl ? (byte)1 : (byte)0);
+            int accepted = path2Queue.EnqueueBulkFromPointer(words + wordOffset, qwordPairs, directHl ? (byte)1 : (byte)0);
             if (accepted != 0)
                 FinishPath2BulkEnqueue();
             return accepted;

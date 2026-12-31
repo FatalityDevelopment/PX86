@@ -356,7 +356,7 @@ namespace PX86
 
         private int CreateInstance()
         {
-            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" });
+            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", GraphicsSystem.SurfaceExtension });
             fixed (byte* name = "PX86 disc video\0"u8)
             {
                 var application = new VkApplicationInfo
@@ -380,15 +380,10 @@ namespace PX86
                 instanceApi = new VkInstanceApi(instance);
             }
 
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = graphics.HInstance,
-                hwnd = graphics.WindowHandle,
-            };
-            VkResult createSurface = instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface);
+            VkResult createSurface = graphics.CreateSurface(instanceApi, out surface);
             if (createSurface != VkResult.Success)
             {
-                ErrorContext = $"vkCreateWin32SurfaceKHR failed: {createSurface}.";
+                ErrorContext = $"Creating the Vulkan surface failed: {createSurface}.";
                 return -2;
             }
 
@@ -548,7 +543,7 @@ namespace PX86
             bool found = false;
             foreach (VkSurfaceFormatKHR format in formats)
             {
-                if (format.format != VkFormat.B8G8R8A8Unorm && format.format != VkFormat.Undefined)
+                if (format.format != VulkanSurface.Format && format.format != VkFormat.Undefined)
                     continue;
 
                 chosen = format;
@@ -565,9 +560,9 @@ namespace PX86
             // VK_FORMAT_UNDEFINED means this surface permits the application
             // to select its preferred presentation format.
             if (chosen.format == VkFormat.Undefined)
-                chosen.format = VkFormat.B8G8R8A8Unorm;
+                chosen.format = VulkanSurface.Format;
 
-            if ((caps.supportedCompositeAlpha & VkCompositeAlphaFlagsKHR.Opaque) == 0)
+            if ((caps.supportedCompositeAlpha & VulkanSurface.Alpha) == 0)
             {
                 ErrorContext = "disc video window surface does not support opaque presentation.";
                 return -2;
@@ -610,8 +605,8 @@ namespace PX86
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain
@@ -715,9 +710,7 @@ namespace PX86
             if (submittedFrames >= FrameCount)
             {
                 ulong completed = submittedFrames - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                VkResult waitFrames = api.vkWaitSemaphores(&wait, 250_000_000);
+                VkResult waitFrames = GraphicsWait.Semaphore(api, timeline, completed);
                 if (waitFrames != VkResult.Success)
                 {
                     ErrorContext = $"vkWaitSemaphores for disc video frame failed: {waitFrames}.";
@@ -725,7 +718,7 @@ namespace PX86
                 }
             }
 
-            VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out uint imageIndex);
+            VkResult acquired = GraphicsWait.Image(api, swapchain, acquireSemaphores[slot], 16, out uint imageIndex);
             if (acquired == VkResult.ErrorOutOfDateKHR)
             {
                 dirty = true;

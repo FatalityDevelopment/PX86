@@ -32,6 +32,7 @@ namespace PX86.PS2Emulator
         private const int IOPCycleLimit = EECycleLimit / 8;
 
         private readonly GraphicsSystem graphics;
+        private readonly OSMode osMode;
         internal EE.EE ee = null!;
         private IOP.IOP iop = null!;
         private VU0 vu0 = null!;
@@ -69,11 +70,12 @@ namespace PX86.PS2Emulator
         bool IConsoleBackend.TransferState(string path, bool save) =>
             save ? SaveStates.SaveState.Save(path) : LoadStateKeepingHostSettings(path);
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             debugger = new Debugger.Grpc(this);
             instance = this;
             this.graphics = graphics;
+            this.osMode = osMode;
             Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
         }
 
@@ -85,18 +87,11 @@ namespace PX86.PS2Emulator
 
         public string ReadError() => error;
 
+        public int CheckProcessor() => RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsWindows() ? 0 : -3;
+
         public void Init()
         {
             ConsoleOutput.PrintLine(ConsoleColor.Green, "[PS2] Initializing...");
-            // Before anything compiles a VU program (Init builds and caches some): the
-            // emitters read it at compile time. Later changes go through LoadSettings, which
-            // drops the programs compiled under the other setting.
-            if (!initialized)
-            {
-                bool vuFastMath = Enabled(ReadConsoleSettings(), "vu_fast_math");
-                PX86.PS2Emulator.VU.VU1.VU1_JITx86.VuFastMath = vuFastMath;
-                PX86.PS2Emulator.VU.VU0.VU0_V2.VuFastMath = vuFastMath;
-            }
             if (initialized)
                 return;
 
@@ -1072,6 +1067,7 @@ namespace PX86.PS2Emulator
             uint spu2Cycles = IOPCycleLimit;
             uint cdvdRtcCycles = IOPCycleLimit;
             uint cdvdRtcSlice = 0;
+            int metricsTurn = 0;
             long throttleTarget = 0;
             long second = Turbo.SecondTicks;
             long throttleRemainder = 0;
@@ -1172,7 +1168,9 @@ namespace PX86.PS2Emulator
                 }
 
                 eeBudget = EECycleLimit;
-                bool metrics = SystemMetrics.Enabled;
+                // Reading the clock costs as much as some phases: one turn in a few stands for them all.
+                bool metrics = SystemMetrics.Enabled && ++metricsTurn >= SystemMetrics.TurnsPerSample;
+                if (metrics) metricsTurn = 0;
                 long phaseStart = metrics ? FastClock.Now() : 0;
 
                 //---------------------------------------------------------------------------------------------------------------- EE Runner
@@ -1184,6 +1182,8 @@ namespace PX86.PS2Emulator
                 Debugger.MemoryWatches.ClearHit();
                 uint countStart = ee.CPr[9];
                 long result = eeRecompiler ? ee.RunX86Chain((int)eeBudget) : ee.RunX(eeBudget);
+                if (iopRecompiler)
+                    IOP.Recompiler.JITx86_R3000A.PrefetchNextBlock();
                 // A memory watch's CDP options (condition, log, hits) may let it run on: the slice
                 // ends at that instruction, which runs first in the next.
                 if (result == EE.EE.BreakPointOperation && Grpc.WatchPasses())
@@ -1237,7 +1237,7 @@ namespace PX86.PS2Emulator
                 if (!vu0.Running)
                     vu0.runState->Count = ee.CPr[9];
                 SystemMetrics.Vu0Cycles += vuRan;
-                if (metrics)
+                if (metrics && !(eeRecompiler && JITx86.ChainVu0Emitted))
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu0, vuRan, phaseStart);
 
                 //---------------------------------------------------------------------------------------------------------------- VU1 Runner
@@ -1271,7 +1271,7 @@ namespace PX86.PS2Emulator
                 }
                 if (!vu1.Running && !hw.vif.vu1Threaded)
                     vu1.runState->Count = ee.CPr[9];
-                if (metrics)
+                if (metrics && (!(eeRecompiler && JITx86.ChainVu1Emitted) || hw.vif.vu1Threaded))
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vu1, vuRan, phaseStart);
 
                 //---------------------------------------------------------------------------------------------------------------- IOP Runner
@@ -1313,7 +1313,7 @@ namespace PX86.PS2Emulator
                 if (!(eeRecompiler && JITx86.ChainVifEmitted) &&
                     (hw.vif.CheckQueueNeededX86 == null || hw.vif.CheckQueueNeededX86() != 0))
                     hw.vif.CheckQueue((uint)eeRan);
-                if (metrics)
+                if (metrics && !(eeRecompiler && JITx86.ChainVifEmitted))
                     phaseStart = SystemMetrics.Mark(ref SystemMetrics.Vif, -1, phaseStart);
 
                 hw.SystemAdvance((uint)eeRan, (uint)iopRan, eeBudget, iopBudget, spu2Cycles, cdvdRtcCycles);
@@ -1460,9 +1460,9 @@ namespace PX86.PS2Emulator
     //============================================================================================================================================================== Console Registration
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.PS2, () => Program.instance ?? new Program(graphics), MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.PS2, () => Program.instance ?? new Program(graphics, osMode), MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.PS2, "Playstation 2", "Console-01.png",
                 new PX86.Menus.ConsoleSettings.Playstation2(),
             [

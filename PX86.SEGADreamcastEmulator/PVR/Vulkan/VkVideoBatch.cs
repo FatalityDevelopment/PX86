@@ -64,8 +64,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
 
         internal VideoBatch? Acquire()
         {
-            lock (frameSync)
-                while (true)
+            while (true)
+            {
+                lock (frameSync)
                 {
                     if (Result < 0 || !renderRunning || stopped) return null;
                     if (freeBatchCount != 0)
@@ -75,8 +76,9 @@ namespace PX86.SEGADreamcastEmulator.PVR
                         batch.ChangedBlocks = 0;
                         return batch;
                     }
-                    Monitor.Wait(frameSync, 50);
                 }
+                Thread.SpinWait(16);
+            }
         }
 
         internal int Queue(VideoBatch batch)
@@ -100,7 +102,6 @@ namespace PX86.SEGADreamcastEmulator.PVR
             lock (frameSync)
             {
                 freeBatches[freeBatchCount++] = batch;
-                Monitor.PulseAll(frameSync);
             }
         }
 
@@ -108,7 +109,6 @@ namespace PX86.SEGADreamcastEmulator.PVR
         {
             while (videoBatches.TryDequeue(out VideoBatch? batch)) freeBatches[freeBatchCount++] = batch;
             queuedDeviceFrames = 0;
-            Monitor.PulseAll(frameSync);
         }
 
         private int CreateHostBuffer(ulong bytes, out HostBuffer created)
@@ -214,12 +214,7 @@ namespace PX86.SEGADreamcastEmulator.PVR
             if (submittedCommands >= FrameCount)
             {
                 ulong completed = submittedCommands - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                VkResult ready;
-                // A frame may take the GPU long; only a lost device ends the wait.
-                do ready = api.vkWaitSemaphores(&wait, 250_000_000);
-                while (ready == VkResult.Timeout && renderRunning);
+                VkResult ready = GraphicsWait.Semaphore(api, timeline, completed);
                 if (ready != VkResult.Success) return RasterFailure("command slot wait", ready);
             }
             if (slotBatches[slot] is VideoBatch finished)

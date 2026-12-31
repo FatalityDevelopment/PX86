@@ -778,12 +778,14 @@ namespace PX86.PS2Emulator.HWController
                 // The next tag and the start of its payload, on their way into the cache while
                 // this one is walked (the ring is read once, in order, long after it was written).
                 // A prefetch has no effect but timing: an SPR or out-of-range address is harmless.
-                for (int line = 0; line < 4; line++)
-                {
-                    x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0x18); x.Code.Add(0x8C); x.Code.Add(0x30);   // prefetcht0 [r8 + rsi + disp32]
-                    int disp = line * 64;
-                    x.Code.Add((byte)disp); x.Code.Add((byte)(disp >> 8)); x.Code.Add(0); x.Code.Add(0);
-                }
+                x.Cmp32Imm(R9, 3);
+                int cBehind = x.JnzRel32Placeholder();
+                EmitPrefetchRef(x);
+                x.Mov32(RDX, RBP, W_Addr);
+                int cFetched = x.JmpRel32Placeholder();
+                x.PatchRel32(cBehind, x.Position);
+                EmitPrefetchLines(x, 0x30);                                  // [r8 + rsi]
+                x.PatchRel32(cFetched, x.Position);
                 // Handed back untouched: REFS, a CALL with both ASRs full, a payload reaching
                 // the bus-error region.
                 x.Cmp32Imm(R9, 4);
@@ -1414,12 +1416,14 @@ namespace PX86.PS2Emulator.HWController
             // The next tag and the start of its payload, on their way into the cache while this
             // one is walked (the ring is read once, in order, long after it was written).
             x.MovReg64Imm64(R8, eeRam);
-            for (int line = 0; line < 4; line++)
-            {
-                x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0x18); x.Code.Add(0x8C); x.Code.Add(0x10);   // prefetcht0 [r8 + rdx + disp32]
-                int disp = line * 64;
-                x.Code.Add((byte)disp); x.Code.Add((byte)(disp >> 8)); x.Code.Add(0); x.Code.Add(0);
-            }
+            x.Cmp32Imm(R9, 3);
+            int behind = x.JnzRel32Placeholder();
+            x.Mov32(RDX, RBP, W_Addr);
+            EmitPrefetchRef(x);
+            int fetched = x.JmpRel32Placeholder();
+            x.PatchRel32(behind, x.Position);
+            EmitPrefetchLines(x, 0x10);                                      // [r8 + rdx]
+            x.PatchRel32(fetched, x.Position);
             // Tags handed back untouched: a CALL with both ASRs full, and a plain-RAM payload
             // whose range reaches the bus-error region (only managed code raises that fault).
             x.Mov32(R9, RBP, W_Id);
@@ -2715,6 +2719,31 @@ namespace PX86.PS2Emulator.HWController
             JITx86ExecutableMemory.NameRegionLabels(code, "VIF1 MFIFO walk",
                 new[] { "walk", "DmaTransfer" }, new[] { 0, transferEntry });
             return code;
+        }
+
+        // prefetcht0 of four lines from R8 + the index register the SIB byte names.
+        private static void EmitPrefetchLines(X64Emitter x, byte sib)
+        {
+            for (int line = 0; line < 4; line++)
+            {
+                x.Code.Add(0x41); x.Code.Add(0x0F); x.Code.Add(0x18); x.Code.Add(0x8C); x.Code.Add(sib);
+                x.Code.Add((byte)(line * 64)); x.Code.Add(0); x.Code.Add(0); x.Code.Add(0);
+            }
+        }
+
+        // A REF tag at R8 + RCX with its ADDR in RDX: that payload, and the one the next tag
+        // points at when that tag is in the same cache line. RDX clobbered.
+        private static void EmitPrefetchRef(X64Emitter x)
+        {
+            EmitPrefetchLines(x, 0x10);
+            x.MovReg32Reg32(RDX, RCX);
+            x.And32Imm(RDX, 0x30);
+            x.Cmp32Imm(RDX, 0x30);
+            int otherLine = x.JeRel32Placeholder();
+            x.Mov32BaseIndexDisp(RDX, R8, RCX, 20);
+            x.And32Imm(RDX, 0x1FFFFFF0);
+            EmitPrefetchLines(x, 0x10);
+            x.PatchRel32(otherLine, x.Position);
         }
 
         // CHCR.ASP from W_Asp, here and in the local CHCR.

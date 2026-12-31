@@ -296,7 +296,11 @@ namespace PX86
                 Stopwatch time = Stopwatch.StartNew();
                 while (true)
                     try { MoveOnce(from, to); done.Add((from, to)); return; }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && time.ElapsedMilliseconds < 15000) { Thread.Sleep(100); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && time.ElapsedMilliseconds < 15000) 
+                    {
+                        long next = time.ElapsedMilliseconds + 100;
+                        while (time.ElapsedMilliseconds < next) Thread.SpinWait(64);
+                    }
             }
             static void MoveOnce(string from, string to)
             {

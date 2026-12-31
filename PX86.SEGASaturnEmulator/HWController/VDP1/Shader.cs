@@ -10,6 +10,7 @@ const uint VDP1FB=0x101200u;
 const uint VDP1PLANE=0x80000u;
 uint enhancedAddress(uint nativeAddress,uint plane){return plane*VDP1PLANE+nativeAddress-VDP1FB;}
 uint enhancedByte(uint a){return (scaled.words[a>>2]>>((a&3u)*8u))&255u;}
+#if defined(DRAW)
 uint packet(uint index) { return mem.words[size.reserved+index]; }
 uint spriteByte(uint address) { return b(VDP1VRAM+(address&0x7ffffu)); }
 uint spriteWord(uint address) { return (spriteByte(address)<<8)|spriteByte(address+1u); }
@@ -23,6 +24,23 @@ uint textureCode(uint base,uint dot,uint mode) {
     if(mode<2u) return (spriteByte(base+(dot>>1))>>((1u-(dot&1u))*4u))&15u;
     if(mode<5u) return spriteByte(base+dot);
     return spriteWord(base+dot*2u);
+}
+// End codes among the texels from first up to last, counted a word at a time. Two are enough.
+uint endCodes(uint base,uint first,uint last,uint mode) {
+    uint bits=mode<2u?4u:(mode<5u?8u:16u),perWord=32u/bits,count=0u;
+    for(uint dot=first&~(perWord-1u);dot<last&&count<2u;dot+=perWord) {
+        uint v=mem.words[(VDP1VRAM+((base+dot*bits/8u)&0x7fffcu))>>2];
+        v=(v>>24)|((v>>8)&0xff00u)|((v<<8)&0xff0000u)|(v<<24);
+        if(mode>=5u)v^=0x80008000u;
+        v&=v>>1; v&=v>>2;
+        if(bits>=8u)v&=v>>4;
+        if(bits==16u)v&=v>>8;
+        v&=bits==4u?0x11111111u:(bits==8u?0x01010101u:0x00010001u);
+        if(dot<first)v&=0xffffffffu>>((first-dot)*bits);
+        if(last-dot<perWord)v&=~(0xffffffffu>>((last-dot)*bits));
+        count+=uint(bitCount(v));
+    }
+    return count;
 }
 vec2 vertex(uint n) {return vec2(int(packet(16u+n*2u)),int(packet(17u+n*2u)));}
 float cross2(vec2 a,vec2 b0){return a.x*b0.y-a.y*b0.x;}
@@ -166,11 +184,8 @@ void drawDevice(){
             if((mode&0x1080u)==0u){
                 uint endCode=cm<2u?15u:(cm<5u?255u:0x7fffu);
                 if(code==endCode)return;
-                uint ends=0u;
-                for(uint i=0u;i<(reverse?tw-1u-x:x);i++){
-                    uint tx=reverse?tw-1u-i:i;
-                    if(textureCode(base,y*tw+tx,cm)==endCode&&++ends==2u)return;
-                }
+                uint row=y*tw;
+                if(endCodes(base,row+(reverse?x+1u:0u),row+(reverse?tw:x),cm)>=2u)return;
             }
             if(cm==5u){if((code&0x8000u)==0u&&(mode&0x40u)==0u)return;color=code;}
             else{
@@ -195,6 +210,7 @@ void drawDevice(){
         oldWord=previous;
     }
 }
+#endif
 """;
     }
 }

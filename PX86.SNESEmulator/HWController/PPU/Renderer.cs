@@ -671,7 +671,7 @@ namespace PX86.SNESEmulator.HWController
 
         private int CreateInstance()
         {
-            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" });
+            using var extensions = new VkStringArray(new List<string> { "VK_KHR_surface", GraphicsSystem.SurfaceExtension });
             fixed (byte* name = "PX86 SNES\0"u8)
             {
                 var application = new VkApplicationInfo
@@ -691,12 +691,7 @@ namespace PX86.SNESEmulator.HWController
                 instanceApi = new VkInstanceApi(instance);
             }
 
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = graphics.HInstance,
-                hwnd = graphics.WindowHandle,
-            };
-            if (instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface) != VkResult.Success)
+            if (graphics.CreateSurface(instanceApi, out surface) != VkResult.Success)
                 return -2;
 
             return 0;
@@ -816,7 +811,7 @@ namespace PX86.SNESEmulator.HWController
             bool foundFormat = false;
             foreach (VkSurfaceFormatKHR candidate in formats)
             {
-                if (candidate.format != VkFormat.B8G8R8A8Unorm)
+                if (candidate.format != VulkanSurface.Format)
                     continue;
 
                 format = candidate;
@@ -864,8 +859,8 @@ namespace PX86.SNESEmulator.HWController
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, format.format, extent, VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain,
@@ -941,9 +936,7 @@ namespace PX86.SNESEmulator.HWController
             if (submittedFrames >= FrameCount)
             {
                 ulong completed = submittedFrames - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                if (api.vkWaitSemaphores(&wait, ulong.MaxValue) != VkResult.Success)
+                if (GraphicsWait.Semaphore(api, timeline, completed) != VkResult.Success)
                     return -2;
             }
 

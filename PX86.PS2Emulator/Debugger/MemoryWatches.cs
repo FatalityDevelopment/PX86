@@ -378,12 +378,12 @@ namespace PX86.PS2Emulator.Debugger
             x.PatchRel32(idle, x.Position);
         }
 
-        internal enum DmaRoutine { Copy, ZeroFill, SequenceFill }
+        internal enum DmaRoutine { Copy, ZeroFill }
 
         // A transfer primitive behind the flag test: unchanged while no watch exists; else the
         // bytes it reads (copies) and writes go through WatchRange first, then it runs as is.
         //   Copy: RCX+RDX source, R8+R9 destination, [RSP+28h] bytes.
-        //   ZeroFill: RCX+RDX destination, R8 bytes. SequenceFill: RCX+RDX, R9 qwords.
+        //   ZeroFill: RCX+RDX destination, R8 bytes.
         internal static nint Hook(nint routine, DmaRoutine kind)
         {
             var x = new JITx86.X64Emitter();
@@ -415,8 +415,7 @@ namespace PX86.PS2Emulator.Debugger
             }
             else
             {
-                x.Mov64(X64Reg.RDX, X64Reg.RSP, kind == DmaRoutine.ZeroFill ? 48 : 40);
-                if (kind == DmaRoutine.SequenceFill) x.Shl64Imm(X64Reg.RDX, 3);
+                x.Mov64(X64Reg.RDX, X64Reg.RSP, 48);
                 Range(64, 56, true);
             }
             x.AddRspImm32(40);

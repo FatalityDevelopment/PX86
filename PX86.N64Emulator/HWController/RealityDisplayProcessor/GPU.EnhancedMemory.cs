@@ -11,7 +11,7 @@ namespace PX86.N64Emulator.HWController
     {
         private bool sparseImages;
         private bool enhancedSparse;
-        private uint enhancedSide, enhancedRows;
+        private uint enhancedSide, enhancedRows, enhancedShifts;
         private uint blockWidth, blockHeight;
         private ulong blockBytes;
         // Rows of blocks in one layer, and which of all layers' have memory (one allocation
@@ -118,7 +118,7 @@ namespace PX86.N64Emulator.HWController
                 }
                 // No earlier batch may still read these rows as unbacked.
                 if (lastFence != VkFence.Null)
-                    result = api.vkWaitForFences(lastFence, true, ulong.MaxValue);
+                    result = GraphicsWait.Fence(api, lastFence);
                 fixed (VkSparseImageMemoryBind* bind = binds)
                 {
                     var images = stackalloc VkSparseImageMemoryBindInfo[2];

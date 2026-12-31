@@ -19,6 +19,7 @@ namespace PX86.N64Emulator
         private const int RspActiveCycleLimit = 512;
         internal const long CPUClockHz = 93750000;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         private Bus bus = null!;
         private CPU cpu = null!;
         private RDPVulkan renderer = null!;
@@ -42,11 +43,12 @@ namespace PX86.N64Emulator
             ? SaveStates.SaveState.Save(path, cpu, bus, renderer, rspCyclesPending)
             : SaveStates.SaveState.Load(path, cpu, bus, renderer, out rspCyclesPending);
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
 
         public void SetFpsLimit(bool enabled) => limitFPS = enabled;
@@ -83,6 +85,8 @@ namespace PX86.N64Emulator
             renderer == null ? (320, 240) : renderer.GetOutputResolution();
 
         public string ReadError() => ErrorMessageString;
+
+        public int CheckProcessor() => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64 && OperatingSystem.IsWindows() ? 0 : -3;
 
         public void Init()
         {
@@ -686,15 +690,8 @@ namespace PX86.N64Emulator
                 long now = Stopwatch.GetTimestamp();
                 if (now < target)
                 {
-                    // Yield most of the remaining budget and spin only near the deadline.
-                    // This avoids monopolizing a core while the renderer or audio needs it.
                     while ((now = Stopwatch.GetTimestamp()) < target && limitFPS && Turbo.Holds(target, second))
-                    {
-                        if (target - now > Stopwatch.Frequency / 1000)
-                            Thread.Sleep(0);
-                        else
-                            Thread.SpinWait(8);
-                    }
+                        Thread.SpinWait(8);
                 }
                 // A slow frame must not reset the deadline: the following fast frames
                 // need their unused time to catch up. Only discard a sustained backlog,

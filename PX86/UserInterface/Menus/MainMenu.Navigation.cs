@@ -26,7 +26,7 @@ namespace PX86.Menus
 
         internal override bool HasTextFocus => searchFocused || editField != 0 || TypingPatch;
 
-        internal override bool NavigationModal => discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 ||
+        internal override bool NavigationModal => Locked || discConfirmation != DiscConfirmation.None || pendingDeleteIndex >= 0 ||
             quickSlotsOpen || sortMenuOpen || editingPatches;
 
         internal override int NavigationLayer
@@ -66,7 +66,7 @@ namespace PX86.Menus
         internal override void CollectTargets(List<UITarget> targets)
         {
             const UITargetUse ownHover = UITargetUse.Both | UITargetUse.OwnHover;
-            if (!LibrarySettled || importingGame != null) return;
+            if (!LibrarySettled || importingGame != null || Locked) return;
             if (discConfirmation != DiscConfirmation.None)
             {
                 foreach (var button in DiscDialogButtons)

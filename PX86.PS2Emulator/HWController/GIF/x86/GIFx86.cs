@@ -25,9 +25,8 @@ namespace PX86.PS2Emulator.HWController
         // when it must wait, matching CanAcceptPath1Xgkick exactly.
         public delegate* unmanaged[SuppressGCTransition]<int> CanAcceptPath1X86;
 
-        // PATH1 bulk enqueue: (sourceBase, wordOffset, qwordCount, qwordFlags).
-        // Copies straight into the PATH1 ring, stamping the publication sequence and
-        // the flag byte per qword and advancing the cursors, exactly as
+        // PATH1 bulk enqueue: (sourceBase, wordOffset, qwordCount, unused).
+        // Copies straight into the PATH1 ring, advancing the cursors, exactly as
         // QwordRing.EnqueueBulkFromWords does.
         public delegate* unmanaged[SuppressGCTransition]<ulong, int, int, int, void> EnqueuePath1X86;
 

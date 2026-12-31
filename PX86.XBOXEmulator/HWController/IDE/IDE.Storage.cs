@@ -25,8 +25,12 @@ namespace PX86.XBOXEmulator.HWController
         {
             flushDone.Reset();
             flushPending = true;
-            for (int i = 0; i < 250 && running(); i++)
-                if (flushDone.Wait(20)) return flushed;
+            long deadline = Environment.TickCount64 + 5000;
+            while (running() && Environment.TickCount64 < deadline)
+            {
+                if (flushDone.IsSet) return flushed;
+                Thread.SpinWait(16);
+            }
             if (!flushPending) return flushed;
             flushPending = false;
             if (!running()) return FlushMedia();

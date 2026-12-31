@@ -53,7 +53,7 @@ namespace PX86.SEGASaturnEmulator.GPU
         private VkDescriptorSetLayout gpuSetLayout;
         private VkDescriptorPool gpuPool;
         private VkPipelineLayout gpuPipelineLayout;
-        private VkPipeline gpuPipeline;
+        private VkPipeline gpuPipeline, drawPipeline, layerPipeline, composePipeline;
         private VkBuffer scaledFramebuffer;
         private VkDeviceMemory scaledFramebufferMemory;
         private ulong scaledFramebufferBytes = 4;
@@ -124,9 +124,12 @@ namespace PX86.SEGASaturnEmulator.GPU
             return 0;
         }
 
+        private ulong LayerOffset => (ulong)renderScale * (ulong)renderScale * HWController.VDP1.FramebufferPlaneBytes;
+
         private int CreateScaledFramebuffer()
         {
-            scaledFramebufferBytes = Enhanced ? (ulong)renderScale * (ulong)renderScale * HWController.VDP1.FramebufferPlaneBytes : 4;
+            // Behind the enhanced sprites, the backgrounds of a frame at their own size: eight words per dot.
+            scaledFramebufferBytes = Enhanced ? LayerOffset + NativeWidth * NativeHeight * 32 : 4;
             var info = new VkBufferCreateInfo
             {
                 size = scaledFramebufferBytes, usage = VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst,
@@ -369,7 +372,23 @@ namespace PX86.SEGASaturnEmulator.GPU
                 }
             }
 
-            int result = SaturnShaders.CompileShader(shaderSource, out byte[] bytecode, out string context);
+            int built = CreateVideoPipeline("SCANOUT", out gpuPipeline);
+            if (built == 0) built = CreateVideoPipeline("DRAW", out drawPipeline);
+            if (built == 0) built = CreateVideoPipeline("LAYERS", out layerPipeline);
+            if (built == 0) built = CreateVideoPipeline("COMPOSE", out composePipeline);
+            if (built < 0) return built;
+
+            int created = CreateGPUImage();
+            if (created < 0) return created;
+            if (Volatile.Read(ref graphicsMode) >= 2)
+                return InitializeUpscaling();
+            return 0;
+        }
+
+        private int CreateVideoPipeline(string step, out VkPipeline created)
+        {
+            created = VkPipeline.Null;
+            int result = SaturnShaders.CompileShader(HWController.VDP2.ShaderOf(step), out byte[] bytecode, out string context, step);
             if (result < 0)
             {
                 ErrorContext = context;
@@ -398,7 +417,7 @@ namespace PX86.SEGASaturnEmulator.GPU
                     pName = entry
                 };
                 var pipeline = new VkComputePipelineCreateInfo { stage = stage, layout = gpuPipelineLayout };
-                VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out gpuPipeline);
+                VkResult build = api.vkCreateComputePipeline(VkPipelineCache.Null, pipeline, out created);
                 ShaderBuild.Step();
                 api.vkDestroyShaderModule(shader);
                 if (build != VkResult.Success)
@@ -408,10 +427,6 @@ namespace PX86.SEGASaturnEmulator.GPU
                 }
             }
 
-            int created = CreateGPUImage();
-            if (created < 0) return created;
-            if (Volatile.Read(ref graphicsMode) >= 2)
-                return InitializeUpscaling();
             return 0;
         }
 
@@ -434,7 +449,6 @@ namespace PX86.SEGASaturnEmulator.GPU
                     VkAccessFlags2.ShaderStorageWrite | VkAccessFlags2.TransferWrite);
             }
 
-            api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, gpuPipeline);
             VkDescriptorSet set = gpuSets[slot];
             api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, gpuPipelineLayout, 0, 1, &set, 0, null);
             RecordScanout(command);
@@ -491,6 +505,12 @@ namespace PX86.SEGASaturnEmulator.GPU
             ReleaseScaledFramebuffer();
             if (gpuPipeline != VkPipeline.Null)
                 api.vkDestroyPipeline(gpuPipeline);
+            if (drawPipeline != VkPipeline.Null)
+                api.vkDestroyPipeline(drawPipeline);
+            if (layerPipeline != VkPipeline.Null)
+                api.vkDestroyPipeline(layerPipeline);
+            if (composePipeline != VkPipeline.Null)
+                api.vkDestroyPipeline(composePipeline);
             if (gpuPool != VkDescriptorPool.Null)
                 api.vkDestroyDescriptorPool(gpuPool);
             if (gpuPipelineLayout != VkPipelineLayout.Null)

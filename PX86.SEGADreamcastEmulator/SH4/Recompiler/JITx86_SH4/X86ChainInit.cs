@@ -382,6 +382,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
             // VBR + R11D.
             int enterHandler = x.Position;
             labels[enterHandler] = "enter handler";
+            ResetPollLoop();
             Instructions.Control.EmitReadSR(x, RAX);
             x.MovMem32(bank, X64RegPlan.RegOffset(SSR), RAX);
             x.Mov32(RCX, bank, X64RegPlan.RegOffset(R15));
@@ -457,6 +458,9 @@ namespace PX86.SEGADreamcastEmulator.SH4
             x.PatchRel32(oddTarget, x.Position);
             x.CmpMem16Imm8(state, RunStatePendingInterruptOffset, 0);
             x.PatchRel32(x.JnzRel32Placeholder(), fetchTarget);
+            // The handler may be at an odd address too.
+            x.Cmp64(count, frame, ChainCycleLimitRsp);
+            x.PatchRel32(x.JaeRel32Placeholder(), fetchTarget);
             x.MovReg32Reg32(RDX, RAX);
             x.MovMem32(state, RunStateTeaOffset, RDX);
             x.MovReg32Imm32(R10, (int)EXPEVT_ADDRESS_READ);

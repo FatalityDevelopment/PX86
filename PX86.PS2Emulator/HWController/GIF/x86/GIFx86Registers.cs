@@ -246,7 +246,6 @@ namespace PX86.PS2Emulator.HWController
             foreach (string n in zero32)
                 x.MovMem32Imm32(R15, Gf(n), 0);
             x.Xor32RegReg(RAX, RAX);
-            x.MovMem64(R15, Gf(nameof(GifRuntimeState.EnqueueSeq)), RAX);
             x.MovMem64(R15, Gf(nameof(GifRuntimeState.RetiredTotal)), RAX);
             x.MovMem64(R15, Gf(nameof(GifRuntimeState.Tag)), RAX);
             x.MovMem64(R15, Gf(nameof(GifRuntimeState.Tag)) + 8, RAX);

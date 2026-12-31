@@ -2152,6 +2152,32 @@ namespace PX86.PS2Emulator.HWController
                     x.Sub32RegReg(RDX, R9);
                     x.Shl32Imm(RDX, 4);                                  // EDX = bytes a cycle's end skips
                 }
+                // One vector a cycle: always mask row 0, its tables stay in registers.
+                x.Cmp32Imm(R9, 1);
+                int moreRows = x.JnzRel32Placeholder();
+                x.MovdquLoad(2, RBX, rowsOff);
+                x.MovdquLoad(4, RBX, rowsOff + 16);
+                x.MovdquLoad(3, RBX, rowsOff + 32);
+                x.Pcmpeqd(5, 5);
+                x.PxorXmm(5, 3);                                         // the lanes not written
+                if (skip) x.Add32Imm(RDX, 16);
+                int rowTop = x.Position;
+                x.MovdquLoad(0, RCX, 0);
+                x.Paddd(0, 1);
+                x.PandXmm(0, 2);
+                x.PorXmm(0, 4);
+                x.MovdquLoadBaseIndex(3, R14, R10);
+                x.PandXmm(3, 5);
+                x.PorXmm(0, 3);
+                x.MovdquStoreBaseIndex(R14, R10, 0);
+                x.Add64Imm(RCX, 16);
+                if (skip) x.Add32RegReg(R10, RDX);
+                else x.Add32Imm(R10, 16);
+                x.And32Imm(R10, dataWordMask * 4 + 3);
+                x.Sub32Imm(R8, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), rowTop);
+                written.Add(x.JmpRel32Placeholder());
+                x.PatchRel32(moreRows, x.Position);
                 // R11D the write cycle, RAX the unit plus its mask row's offset (rows past
                 // three reuse row three). A lane not written is zero in both row tables.
                 x.Xor32RegReg(R11, R11);

@@ -8,7 +8,7 @@ namespace PX86
         public static int Next() => System.Threading.Interlocked.Increment(ref value);
     }
 
-    public static class ConsoleOutput
+    public static partial class ConsoleOutput
     {
         private static readonly object sync = new();
         // Each completed line, for observers (the debugger's event stream). Raised outside the
@@ -33,9 +33,9 @@ namespace PX86
             lock (sync)
             {
                 CloseProgress();
-                System.Console.ForegroundColor = color;
+                SetColor(color);
                 Write(text, line);
-                System.Console.ResetColor();
+                ResetColor();
             }
         }
 
@@ -44,7 +44,7 @@ namespace PX86
             lock (sync)
             {
                 Write(Colored(r, g, b, text), line);
-                System.Console.ResetColor();
+                ResetColor();
             }
         }
 
@@ -71,9 +71,9 @@ namespace PX86
         {
             lock (sync)
             {
-                System.Console.ForegroundColor = color;
+                SetColor(color);
                 DrawProgress(text, text);
-                System.Console.ResetColor();
+                ResetColor();
             }
         }
         public static void PrintProgress(byte r, byte g, byte b, string text)
@@ -81,7 +81,7 @@ namespace PX86
             lock (sync)
             {
                 DrawProgress(text, Colored(r, g, b, text));
-                System.Console.ResetColor();
+                ResetColor();
             }
         }
         public static void PrintProgress(uint rgb, string text) => PrintProgress((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, text);
@@ -91,7 +91,7 @@ namespace PX86
         {
             lock (sync)
             {
-                if (System.Console.IsOutputRedirected && pending != null) System.Console.WriteLine(pending);
+                if (Redirected && pending != null) System.Console.WriteLine(pending);
                 pending = null;
                 CloseProgress();
             }
@@ -102,7 +102,7 @@ namespace PX86
         // 'output' is 'text' with its color codes, which take no room on the line.
         private static void DrawProgress(string text, string output)
         {
-            if (System.Console.IsOutputRedirected) { pending = output; return; }
+            if (Redirected) { pending = output; return; }
             System.Console.Write("\r" + output + new string(' ', Math.Max(progressLength - text.Length, 0)));
             progressLength = text.Length;
             progressOpen = true;

@@ -59,7 +59,16 @@ layout(std140, set = 0, binding = 0) uniform DrawConstants {
 #define GS_NATIVE_SAMPLE(p) ivec2(ceil((vec2(p) - vec2(0.003125)) * GS_SCALE))
 // The texture image is a render target (image-sourced, not a decoded GS texture): only a
 // target is held at the internal resolution; a decoded texture is at its own texel size.
+#ifdef GS_TARGET
+// Sprites with a clamped, bilinear render target into a 32 or 24-bit target, without fog, AA1 or SCANMSK.
+#define GS_TEX_FLAGS ((u_clamp.w & 66u) | 9u)
+#define GS_PRIM 3u
+#define GS_TEX_SCALE GS_SCALE
+#else
+#define GS_TEX_FLAGS u_clamp.w
+#define GS_PRIM u_misc.w
 #define GS_TEX_SCALE (((u_clamp.w & 24u) == 8u) ? GS_SCALE : 1.0)
+#endif
 ";
 
         public const string GsTextureFilterGlsl = @"
@@ -67,13 +76,16 @@ float GsRawLod(float q)
 {
     uint lk = u_lod.w;
     float k = float(int(((lk >> 8) & 0xFFFu) << 20) >> 20) / 16.0;
-    if (u_lod.x != 0u || (u_clamp.w & 2u) != 0u)
+    if (u_lod.x != 0u || (GS_TEX_FLAGS & 2u) != 0u)
         return k;
     return k - log2(max(abs(q), 1.17549435e-38)) * float(1u << (lk & 3u));
 }
 
 bool UseLinearFilter(float q)
 {
+#ifdef GS_TARGET
+    return true;
+#endif
     // MXL=0 ignores MMIN on the GS, even when the texture is minified.
     if (u_lod.y == 0u || GsRawLod(q) <= 0.0)
         return u_rtTex.z != 0u;
@@ -111,7 +123,7 @@ vec2 StqTexel(vec3 stq, vec2 size)
 // give different alpha values and break the GS's alpha-test/blending behavior.
 vec4 ExpandResident16Texa(vec4 c)
 {
-    if ((u_clamp.w & 512u) != 0u)
+    if ((GS_TEX_FLAGS & 512u) != 0u)
     {
         bool bit15 = c.a >= 0.5;
         bool rgbZero = all(lessThan(c.rgb, vec3(0.5 / 255.0)));
@@ -188,7 +200,11 @@ vec4 FinishGsPixel(vec4 c, vec4 dst, ivec2 ditherPix)
         rgb = (((a - b) * factor) >> 7) + d;
     }
 
+#ifdef GS_TARGET
+    const bool frame16 = false;
+#else
     bool frame16 = (u_blend2.w & 0xFu) == 0x02u || (u_blend2.w & 0xFu) == 0x0Au;
+#endif
     if (frame16 && (u_blend2.y & 0x40u) != 0u)
     {
         uint idx = uint(ditherPix.y & 3) * 4u + uint(ditherPix.x & 3);
@@ -607,6 +623,17 @@ int FastClampCoord(int c, int size, uint mode, uint minv, uint maxv)
 // clamp choose GS texels as the GS does. At scale 1 it is the GS sampling.
 int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
 {
+#ifndef GS_TARGET
+    if (mode == 1u || mode == 2u)
+#endif
+    {
+        // The image pixels of the first and last texel, the same for the whole draw.
+        int firstTexel = mode == 1u ? 0 : int(minv);
+        int lastTexel = mode == 1u ? size - 1 : max(firstTexel, int(maxv));
+        int least = int(ceil((float(firstTexel + off) - 0.003125) * GS_SCALE));
+        int most = max(least, int(ceil((float(lastTexel + off + 1) - 0.003125) * GS_SCALE)) - 1);
+        return clamp(px, least, most);
+    }
     int a = int(floor(float(px) / GS_SCALE + 0.003125));
     int q = a - off;
     int qc = FastClampCoord(q, size, mode, minv, maxv);
@@ -614,9 +641,7 @@ int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
         return px;
     int lo = int(ceil((float(qc + off) - 0.003125) * GS_SCALE));
     int hi = max(lo, int(ceil((float(qc + off + 1) - 0.003125) * GS_SCALE)) - 1);
-    // Clamped: the clamped-to texel's near edge. Repeated: the same place in the texel.
-    if (mode == 1u || mode == 2u)
-        return qc > q ? lo : hi;
+    // Repeated: the same place in the texel.
     int first = int(ceil((float(a) - 0.003125) * GS_SCALE));
     return clamp(lo + (px - first), lo, hi);
 }
@@ -644,9 +669,7 @@ vec4 HiResRtFetch(int x, int y)
 vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
     uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv)
 {
-    // Bilinear: the texel and, where the position has a fraction, its right / lower
-    // neighbours -- fetched at one call site (every inlined copy of a fetch is compiled
-    // again in every pipeline), combined as ever.
+    // Bilinear: the texel and, where the position has a fraction, its right / lower neighbours.
     ivec2 p = ivec2(floor(pixel));
     vec2 f = fract(pixel);
     bool needX = f.x >= 0.00001, needY = f.y >= 0.00001;
@@ -654,21 +677,12 @@ vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
     int y0 = HiResTexel(p.y, oy, texH, wmt, minv, maxv);
     int x1 = needX ? HiResTexel(p.x + 1, ox, texW, wms, minu, maxu) : x0;
     int y1 = needY ? HiResTexel(p.y + 1, oy, texH, wmt, minv, maxv) : y0;
-    vec4 c00 = vec4(0.0), c10 = vec4(0.0), c01 = vec4(0.0), c11 = vec4(0.0);
-    for (int i = 0; i < 4; i++)
-    {
-        bool right = (i & 1) != 0, lower = (i & 2) != 0;
-        if ((right && !needX) || (lower && !needY))
-            continue;
-        vec4 t = HiResRtFetch(right ? x1 : x0, lower ? y1 : y0);
-        if (i == 0) c00 = t; else if (i == 1) c10 = t; else if (i == 2) c01 = t; else c11 = t;
-    }
+    vec4 c00 = HiResRtFetch(x0, y0);
     if (!needX && !needY)
         return c00;
-    if (!needY)
-        return mix(c00, c10, f.x);
-    if (!needX)
-        return mix(c00, c01, f.y);
+    vec4 c10 = HiResRtFetch(x1, y0), c01 = HiResRtFetch(x0, y1), c11 = HiResRtFetch(x1, y1);
+    if (!needX) f.x = 0.0;
+    if (!needY) f.y = 0.0;
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
@@ -731,8 +745,10 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // Nearest selection uses the GS subpixel rule without the half texel.
     float sampleOrigin = linear ? 0.503125 : 0.003125;
     vec2 source = (uvTexel + vec2(ox, oy) - vec2(sampleOrigin)) * GS_SCALE;
+#ifndef GS_TARGET
     if (!linear)
         return NearestTexelLocal(uvTexel, ox, oy, texW, texH, wms, wmt, minu, maxu, minv, maxv);
+#endif
 
     vec2 dx = dFdx(source);
     vec2 dy = dFdy(source);
@@ -744,7 +760,7 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // with its neighbours it makes a smooth ramp only because the GS spreads each over a whole
     // texel. Sharp taps show as separate outlines around everything, so it keeps the GS filter.
     bool blurTap = false;
-    if (u_misc.w == 3u)
+    if (GS_PRIM == 3u)
     {
         vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
         vec2 part = fract(off);
@@ -767,22 +783,27 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
     // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
     // around its sample point. (A step of nothing is one texel read as a flat colour.)
-    if (blurTap || (u_misc.w == 3u && GS_SCALE > 1.0 &&
+    if (blurTap || (GS_PRIM == 3u && GS_SCALE > 1.0 &&
         max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
         max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01))
     {
         vec2 texel = source / GS_SCALE;
         vec2 base = floor(texel);
         vec2 weight = floor((texel - base) * 16.0) / 16.0;
-        vec4 smoothSum = vec4(0.0);
-        [[dont_unroll]] for (int i = 0; i < 16; i++)
+        // Columns and rows: corner 0 and 1 less a quarter texel, then plus a quarter.
+        const vec4 parts = vec4(-0.25, 0.75, 0.25, 1.25);
+        ivec4 px = ivec4(floor((base.x + parts) * GS_SCALE + vec4(0.5)));
+        ivec4 py = ivec4(floor((base.y + parts) * GS_SCALE + vec4(0.5)));
+        for (int i = 0; i < 4; i++)
         {
-            vec2 corner = vec2(float(i & 1), float((i >> 1) & 1));
-            vec2 part = vec2(float((i >> 2) & 1), float(i >> 3)) * 0.5 - vec2(0.25);
-            vec2 w = mix(vec2(1.0) - weight, weight, corner);
-            ivec2 at = ivec2(floor((base + corner + part) * GS_SCALE + vec2(0.5)));
-            smoothSum += HiResRtFetch(HiResTexel(at.x, ox, texW, wms, minu, maxu),
-                HiResTexel(at.y, oy, texH, wmt, minv, maxv)) * (w.x * w.y * 0.25);
+            px[i] = HiResTexel(px[i], ox, texW, wms, minu, maxu);
+            py[i] = HiResTexel(py[i], oy, texH, wmt, minv, maxv);
+        }
+        vec4 smoothSum = vec4(0.0);
+        [[unroll]] for (int i = 0; i < 16; i++)
+        {
+            float wx = (i & 1) != 0 ? weight.x : 1.0 - weight.x, wy = (i & 2) != 0 ? weight.y : 1.0 - weight.y;
+            smoothSum += HiResRtFetch(px[(i & 1) | ((i >> 1) & 2)], py[((i >> 1) & 1) | ((i >> 2) & 2)]) * (wx * wy * 0.25);
         }
         return smoothSum;
     }
@@ -855,7 +876,7 @@ vec4 FastSampleImage(vec2 uvTexel, int texW, int texH, bool linear)
 
 vec4 ApplyAa1Coverage(vec4 c)
 {
-    if (u_misc.z == 0u || u_misc.w != 2u)
+    if (u_misc.z == 0u || GS_PRIM != 2u)
         return c;
 
     float edge = min(v_bary.x, min(v_bary.y, v_bary.z));
@@ -899,17 +920,19 @@ void main()
     vec4 c = v_color;
     WriteGsDepth();
 
+#ifndef GS_TARGET
     if (u_misc.x >= 2u)
     {
         uint line = uint(GS_PIXEL_OF(gl_FragCoord.xy).y) & 1u;
         if ((u_misc.x == 2u && line == 0u) || (u_misc.x == 3u && line == 1u))
             discard;
     }
+#endif
 
-    if ((u_clamp.w & 1u) != 0u)
+    if ((GS_TEX_FLAGS & 1u) != 0u)
     {
         vec2 uvTexel;
-        if ((u_clamp.w & 2u) != 0u)
+        if ((GS_TEX_FLAGS & 2u) != 0u)
             uvTexel = v_uv;
         else
             uvTexel = StqTexel(v_stq, vec2(u_tex0.w & 0xFFFFu, u_tex0.w >> 16));
@@ -918,7 +941,7 @@ void main()
         // back to the native GS sample repeats one low-resolution texel across the
         // enlarged image, discarding the detail internal resolution is meant to keep.
         // Rebuild the continuous UV from the sprite's original (unsnapped) corners.
-        if (u_resolution.z != 0.0 && u_misc.w == 3u)
+        if (u_resolution.z != 0.0 && GS_PRIM == 3u)
         {
             float bx = dFdx(v_bary.x), by = dFdy(v_bary.y);
             vec2 slope = vec2(bx != 0.0 ? dFdx(uvTexel.x) / bx : 0.0, by != 0.0 ? dFdy(uvTexel.y) / by : 0.0);
@@ -944,10 +967,10 @@ void main()
         // with its corners on whole GS pixels: the sample point of a pixel that a corner cuts
         // lies outside the triangle, on a texel the GS never reads.
         vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
-        bool oneToOne = GS_SCALE > 1.0 && (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && GS_TEX_SCALE == 1.0 && !UseLinearFilter(v_stq.z) &&
+        bool oneToOne = GS_SCALE > 1.0 && (GS_PRIM == 3u || (GS_PRIM == 2u && v_bary == vec3(0.0))) && GS_TEX_SCALE == 1.0 && !UseLinearFilter(v_stq.z) &&
             abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
             abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
-        if ((u_clamp.w & 256u) != 0u || oneToOne)
+        if ((GS_TEX_FLAGS & 256u) != 0u || oneToOne)
         {
             // From this fragment to its GS pixel's sample point, n + 0.05/16. The vertex stage
             // puts GS position p at fragment coordinate (p - 0.05/16) * GS_SCALE + 0.5
@@ -968,18 +991,20 @@ void main()
 
         // Alpha stored as byte / 255 (target or decoded texture) to the 0x80 = 1.0 domain,
         // unless it comes from TEXA (64: CT24; 512: CT16 bit 15, expanded per texel).
-        if ((u_clamp.w & 64u) != 0u)
+        if ((GS_TEX_FLAGS & 64u) != 0u)
         {
             bool rgbZero = all(equal(tex.rgb, vec3(0.0)));
             tex.a = (u_texa.z != 0u && rgbZero) ? 0.0 : float(u_texa.x) / 128.0;
         }
-        else if ((u_clamp.w & 512u) == 0u)
+        else if ((GS_TEX_FLAGS & 512u) == 0u)
             tex.a *= (255.0 / 128.0);
 
         c = FastApplyTfx(v_color, tex);
     }
 
+#ifndef GS_TARGET
     c = ApplyAa1Coverage(c);
+#endif
 
     if (u_test.x != 0u)
     {
@@ -1002,8 +1027,10 @@ void main()
         else { if (pass) discard; }
     }
 
+#ifndef GS_TARGET
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
+#endif
 
     o_color = FinishGsPixel(c, vec4(0.0), ivec2(gl_FragCoord.xy));
 #ifdef GS_DUAL_SOURCE
@@ -1205,7 +1232,7 @@ vec4 SampleGsTextureLevel(vec2 uvTexel, uint level)
     uint maxV = (u_clamp.z >> 16) >> shift;
     int u = ClampCoord(int(floor(uvTexel.x)), texW, u_clamp.x & 0xFFFFu, minU, maxU);
     int v = ClampCoord(int(floor(uvTexel.y)), texH, u_clamp.x >> 16, minV, maxV);
-    if ((u_clamp.w & 128u) != 0u)
+    if ((GS_TEX_FLAGS & 128u) != 0u)
     {
         int offsetY = 0;
         for (uint i = 0u; i < shift; i++)
@@ -1214,6 +1241,9 @@ vec4 SampleGsTextureLevel(vec2 uvTexel, uint level)
         decoded.a *= 255.0 / 128.0;
         return decoded;
     }
+#ifdef GS_TARGET
+    return vec4(0.0);
+#else
     uvec2 baseWidth = GetMipBaseWidth(level);
     uint tbp = baseWidth.x;
     uint tbw = max(baseWidth.y, 1u);
@@ -1244,6 +1274,7 @@ vec4 SampleGsTextureLevel(vec2 uvTexel, uint level)
     else
         p = VramLoad(PixelAddress32Ex(u, v, tbp, tbw, false));
     return NativeToFloat(p);
+#endif
 }
 
 // Every raw-VRAM (and decoded-mip) texel read goes through the ONE call to
@@ -1335,6 +1366,17 @@ vec4 DecodeLiveHighLane(vec4 source)
 // clamp choose GS texels as the GS does. At scale 1 it is the GS sampling.
 int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
 {
+#ifndef GS_TARGET
+    if (mode == 1u || mode == 2u)
+#endif
+    {
+        // The image pixels of the first and last texel, the same for the whole draw.
+        int firstTexel = mode == 1u ? 0 : int(minv);
+        int lastTexel = mode == 1u ? size - 1 : max(firstTexel, int(maxv));
+        int least = int(ceil((float(firstTexel + off) - 0.003125) * GS_SCALE));
+        int most = max(least, int(ceil((float(lastTexel + off + 1) - 0.003125) * GS_SCALE)) - 1);
+        return clamp(px, least, most);
+    }
     int a = int(floor(float(px) / GS_SCALE + 0.003125));
     int q = a - off;
     int qc = ClampCoord(q, size, mode, minv, maxv);
@@ -1342,9 +1384,7 @@ int HiResTexel(int px, int off, int size, uint mode, uint minv, uint maxv)
         return px;
     int lo = int(ceil((float(qc + off) - 0.003125) * GS_SCALE));
     int hi = max(lo, int(ceil((float(qc + off + 1) - 0.003125) * GS_SCALE)) - 1);
-    // Clamped: the clamped-to texel's near edge. Repeated: the same place in the texel.
-    if (mode == 1u || mode == 2u)
-        return qc > q ? lo : hi;
+    // Repeated: the same place in the texel.
     int first = int(ceil((float(a) - 0.003125) * GS_SCALE));
     return clamp(lo + (px - first), lo, hi);
 }
@@ -1356,7 +1396,7 @@ vec4 HiResRtFetch(int x, int y)
         return vec4(0.0);
     vec4 c = texelFetch(u_rtTexture, clamp(ivec2(x, y), ivec2(0), sz - ivec2(1)), 0);
     // A palette index in the alpha byte: looked up per texel, before any filter, as the GS does.
-    if ((u_clamp.w & 32u) != 0u)
+    if ((GS_TEX_FLAGS & 32u) != 0u)
         return DecodeLiveHighLane(c);
     return ExpandResident16Texa(c);
 }
@@ -1375,9 +1415,7 @@ vec4 HiResRtFetch(int x, int y)
 vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
     uint wms, uint wmt, uint minu, uint maxu, uint minv, uint maxv)
 {
-    // Bilinear: the texel and, where the position has a fraction, its right / lower
-    // neighbours -- fetched at one call site (every inlined copy of a fetch is compiled
-    // again in every pipeline), combined as ever.
+    // Bilinear: the texel and, where the position has a fraction, its right / lower neighbours.
     ivec2 p = ivec2(floor(pixel));
     vec2 f = fract(pixel);
     bool needX = f.x >= 0.00001, needY = f.y >= 0.00001;
@@ -1385,21 +1423,12 @@ vec4 HiResFilteredFetch(vec2 pixel, int ox, int oy, int texW, int texH,
     int y0 = HiResTexel(p.y, oy, texH, wmt, minv, maxv);
     int x1 = needX ? HiResTexel(p.x + 1, ox, texW, wms, minu, maxu) : x0;
     int y1 = needY ? HiResTexel(p.y + 1, oy, texH, wmt, minv, maxv) : y0;
-    vec4 c00 = vec4(0.0), c10 = vec4(0.0), c01 = vec4(0.0), c11 = vec4(0.0);
-    for (int i = 0; i < 4; i++)
-    {
-        bool right = (i & 1) != 0, lower = (i & 2) != 0;
-        if ((right && !needX) || (lower && !needY))
-            continue;
-        vec4 t = HiResRtFetch(right ? x1 : x0, lower ? y1 : y0);
-        if (i == 0) c00 = t; else if (i == 1) c10 = t; else if (i == 2) c01 = t; else c11 = t;
-    }
+    vec4 c00 = HiResRtFetch(x0, y0);
     if (!needX && !needY)
         return c00;
-    if (!needY)
-        return mix(c00, c10, f.x);
-    if (!needX)
-        return mix(c00, c01, f.y);
+    vec4 c10 = HiResRtFetch(x1, y0), c01 = HiResRtFetch(x0, y1), c11 = HiResRtFetch(x1, y1);
+    if (!needX) f.x = 0.0;
+    if (!needY) f.y = 0.0;
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
@@ -1462,8 +1491,10 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // Nearest selection uses the GS subpixel rule without the half texel.
     float sampleOrigin = linear ? 0.503125 : 0.003125;
     vec2 source = (uvTexel + vec2(ox, oy) - vec2(sampleOrigin)) * GS_SCALE;
+#ifndef GS_TARGET
     if (!linear)
         return NearestTexelLocal(uvTexel, ox, oy, texW, texH, wms, wmt, minu, maxu, minv, maxv);
+#endif
 
     vec2 dx = dFdx(source);
     vec2 dy = dFdy(source);
@@ -1475,7 +1506,7 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // with its neighbours it makes a smooth ramp only because the GS spreads each over a whole
     // texel. Sharp taps show as separate outlines around everything, so it keeps the GS filter.
     bool blurTap = false;
-    if (u_misc.w == 3u)
+    if (GS_PRIM == 3u)
     {
         vec2 off = source / GS_SCALE - (gl_FragCoord.xy - vec2(0.5)) / GS_SCALE;
         vec2 part = fract(off);
@@ -1498,22 +1529,27 @@ vec4 SampleTargetHiRes(vec2 uvTexel, int texW, int texH, bool linear)
     // detail its few texels cannot hold, and what is a soft glow on the GS lies over the
     // frame as a second, sharp picture. Each GS texel is the mean of the render pixels
     // around its sample point. (A step of nothing is one texel read as a flat colour.)
-    if (blurTap || (u_misc.w == 3u && GS_SCALE > 1.0 &&
+    if (blurTap || (GS_PRIM == 3u && GS_SCALE > 1.0 &&
         max(abs(dx.x), abs(dx.y)) < 0.34 && max(abs(dy.x), abs(dy.y)) < 0.34 &&
         max(abs(dx.x), abs(dx.y)) > 0.01 && max(abs(dy.x), abs(dy.y)) > 0.01))
     {
         vec2 texel = source / GS_SCALE;
         vec2 base = floor(texel);
         vec2 weight = floor((texel - base) * 16.0) / 16.0;
-        vec4 smoothSum = vec4(0.0);
-        [[dont_unroll]] for (int i = 0; i < 16; i++)
+        // Columns and rows: corner 0 and 1 less a quarter texel, then plus a quarter.
+        const vec4 parts = vec4(-0.25, 0.75, 0.25, 1.25);
+        ivec4 px = ivec4(floor((base.x + parts) * GS_SCALE + vec4(0.5)));
+        ivec4 py = ivec4(floor((base.y + parts) * GS_SCALE + vec4(0.5)));
+        for (int i = 0; i < 4; i++)
         {
-            vec2 corner = vec2(float(i & 1), float((i >> 1) & 1));
-            vec2 part = vec2(float((i >> 2) & 1), float(i >> 3)) * 0.5 - vec2(0.25);
-            vec2 w = mix(vec2(1.0) - weight, weight, corner);
-            ivec2 at = ivec2(floor((base + corner + part) * GS_SCALE + vec2(0.5)));
-            smoothSum += HiResRtFetch(HiResTexel(at.x, ox, texW, wms, minu, maxu),
-                HiResTexel(at.y, oy, texH, wmt, minv, maxv)) * (w.x * w.y * 0.25);
+            px[i] = HiResTexel(px[i], ox, texW, wms, minu, maxu);
+            py[i] = HiResTexel(py[i], oy, texH, wmt, minv, maxv);
+        }
+        vec4 smoothSum = vec4(0.0);
+        [[unroll]] for (int i = 0; i < 16; i++)
+        {
+            float wx = (i & 1) != 0 ? weight.x : 1.0 - weight.x, wy = (i & 2) != 0 ? weight.y : 1.0 - weight.y;
+            smoothSum += HiResRtFetch(px[(i & 1) | ((i >> 1) & 2)], py[((i >> 1) & 1) | ((i >> 2) & 2)]) * (wx * wy * 0.25);
         }
         return smoothSum;
     }
@@ -1582,7 +1618,7 @@ vec4 SampleDecodedGsTextureLinear(vec2 uvTexel, int texW, int texH)
 
 vec4 ApplyAa1Coverage(vec4 c)
 {
-    if (u_misc.z == 0u || u_misc.w != 2u)
+    if (u_misc.z == 0u || GS_PRIM != 2u)
         return c;
 
     float edge = min(v_bary.x, min(v_bary.y, v_bary.z));
@@ -1630,9 +1666,14 @@ void main()
 {
     vec4 c = v_color;
     // A 16-bit copy under a bit mask, nothing else (ShaderWriteMasks bit 17).
+#ifdef GS_TARGET
+    const bool bitCopy = false;
+#else
     bool bitCopy = (u_depth.w & 0x20000u) != 0u;
+#endif
     WriteGsDepth();
 
+#ifndef GS_TARGET
     // SCANMSK: 2 = skip even lines, 3 = skip odd lines (interlaced field draws).
     if (u_misc.x >= 2u)
     {
@@ -1640,6 +1681,7 @@ void main()
         if ((u_misc.x == 2u && line == 0u) || (u_misc.x == 3u && line == 1u))
             discard;
     }
+#endif
 
 #ifdef GS_OWN_TEXEL
     // Every fragment samples the pixel it writes (batchOwnPixels): one read of the target
@@ -1650,6 +1692,7 @@ void main()
     vec4 dst = imageLoad(u_target, pix);
     c = ApplyGsTfx(v_color, vec4(dst.rgb, dst.a * (255.0 / 128.0)));
 #else
+#ifndef GS_TARGET
     if ((u_depth.w & 0x40000u) != 0u)
     {
         // The copy moves whole GS pixels, all by u_texRange.xy: NearestTexelLocal's image pixel,
@@ -1665,11 +1708,13 @@ void main()
         ivec2 sz = textureSize(u_rtTexture, 0);
         c = ExpandResident16Texa(texelFetch(u_rtTexture, clamp(clamp(at, lo, hi), ivec2(0), sz - ivec2(1)), 0));
     }
-    else if ((u_clamp.w & 1u) != 0u) // textured
+    else
+#endif
+    if ((GS_TEX_FLAGS & 1u) != 0u) // textured
     {
         vec2 uvTexel;
         float textureQ = v_stq.z == 0.0 ? 1.0 : v_stq.z;
-        if ((u_clamp.w & 2u) != 0u) // FST: raw UV texels
+        if ((GS_TEX_FLAGS & 2u) != 0u) // FST: raw UV texels
             uvTexel = v_uv;
         else
             uvTexel = StqTexel(v_stq, vec2(u_tex0.w & 0xFFFFu, u_tex0.w >> 16));
@@ -1678,7 +1723,7 @@ void main()
         // back to the native GS sample repeats one low-resolution texel across the
         // enlarged image, discarding the detail internal resolution is meant to keep.
         // Rebuild the continuous UV from the sprite's original (unsnapped) corners.
-        if (u_resolution.z != 0.0 && u_misc.w == 3u)
+        if (u_resolution.z != 0.0 && GS_PRIM == 3u)
         {
             float bx = dFdx(v_bary.x), by = dFdy(v_bary.y);
             vec2 slope = vec2(bx != 0.0 ? dFdx(uvTexel.x) / bx : 0.0, by != 0.0 ? dFdy(uvTexel.y) / by : 0.0);
@@ -1707,11 +1752,11 @@ void main()
         if (GS_SCALE > 1.0 && GS_TEX_SCALE == 1.0)
         {
             vec2 oneDx = dFdx(uvTexel) * GS_SCALE, oneDy = dFdy(uvTexel) * GS_SCALE;
-            oneToOne = (u_misc.w == 3u || (u_misc.w == 2u && v_bary == vec3(0.0))) && !UseLinearFilter(textureQ) &&
+            oneToOne = (GS_PRIM == 3u || (GS_PRIM == 2u && v_bary == vec3(0.0))) && !UseLinearFilter(textureQ) &&
                 abs(abs(oneDx.x) - 1.0) < 0.001 && abs(oneDx.y) < 0.001 &&
                 abs(abs(oneDy.y) - 1.0) < 0.001 && abs(oneDy.x) < 0.001;
         }
-        if ((u_clamp.w & 256u) != 0u || oneToOne)
+        if ((GS_TEX_FLAGS & 256u) != 0u || oneToOne)
         {
             // From this fragment to its GS pixel's sample point, n + 0.05/16. The vertex stage
             // puts GS position p at fragment coordinate (p - 0.05/16) * GS_SCALE + 0.5
@@ -1723,8 +1768,8 @@ void main()
         // Only the texels the rectangle's GS pixels read (as in the fast variant above).
         uvTexel = clamp(uvTexel, u_texRange.xy, u_texRange.zw);
         vec4 tex;
-        bool decodedMip = (u_clamp.w & 128u) != 0u;
-        if (decodedMip || (u_clamp.w & 8u) == 0u)
+        bool decodedMip = (GS_TEX_FLAGS & 128u) != 0u;
+        if (decodedMip || (GS_TEX_FLAGS & 8u) == 0u)
         {
             // Raw GS VRAM (or the decoded mip chain): the single filtered-read site.
             uint mmin = u_rtTex.w;
@@ -1756,17 +1801,17 @@ void main()
                 ivec2 sourcePix = ivec2(su, sv) + ivec2(u_texSource.xy);
                 tex = SafeRtFetch(sourcePix);
             }
-            if ((u_clamp.w & 32u) != 0u)
+            if ((GS_TEX_FLAGS & 32u) != 0u)
             {
                 if (GS_TEX_SCALE == 1.0) // else looked up per texel (HiResRtFetch)
                     tex = DecodeLiveHighLane(tex);
             }
-            else if ((u_clamp.w & 64u) != 0u)
+            else if ((GS_TEX_FLAGS & 64u) != 0u)
             {
                 bool rgbZero = all(equal(tex.rgb, vec3(0.0)));
                 tex.a = (u_texa.z != 0u && rgbZero) ? 0.0 : float(u_texa.x) / 128.0;
             }
-            else if ((u_clamp.w & 512u) == 0u)
+            else if ((GS_TEX_FLAGS & 512u) == 0u)
                 tex.a = tex.a * (255.0 / 128.0);
         }
         // DECAL with the texel's alpha is the texel.
@@ -1777,7 +1822,9 @@ void main()
     }
 #endif
 
+#ifndef GS_TARGET
     c = ApplyAa1Coverage(c);
+#endif
 
     bool afailFragment = false;
     // GS alpha test: integer compare of the 0..255 source alpha against AREF.
@@ -1869,8 +1916,10 @@ void main()
     }
 
     // PS2 fog: Cv = (Cs*FOG + FOGCOL*(255-FOG) + 127) / 255, FOG per vertex.
+#ifndef GS_TARGET
     if (u_misc.y != 0u)
         c.rgb = clamp(c.rgb * v_fog + u_fogColor.rgb * (1.0 - v_fog) + vec3(127.0 / (255.0 * 255.0)), 0.0, 1.0);
+#endif
 
     if (bitCopy)
     {

@@ -160,12 +160,93 @@ namespace PX86.PS2Emulator.EE
             }
         }
 
+        // Emptied by counting on, not by clearing: a block uses a few entries of a table this large.
+        internal sealed class IndexTable
+        {
+            internal const int MaxEntries = 8192;
+            private const int Mask = 2 * MaxEntries - 1;
+
+            private struct Slot
+            {
+                public int Key, Value;
+                public uint Use;
+            }
+
+            private readonly Slot[] _slots = new Slot[Mask + 1];
+            private uint _use = 1;
+
+            public int Count { get; private set; }
+
+            public void Clear()
+            {
+                Count = 0;
+                if (++_use == 0)
+                {
+                    Array.Clear(_slots);
+                    _use = 1;
+                }
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            private int Find(int key, out bool found)
+            {
+                Slot[] slots = _slots;
+                int at = key & Mask;
+                for (; slots[at].Use == _use; at = (at + 1) & Mask)
+                    if (slots[at].Key == key) { found = true; return at; }
+                found = false;
+                return at;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            public bool Contains(int key)
+            {
+                Find(key, out bool found);
+                return found;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            public bool TryGetValue(int key, out int value)
+            {
+                int at = Find(key, out bool found);
+                value = found ? _slots[at].Value : 0;
+                return found;
+            }
+
+            // Whether the key is new. The caller keeps within MaxEntries.
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            public bool Set(int key, int value)
+            {
+                int at = Find(key, out bool found);
+                _slots[at] = new Slot { Key = key, Value = value, Use = _use };
+                if (!found) Count++;
+                return !found;
+            }
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+            public bool Remove(int key)
+            {
+                int hole = Find(key, out bool found);
+                if (!found) return false;
+                // Entries that were pushed past the hole move back into it.
+                for (int at = (hole + 1) & Mask; _slots[at].Use == _use; at = (at + 1) & Mask)
+                {
+                    int home = _slots[at].Key & Mask;
+                    if (((at - home) & Mask) < ((at - hole) & Mask)) continue;
+                    _slots[hole] = _slots[at];
+                    hole = at;
+                }
+                _slots[hole].Use = 0;
+                Count--;
+                return true;
+            }
+        }
+
         internal sealed class IndexSet
         {
             private const int MaxEntries = 8192;
             private readonly int[] _items = new int[MaxEntries];
-            private readonly System.Collections.Generic.HashSet<int> _present =
-                new System.Collections.Generic.HashSet<int>(MaxEntries);
+            private readonly IndexTable _present = new IndexTable();
 
             public int Count { get; private set; }
             public int this[int index] => _items[index];
@@ -186,7 +267,7 @@ namespace PX86.PS2Emulator.EE
                 if (_present.Contains(value)) return false;
                 if (Count == _items.Length)
                     throw new InvalidOperationException("EE JIT fixed scanner index-set exhausted.");
-                _present.Add(value);
+                _present.Set(value, 0);
                 _items[Count++] = value;
                 return true;
             }
@@ -213,8 +294,7 @@ namespace PX86.PS2Emulator.EE
             private const int MaxEntries = 8192;
             private readonly int[] _keys = new int[MaxEntries];
             private readonly int[] _values = new int[MaxEntries];
-            private readonly System.Collections.Generic.Dictionary<int, int> _positions =
-                new System.Collections.Generic.Dictionary<int, int>(MaxEntries);
+            private readonly IndexTable _positions = new IndexTable();
             public int Count { get; private set; }
 
             public IndexMap(int capacity) { }
@@ -237,7 +317,7 @@ namespace PX86.PS2Emulator.EE
                 }
                 if (Count == _keys.Length)
                     throw new InvalidOperationException("EE JIT fixed scanner index-map exhausted.");
-                _positions.Add(key, Count);
+                _positions.Set(key, Count);
                 _keys[Count] = key;
                 _values[Count] = value;
                 Count++;

@@ -496,7 +496,8 @@ namespace PX86.PS2Emulator.EE
         {
             private const int MaxEntries = 8192;
             private int _min, _max;
-            private readonly System.Collections.Generic.HashSet<int> _values = new System.Collections.Generic.HashSet<int>(MaxEntries);
+            private readonly IndexTable _values = new IndexTable();
+            private readonly int[] _items = new int[MaxEntries];
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             public void Reset(int min, int max)
@@ -510,9 +511,11 @@ namespace PX86.PS2Emulator.EE
             public void Add(int value)
             {
                 if (value < _min || value > _max) return;
-                if (_values.Count == MaxEntries && !_values.Contains(value))
+                if (_values.Contains(value)) return;
+                if (_values.Count == MaxEntries)
                     throw new InvalidOperationException("EE JIT fixed index-set workspace exhausted.");
-                _values.Add(value);
+                _items[_values.Count] = value;
+                _values.Set(value, 0);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -524,8 +527,7 @@ namespace PX86.PS2Emulator.EE
             public void CopySortedTo(IndexBuffer destination)
             {
                 destination.SetLength(_values.Count);
-                int i = 0;
-                foreach (int value in _values) destination[i++] = value;
+                for (int i = 0; i < destination.Length; i++) destination[i] = _items[i];
                 destination.Sort();
             }
         }
@@ -558,7 +560,7 @@ namespace PX86.PS2Emulator.EE
         {
             private const int MaxEntries = 8192;
             private int _min, _max;
-            private readonly System.Collections.Generic.Dictionary<int, int> _values = new System.Collections.Generic.Dictionary<int, int>(MaxEntries);
+            private readonly IndexTable _values = new IndexTable();
 
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             public void Reset(int min, int max)
@@ -574,9 +576,9 @@ namespace PX86.PS2Emulator.EE
                 {
                     if (key < _min || key > _max)
                         throw new IndexOutOfRangeException();
-                    if (_values.Count == MaxEntries && !_values.ContainsKey(key))
+                    if (_values.Count == MaxEntries && !_values.Contains(key))
                         throw new InvalidOperationException("EE JIT fixed label workspace exhausted.");
-                    _values[key] = value;
+                    _values.Set(key, value);
                 }
             }
 
@@ -899,14 +901,21 @@ namespace PX86.PS2Emulator.EE
             {
                 if (!cache.IsCached(k) || (joins != null && joins.Contains(k)))
                     break;
-                ref R5900.ICacheEntry n = ref cache[k];
-                uint reads = GprCacheReadMask(ref n) & ~overwritten;
+                ref DecodedOps.GprFacts facts = ref cache.Facts(k);
+                if (!facts.Known)
+                {
+                    ref R5900.ICacheEntry n = ref cache[k];
+                    facts.Reads = GprCacheReadMask(ref n);
+                    facts.Writes = GetPotentialGprWriteMask(ref n);
+                    facts.Ends = n.Index == -2 ? IsNativeBranch(ref n) : !IsGprCachePreserving(ref n);
+                    facts.Known = true;
+                }
+                uint reads = facts.Reads & ~overwritten;
                 want |= reads;
                 if (k <= index + 4)
                     near |= reads;
-                overwritten |= GetPotentialGprWriteMask(ref n);
-                if (n.Index == -2 ? IsNativeBranch(ref n) : !IsGprCachePreserving(ref n) &&
-                    (joins == null || !KeepsGprCachePast(cache, k)))
+                overwritten |= facts.Writes;
+                if (facts.Ends && (joins == null || cache[k].Index == -2 || !KeepsGprCachePast(cache, k)))
                     break;
             }
             p.GprCacheNearMask = near;

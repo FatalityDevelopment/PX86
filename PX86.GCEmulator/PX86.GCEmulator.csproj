@@ -17,6 +17,6 @@
     <EmbeddedResource Include="GX/Vulkan/Draw.frag.spv" />
   </ItemGroup>
   <Target Name="DeployConsoleBackend" AfterTargets="Build" Condition="'$(ArtifactsPath)' == ''">
-    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/net10.0/" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(MSBuildProjectDirectory)/../PX86/bin/$(Configuration)/$(ConsoleFolder)/" SkipUnchangedFiles="true" />
   </Target>
 </Project>

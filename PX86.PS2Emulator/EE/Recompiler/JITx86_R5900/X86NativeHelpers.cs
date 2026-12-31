@@ -15,24 +15,10 @@ namespace PX86.PS2Emulator.EE
         /// </summary>
         internal static unsafe class X86NativeHelpers
         {
-            private const uint MEM_COMMIT = 0x1000;
-            private const uint MEM_RESERVE = 0x2000;
-            private const uint PAGE_EXECUTE_READWRITE = 0x40;
 
-            private const int PROT_READ = 1;
-            private const int PROT_WRITE = 2;
-            private const int PROT_EXEC = 4;
-            private const int MAP_PRIVATE = 2;
-            private const int MAP_ANON = 0x20;
 
             private static readonly object InitLock = new object();
             private static nint copyRoutine;
-
-            [DllImport("kernel32", SetLastError = true)]
-            private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocationType, uint protect);
-
-            [DllImport("libc", SetLastError = true)]
-            private static extern IntPtr mmap(IntPtr address, UIntPtr length, int protect, int flags, int fd, IntPtr offset);
 
             internal static void Initialize()
             {
@@ -95,11 +81,9 @@ namespace PX86.PS2Emulator.EE
 
             private static IntPtr AllocateExecutable(int size)
             {
-                IntPtr memory = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
-                    ? VirtualAlloc(IntPtr.Zero, (UIntPtr)(uint)size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
-                    : mmap(IntPtr.Zero, (UIntPtr)(uint)size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, IntPtr.Zero);
+                IntPtr memory = SystemMemory.Allocate((nuint)size, executable: true);
 
-                if (memory == IntPtr.Zero || memory.ToInt64() == -1)
+                if (memory == IntPtr.Zero)
                     throw new InvalidOperationException("JITx86 native helper allocation failed.");
 
                 return memory;

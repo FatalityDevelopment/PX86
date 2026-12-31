@@ -136,7 +136,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // SmartRunX86Chain. It performs its own running/re-entrancy gate and debt
             // derivation, then joins the shared smart prologue.
             int syncEntry = x.Position;
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.CmpMem32Imm8(R11, St.Running, 0);
             int syncIdle = x.JzRel32Placeholder();
             x.CmpMem32Imm8(R11, St.InRun, 0);
@@ -154,7 +154,7 @@ namespace PX86.PS2Emulator.VU.VU1
             int runEntry = x.Position;
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.Mov32(RDX, R11, St.Count);
             x.Sub32RegReg(RCX, RDX);
             // Clamp signed modular debt, not the unsigned clock values themselves.
@@ -194,8 +194,8 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(mxcsrAlreadySet, x.Position);
 
             x.MovReg32Reg32(Reg.Limit, RCX);              // invocation budget for now
-            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers);
-            x.MovReg64Imm64(Reg.State, (long)_vu.runState);
+            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers + Vu.Base);
+            x.MovReg64Imm64(Reg.State, (long)_vu.runState + St.Base);
 
             x.MovdquStore(X64Reg.RSP, Reg.SavedAccXmm, Reg.AccXmm);
             x.MovdquStore(X64Reg.RSP, Reg.SavedQXmm, Reg.QXmm);
@@ -365,7 +365,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.AddRspImm32(8);
             x.Cmp32Imm(RAX, 0);
             int xgkickToExit = x.JzRel32Placeholder();
-            // RBP is nonvolatile and still holds the invocation's transient COUNT target.
+            // R14 is nonvolatile and still holds the invocation's transient COUNT target.
             x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.BudgetExpired);
             int xgkickToDispatch = x.JmpRel32Placeholder();
 

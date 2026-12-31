@@ -8,16 +8,6 @@ namespace PX86.N64Emulator
     {
         public static unsafe class JITx86ExecutableMemory
         {
-            private const uint MEM_COMMIT = 0x1000;
-            private const uint MEM_RESERVE = 0x2000;
-            private const uint PAGE_NOACCESS = 0x01;
-            private const uint PAGE_EXECUTE_READWRITE = 0x40;
-            private const int PROT_NONE = 0;
-            private const int PROT_READ = 1;
-            private const int PROT_WRITE = 2;
-            private const int PROT_EXEC = 4;
-            private const int MAP_PRIVATE = 2;
-            private const int MAP_ANON = 0x20;
 
             // Large enough to amortize OS executable-memory allocation across thousands of
             // ordinary blocks without committing an excessive amount at JIT initialization.
@@ -397,9 +387,6 @@ namespace PX86.N64Emulator
                 return slot;
             }
 
-            [DllImport("kernel32", SetLastError = true)]
-            private static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocationType, uint protect);
-
             [DllImport("ntdll.dll")]
             private static extern int RtlAddGrowableFunctionTable(
                 out IntPtr dynamicTable,
@@ -415,16 +402,6 @@ namespace PX86.N64Emulator
             [DllImport("ntdll.dll")]
             private static extern void RtlDeleteGrowableFunctionTable(IntPtr dynamicTable);
 
-            [DllImport("kernel32", SetLastError = true)]
-            private static extern bool VirtualFree(IntPtr address, UIntPtr size, uint freeType);
-
-            private const uint MEM_DECOMMIT = 0x4000;
-
-            [DllImport("libc", SetLastError = true)]
-            private static extern IntPtr mmap(IntPtr address, UIntPtr length, int protect, int flags, int fd, IntPtr offset);
-
-            [DllImport("libc", SetLastError = true)]
-            private static extern int mprotect(IntPtr address, UIntPtr length, int protect);
 
             // Compatibility path for the legacy native chain emitter. Its prologue is:
             // push RBX/RBP/RSI/RDI/R12/R13/R14/R15; sub RSP, 0x28.
@@ -603,13 +580,13 @@ namespace PX86.N64Emulator
                     releasedSlabs[i] = releasedSlabs[releasedSlabs.Count - 1];
                     releasedSlabs.RemoveAt(releasedSlabs.Count - 1);
                     if (!slab.Committed)
-                        CommitSlab(slab.Base, slab.Size, windows);
+                        CommitSlab(slab.Base, slab.Size);
                     slab.Committed = true;
                     slab.Rearm(windows);
                     break;
                 }
                 if (slab == null)
-                    slab = new ExecutableSlab(AllocateArenaSlab(slabSize, windows), slabSize, windows);
+                    slab = new ExecutableSlab(AllocateArenaSlab(slabSize), slabSize, windows);
                 slab.Group = group;
                 if (slabCount == slabs.Length)
                 {
@@ -624,17 +601,15 @@ namespace PX86.N64Emulator
             }
 
 
-            private static IntPtr AllocateArenaSlab(int slabSize, bool windows)
+            private static IntPtr AllocateArenaSlab(int slabSize)
             {
                 slabSize = AlignUp(slabSize, AllocationGranularity);
 
                 if (executableArenaBase == IntPtr.Zero)
                 {
-                    executableArenaBase = windows
-                        ? VirtualAlloc(IntPtr.Zero, (UIntPtr)(uint)ExecutableArenaSize, MEM_RESERVE, PAGE_NOACCESS)
-                        : mmap(IntPtr.Zero, (UIntPtr)(uint)ExecutableArenaSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, IntPtr.Zero);
+                    executableArenaBase = SystemMemory.Reserve(ExecutableArenaSize);
 
-                    if (executableArenaBase == IntPtr.Zero || executableArenaBase.ToInt64() == -1)
+                    if (executableArenaBase == IntPtr.Zero)
                         throw new InvalidOperationException("JITx86 executable arena reservation failed.");
                 }
 
@@ -643,40 +618,28 @@ namespace PX86.N64Emulator
                     throw new InvalidOperationException("JITx86 executable arena is full.");
 
                 IntPtr address = IntPtr.Add(executableArenaBase, arenaOffset);
-                CommitSlab(address, slabSize, windows);
+                CommitSlab(address, slabSize);
                 executableArenaUsed = arenaOffset + slabSize;
                 return address;
             }
 
-            private static void CommitSlab(IntPtr address, int slabSize, bool windows)
+            private static void CommitSlab(IntPtr address, int slabSize)
             {
-                if (windows)
-                {
-                    IntPtr committed = VirtualAlloc(address, (UIntPtr)(uint)slabSize, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-                    if (committed != address)
-                        throw new InvalidOperationException("JITx86 executable arena commit failed.");
-                }
-                else if (mprotect(address, (UIntPtr)(uint)slabSize, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-                {
-                    throw new InvalidOperationException("JITx86 executable arena protection failed.");
-                }
+                if (!SystemMemory.Commit(address, (nuint)slabSize, executable: true))
+                    throw new InvalidOperationException("JITx86 executable arena commit failed.");
             }
 
             // The game closed: the pages of every slab its CPUs gave back (ReleaseGroup) go to the
             // OS. The arena keeps their addresses, and the next compile that takes one commits it.
             internal static void ReleaseMemory()
             {
-                bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                 lock (AllocationLock)
                 {
                     foreach (ExecutableSlab slab in releasedSlabs)
                     {
                         if (!slab.Committed)
                             continue;
-                        if (windows)
-                            VirtualFree(slab.Base, (UIntPtr)(uint)slab.Size, MEM_DECOMMIT);
-                        else
-                            mprotect(slab.Base, (UIntPtr)(uint)slab.Size, PROT_NONE);
+                        SystemMemory.Decommit(slab.Base, (nuint)slab.Size);
                         slab.Committed = false;
                     }
                 }
@@ -728,22 +691,16 @@ namespace PX86.N64Emulator
                     used = 0;
                     if (committed == 0)
                         return;
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                        VirtualFree(reserved, (UIntPtr)(ulong)committed, MEM_DECOMMIT);
-                    else
-                        mprotect(reserved, (UIntPtr)(ulong)committed, PROT_NONE);
+                    SystemMemory.Decommit(reserved, (nuint)committed);
                     committed = 0;
                 }
 
                 public IntPtr Take(int bytes)
                 {
-                    bool windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
                     if (reserved == IntPtr.Zero)
                     {
-                        reserved = windows
-                            ? VirtualAlloc(IntPtr.Zero, (UIntPtr)(ulong)size, MEM_RESERVE, PAGE_NOACCESS)
-                            : mmap(IntPtr.Zero, (UIntPtr)(ulong)size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, IntPtr.Zero);
-                        if (reserved == IntPtr.Zero || reserved.ToInt64() == -1)
+                        reserved = SystemMemory.Reserve((nuint)size);
+                        if (reserved == IntPtr.Zero)
                             throw new InvalidOperationException("JITx86 resettable arena reservation failed.");
                     }
 
@@ -755,15 +712,8 @@ namespace PX86.N64Emulator
                     {
                         long step = Math.Min(CommitStep, size - committed);
                         IntPtr address = IntPtr.Add(reserved, (int)committed);
-                        if (windows)
-                        {
-                            if (VirtualAlloc(address, (UIntPtr)(ulong)step, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != address)
-                                throw new InvalidOperationException("JITx86 resettable arena commit failed.");
-                        }
-                        else if (mprotect(address, (UIntPtr)(ulong)step, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-                        {
-                            throw new InvalidOperationException("JITx86 resettable arena protection failed.");
-                        }
+                        if (!SystemMemory.Commit(address, (nuint)step, executable: true))
+                            throw new InvalidOperationException("JITx86 resettable arena commit failed.");
                         committed += step;
                     }
 

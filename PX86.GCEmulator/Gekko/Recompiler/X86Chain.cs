@@ -277,7 +277,7 @@ namespace PX86.GCEmulator.Gekko
             MainRamPointer = (nint)cpu.tlb.tableHandles[0].backing32;
             HwRegsPointer = (nint)cpu.tlb.tableHandles[2].backing32;
             InitializeCodeOwners(cpu);
-            executableArena = VirtualAlloc(0, (nuint)ExecutableArenaSize, ReserveOnly, PageNoAccess);
+            executableArena = SystemMemory.Reserve(ExecutableArenaSize);
             executableArenaBase = 0;
             executableArenaUsed = coldArenaUsed = 0;
             executableArenaCommitted = coldArenaCommitted = linkCellsCommitted = 0;
@@ -361,7 +361,7 @@ namespace PX86.GCEmulator.Gekko
             int unwindOffset = (bytes.Length + 3) & ~3;
             int functionOffset = unwindOffset + unwind.Length;
             int allocationSize = checked(functionOffset + runtimeFunctionSize);
-            nint mem = VirtualAlloc(0, (nuint)allocationSize, CommitReserve, PageReadWrite);
+            nint mem = SystemMemory.Allocate((nuint)allocationSize);
             if (mem == 0) return 0;
             Marshal.Copy(bytes, 0, mem, bytes.Length);
             Marshal.Copy(unwind, 0, mem + unwindOffset, unwind.Length);
@@ -369,10 +369,10 @@ namespace PX86.GCEmulator.Gekko
             function[0] = 0;
             function[1] = (uint)bytes.Length;
             function[2] = (uint)unwindOffset;
-            if (!VirtualProtect(mem, (nuint)allocationSize, PageExecuteRead, out _) ||
+            if (!SystemMemory.MakeExecutable(mem, (nuint)allocationSize) ||
                 RtlAddFunctionTable(mem + functionOffset, 1, (ulong)(nuint)mem) == 0)
             {
-                VirtualFree(mem, 0, Release);
+                SystemMemory.Free(mem);
                 return 0;
             }
             unwindTables.Add(mem, mem + functionOffset);
@@ -383,7 +383,7 @@ namespace PX86.GCEmulator.Gekko
         // into its CPU-owned physical cache heads; the code is immutable until
         // the CPU is stopped/reset. The slab is executable for its lifetime,
         // just as the EE JIT executable arena is, avoiding thousands of per-block
-        // VirtualAlloc/VirtualProtect calls and 64 KiB reservation granularity.
+        // system memory calls and 64 KiB reservation granularity.
         // Blocks are JMP targets inside RunX86Chain's frame, not separate unwind
         // frames: only that chain owns registered Windows unwind information.
         private static nint AllocateBlockCode(ReadOnlySpan<byte> bytes)
@@ -421,7 +421,7 @@ namespace PX86.GCEmulator.Gekko
             if (needed <= committed) return true;
             int bytes = (needed - committed + step - 1) & ~(step - 1);
             if (start == ColdArenaStart) bytes = Math.Min(bytes, CodeArenaSize - ColdArenaStart - committed);
-            if (VirtualAlloc(executableArena + start + committed, (nuint)bytes, CommitOnly, PageExecuteReadWrite) == 0) return false;
+            if (!SystemMemory.Commit(executableArena + start + committed, (nuint)bytes, executable: true)) return false;
             committed += bytes;
             return true;
         }
@@ -460,7 +460,7 @@ namespace PX86.GCEmulator.Gekko
             if (address == 0) return;
             if (unwindTables.Remove(address, out nint functionTable))
                 RtlDeleteFunctionTable(functionTable);
-            VirtualFree(address, 0, Release);
+            SystemMemory.Free(address);
         }
 
         // Brings TB/DEC up to the committed Cycles (see RuntimeState.TbSyncCycles).
@@ -774,7 +774,7 @@ namespace PX86.GCEmulator.Gekko
             if (owner != cpu || executableArena == 0) return;
             Invalidate(cpu);
             int kept = (executableArenaBase + 4095) & ~4095;
-            VirtualFree(executableArena + kept, (nuint)(ExecutableArenaSize - kept), Decommit);
+            SystemMemory.Decommit(executableArena + kept, (nuint)(ExecutableArenaSize - kept));
             executableArenaCommitted = kept;
             coldArenaCommitted = 0;
             linkCellsCommitted = 0;
@@ -787,7 +787,7 @@ namespace PX86.GCEmulator.Gekko
             if (owner != null) Invalidate(owner);
             chainEntry = 0; // inside the arena
             if (arenaFunctionTable != 0) { RtlDeleteFunctionTable(arenaFunctionTable); arenaFunctionTable = 0; }
-            if (executableArena != 0) { VirtualFree(executableArena, 0, Release); executableArena = 0; }
+            if (executableArena != 0) { SystemMemory.Free(executableArena); executableArena = 0; }
             ChainLinkPtr = 0;
             if (stampPin.IsAllocated) stampPin.Free();
             if (fifoGatherPin.IsAllocated) fifoGatherPin.Free();

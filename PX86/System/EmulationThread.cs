@@ -59,11 +59,12 @@ namespace PX86
                         if (stopped())
                         {
                             if (call.Take()) call.Run();
-                            else call.Done.Wait();
+                            else while (!call.Done.IsSet) Thread.SpinWait(16);
                             break;
                         }
                         waiting = call; // posted again after it was taken, it does nothing
-                        if (call.Done.Wait(10)) break;
+                        if (call.Done.IsSet) break;
+                        Thread.SpinWait(16);
                         if (Environment.TickCount64 > deadline && call.Take())
                         {
                             waiting = null;

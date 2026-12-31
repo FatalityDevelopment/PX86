@@ -18,6 +18,9 @@ namespace PX86.N64Emulator.HWController
         // Optional per-enhanced-subtile command lists; native bins remain intact.
         // UINT_MAX selects the existing parent-tile replay path.
         public uint EnhancedBinBase, EnhancedBinTiles;
+        // Where a sample is in the enhanced images: log2 of their width, and in bits 5 and up
+        // log2 of the samples in a layer.
+        public uint EnhancedShifts;
     }
 
     // Partitions decoded operations into segments, and assigns each draw the

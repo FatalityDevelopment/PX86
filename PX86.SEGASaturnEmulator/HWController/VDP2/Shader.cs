@@ -2,12 +2,23 @@ namespace PX86.SEGASaturnEmulator.HWController
 {
     public sealed partial class VDP2
     {
+        // DRAW: the VDP1 commands. LAYERS: the backgrounds, once per native dot. COMPOSE: those and the
+        // enhanced sprites for every output pixel. None of them: a native frame in one step.
+        public static string ShaderOf(string step) => "#version 450\n#define " + step + "\n" + Shader;
+
         public const string Shader = """
-#version 450
 layout(local_size_x=16, local_size_y=16) in;
+#if defined(DRAW)
 layout(std430, binding=0) buffer Memory { uint words[]; } mem;
+#else
+layout(std430, binding=0) readonly buffer Memory { uint words[]; } mem;
 layout(rgba8, binding=1) uniform writeonly image2D target;
+#endif
+#if defined(DRAW) || defined(LAYERS)
 layout(std430, binding=2) buffer ScaledFramebuffer { uint words[]; } scaled;
+#else
+layout(std430, binding=2) readonly buffer ScaledFramebuffer { uint words[]; } scaled;
+#endif
 layout(push_constant) uniform Scanout { uint width; uint height; uint reserved; uint numerator; uint denominator; uint outWidth; uint outHeight; } size;
 uint planeStride(){return (size.numerator+size.denominator-1u)/size.denominator;}
 uvec2 gridEnd(uvec2 p){return (p*size.numerator+size.denominator-1u)/size.denominator;}
@@ -302,6 +313,7 @@ vec4 rotationBG(bool second,uvec2 p,bvec2 normalInside){
     return rotationMap(parameter,second,source);
 }
 """ + "\n" + VDP1.Shader + "\n" + """
+#if !defined(DRAW)
 const uint VDP1DISPLAY=0x181200u;
 // VDP2 interprets the sprite word rather than flattening VDP1 to host RGB.
 // Palette/priority decoding follows the 16 sprite-type layouts.
@@ -362,13 +374,109 @@ ScreenDot spritePixel(uint c){
     return ScreenDot(color,priority,ratio,blend&&(reg(0xecu)&0x40u)!=0u,shadow,6u);
 }
 
+bool screenOn(){return (reg(0u)&0x8000u)!=0u;}
+bool spriteWindowUsed(){
+    uint spctl=reg(0xe0u),type=spctl&15u;
+    return (spctl&0x30u)==0x10u&&type>=2u&&type<=7u&&mem.words[(VDP1DISPLAY>>2)+3u]==2u;
+}
+// Everything below the sprites at one display dot, for one state of the sprite window.
+struct Screens { ScreenDot top; ScreenDot under; bool colorWindow; bool spriteHidden; };
+Screens screensAt(uvec2 p,bool spriteInside,bool spriteEnabled){
+    uint upper=reg(0xacu);
+    uint address=((upper&7u)<<16)|reg(0xaeu);
+    if ((upper&0x8000u)!=0u) address+=p.y;
+    bvec2 normalInside=bvec2(normalWindowInside(0u,p),normalWindowInside(1u,p));
+    ScreenDot top=ScreenDot(rgb555(vram16(address*2u)),0u,(reg(0x10eu)>>8u)&31u,false,false,5u);
+    ScreenDot under=top;
+    uint bgon=reg(0x20u);
+    for(int i=3;i>=0;i--) {
+        uint n=uint(i);
+        uint priority=(reg(0xf8u+(n>>1u)*2u)>>((n&1u)*8u))&7u;
+        if(priority==0u||priority<under.priority||(bgon&(1u<<n))==0u||(n==0u&&(bgon&0x20u)!=0u))continue;
+        uint control=(reg(0xd0u+(n>>1u)*2u)>>((n&1u)*8u))&255u;
+        if(windowArea(control,normalInside,spriteInside,spriteEnabled))continue;
+        vec4 dot=normalBG(n,p);
+        if(dot.a!=0.0)insertDot(top,under,ScreenDot(dot.rgb,priority,scrollRatio(n),scrollCalc(n,uint(dot.a)),false,n));
+    }
+    for(int i=1;i>=0;i--){
+        bool second=i==1;
+        uint priority=reg(second?0xf8u:0xfcu)&7u;
+        if((bgon&(second?0x20u:0x10u))==0u||priority==0u||priority<under.priority)continue;
+        uint control=reg(second?0xd0u:0xd4u)&255u;
+        if(windowArea(control,normalInside,spriteInside,spriteEnabled))continue;
+        vec4 dot=rotationBG(second,p,normalInside);
+        uint n=second?0u:4u;
+        if(dot.a!=0.0)insertDot(top,under,ScreenDot(dot.rgb,priority,scrollRatio(n),scrollCalc(n,uint(dot.a)),false,n));
+    }
+    return Screens(top,under,windowArea(reg(0xd6u)>>8u,normalInside,spriteInside,spriteEnabled),
+        windowArea(reg(0xd4u)>>8u,normalInside,spriteInside,spriteEnabled));
+}
+vec3 finalDot(Screens s,uint spriteWordValue){
+    ScreenDot top=s.top,under=s.under;
+    if(!s.spriteHidden){
+        ScreenDot sprite=spritePixel(spriteWordValue);
+        if(sprite.priority!=0u&&(!sprite.shadow||sprite.priority>=top.priority))insertDot(top,under,sprite);
+    }
+    vec3 color=top.color;
+    if(top.shadow)color=under.color*0.5;
+    else if(top.calculate&&!s.colorWindow){
+        uint cc=reg(0xecu);
+        if((cc&0x100u)!=0u)color=min(top.color+under.color,vec3(1));
+        else {
+            uint ratio=(cc&0x200u)!=0u?under.ratio:top.ratio;
+            color=mix(top.color,under.color,float(ratio+1u)/32.0);
+        }
+    }
+    // Color offset: signed 9-bit per-channel add on the final dot of the
+    // top screen, selected by CLOFEN and routed to set A or B by CLOFSL.
+    if(((reg(0x110u)>>top.layer)&1u)!=0u){
+        uint set=0x114u+((reg(0x112u)>>top.layer)&1u)*6u;
+        ivec3 o=ivec3(int(reg(set)<<23)>>23,int(reg(set+2u)<<23)>>23,int(reg(set+4u)<<23)>>23);
+        ivec3 c8=ivec3(color*255.0+0.5)+o;
+        color=vec3(clamp(c8,ivec3(0),ivec3(255)))/255.0;
+    }
+    return color;
+}
+// A dot between the two steps: its color as the 5 or 8 bit values it came from, then the rest.
+uvec2 packDot(ScreenDot dot){
+    uvec3 five=uvec3(round(dot.color*31.0));
+    bool small=all(equal(vec3(five)/31.0,dot.color));
+    uvec3 c=small?five:uvec3(round(dot.color*255.0));
+    return uvec2(c.x|(c.y<<8u)|(c.z<<16u)|(small?0x1000000u:0u),
+        dot.priority|(dot.ratio<<3u)|(dot.calculate?256u:0u)|(dot.layer<<9u));
+}
+ScreenDot unpackDot(uvec2 v){
+    vec3 c=vec3(v.x&255u,(v.x>>8u)&255u,(v.x>>16u)&255u)/((v.x&0x1000000u)!=0u?31.0:255.0);
+    return ScreenDot(c,v.y&7u,(v.y>>3u)&31u,(v.y&256u)!=0u,false,v.y>>9u);
+}
+uvec2 displayPoint(uvec2 spritePoint,uint field){
+    return (field&3u)==3u?uvec2(spritePoint.x,spritePoint.y*2u+((field>>2)&1u)):spritePoint;
+}
+#endif
+#if defined(DRAW)
+void main() { drawDevice(); }
+#elif defined(LAYERS)
 void main() {
-    if(size.reserved!=0u){drawDevice();return;}
+    uvec2 spritePoint=gl_GlobalInvocationID.xy;
+    uint field=mem.words[(VDP1DISPLAY>>2)+4u];
+    if (spritePoint.x>=size.width || spritePoint.y>=((field&8u)!=0u?size.height/2u:size.height) || !screenOn()) return;
+    bool spriteEnabled=spriteWindowUsed();
+    uint at=size.reserved+(spritePoint.y*size.width+spritePoint.x)*8u;
+    for(uint inside=0u;inside<(spriteEnabled?2u:1u);inside++){
+        Screens s=screensAt(displayPoint(spritePoint,field),inside!=0u,spriteEnabled);
+        uvec2 top=packDot(s.top),under=packDot(s.under);
+        scaled.words[at+inside*4u]=top.x;
+        scaled.words[at+inside*4u+1u]=top.y|(s.colorWindow?0x10000u:0u)|(s.spriteHidden?0x20000u:0u);
+        scaled.words[at+inside*4u+2u]=under.x;
+        scaled.words[at+inside*4u+3u]=under.y;
+    }
+}
+#else
+void main() {
     uvec2 outputPixel=gl_GlobalInvocationID.xy;
     if (outputPixel.x>=size.outWidth || outputPixel.y>=size.outHeight) return;
     uint field=mem.words[(VDP1DISPLAY>>2)+4u];
-    bool doubleDensity=(field&8u)!=0u;
-    uint fieldHeight=doubleDensity?size.height/2u:size.height;
+    uint fieldHeight=(field&8u)!=0u?size.height/2u:size.height;
     // Present the current field at full display height (bob). Sample native and
     // enhanced VDP1 storage in physical framebuffer coordinates; background
     // scroll and rotation coordinates follow the independent VDP2 LSMD mode.
@@ -377,68 +485,23 @@ void main() {
     uvec2 gridPixel=all(equal(gridSize,outSize))?outputPixel:outputPixel*gridSize/outSize;
     uvec2 spritePoint=nativePoint(gridPixel);
     if (spritePoint.x>=size.width || spritePoint.y>=fieldHeight) return;
-    uvec2 p=spritePoint;
-    if((field&3u)==3u)p.y=p.y*2u+((field>>2)&1u);
     vec3 color=vec3(0);
-    if ((reg(0u)&0x8000u)!=0u) {
-        uint upper=reg(0xacu);
-        uint address=((upper&7u)<<16)|reg(0xaeu);
-        if ((upper&0x8000u)!=0u) address+=p.y;
-        color=rgb555(vram16(address*2u));
-        bvec2 normalInside=bvec2(normalWindowInside(0u,p),normalWindowInside(1u,p));
+    if (screenOn()) {
         uint spriteWordValue=spriteWordAt(spritePoint,gridPixel);
-        uint spctl=reg(0xe0u),spriteType=spctl&15u;
-        bool spriteEnabled=(spctl&0x30u)==0x10u&&spriteType>=2u&&spriteType<=7u&&
-            mem.words[(VDP1DISPLAY>>2)+3u]==2u;
+        bool spriteEnabled=spriteWindowUsed();
         bool spriteInside=spriteEnabled&&(spriteWordValue&0x8000u)!=0u;
-        ScreenDot top=ScreenDot(color,0u,(reg(0x10eu)>>8u)&31u,false,false,5u);
-        ScreenDot under=top;
-        bool colorWindow=windowArea(reg(0xd6u)>>8u,normalInside,spriteInside,spriteEnabled);
-        uint bgon=reg(0x20u);
-        for(int i=3;i>=0;i--) {
-            uint n=uint(i);
-            uint priority=(reg(0xf8u+(n>>1u)*2u)>>((n&1u)*8u))&7u;
-            if(priority==0u||priority<under.priority||(bgon&(1u<<n))==0u||(n==0u&&(bgon&0x20u)!=0u))continue;
-            uint control=(reg(0xd0u+(n>>1u)*2u)>>((n&1u)*8u))&255u;
-            if(windowArea(control,normalInside,spriteInside,spriteEnabled))continue;
-            vec4 dot=normalBG(n,p);
-            if(dot.a!=0.0)insertDot(top,under,ScreenDot(dot.rgb,priority,scrollRatio(n),scrollCalc(n,uint(dot.a)),false,n));
-        }
-        for(int i=1;i>=0;i--){
-            bool second=i==1;
-            uint priority=reg(second?0xf8u:0xfcu)&7u;
-            if((bgon&(second?0x20u:0x10u))==0u||priority==0u||priority<under.priority)continue;
-            uint control=reg(second?0xd0u:0xd4u)&255u;
-            if(windowArea(control,normalInside,spriteInside,spriteEnabled))continue;
-            vec4 dot=rotationBG(second,p,normalInside);
-            uint n=second?0u:4u;
-            if(dot.a!=0.0)insertDot(top,under,ScreenDot(dot.rgb,priority,scrollRatio(n),scrollCalc(n,uint(dot.a)),false,n));
-        }
-        if(!windowArea(reg(0xd4u)>>8u,normalInside,spriteInside,spriteEnabled)){
-            ScreenDot sprite=spritePixel(spriteWordValue);
-            if(sprite.priority!=0u&&(!sprite.shadow||sprite.priority>=top.priority))insertDot(top,under,sprite);
-        }
-        color=top.color;
-        if(top.shadow)color=under.color*0.5;
-        else if(top.calculate&&!colorWindow){
-            uint cc=reg(0xecu);
-            if((cc&0x100u)!=0u)color=min(top.color+under.color,vec3(1));
-            else {
-                uint ratio=(cc&0x200u)!=0u?under.ratio:top.ratio;
-                color=mix(top.color,under.color,float(ratio+1u)/32.0);
-            }
-        }
-        // Color offset: signed 9-bit per-channel add on the final dot of the
-        // top screen, selected by CLOFEN and routed to set A or B by CLOFSL.
-        if(((reg(0x110u)>>top.layer)&1u)!=0u){
-            uint set=0x114u+((reg(0x112u)>>top.layer)&1u)*6u;
-            ivec3 o=ivec3(int(reg(set)<<23)>>23,int(reg(set+2u)<<23)>>23,int(reg(set+4u)<<23)>>23);
-            ivec3 c8=ivec3(color*255.0+0.5)+o;
-            color=vec3(clamp(c8,ivec3(0),ivec3(255)))/255.0;
-        }
+#if defined(COMPOSE)
+        uint at=size.reserved+(spritePoint.y*size.width+spritePoint.x)*8u+(spriteInside?4u:0u);
+        uvec2 top=uvec2(scaled.words[at],scaled.words[at+1u]),under=uvec2(scaled.words[at+2u],scaled.words[at+3u]);
+        Screens s=Screens(unpackDot(uvec2(top.x,top.y&0xffffu)),unpackDot(under),(top.y&0x10000u)!=0u,(top.y&0x20000u)!=0u);
+#else
+        Screens s=screensAt(displayPoint(spritePoint,field),spriteInside,spriteEnabled);
+#endif
+        color=finalDot(s,spriteWordValue);
     }
     imageStore(target,ivec2(outputPixel),vec4(color,1));
 }
+#endif
 """;
     }
 }

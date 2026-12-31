@@ -39,6 +39,7 @@ namespace PX86.PS1Emulator.GPU
             public int Control; // 0: ordinary, 1: explicit read, 2: reset, 3: stop, 4: save, 5: load
             public uint[]? Readback;
             public long ReadbackSerial;
+            public long FrameSerial;
             public int Completed;
         }
 
@@ -47,14 +48,14 @@ namespace PX86.PS1Emulator.GPU
         private readonly ConcurrentQueue<Batch> queue = new();
         private readonly ConcurrentQueue<Batch> free = new();
         private readonly AutoResetEvent signal = new(false);
-        private readonly AutoResetEvent retired = new(false);
         private readonly ManualResetEventSlim ready = new(false);
         private Thread worker = null!;
         private volatile bool running;
         private int error;
         private Batch pending;
         private bool framePending;
-        private long latestFrameSerial;
+        private long latestFrameSerial, finishedFrameSerial;
+        private const int FramesQueued = 2;
         private long issuedReadbackSerial, completedReadbackSerial;
         private long lastScanoutTicks, lastPresentationTicks; // Worker-owned.
         private static readonly long HostPresentInterval = Stopwatch.Frequency / 60;
@@ -110,6 +111,7 @@ namespace PX86.PS1Emulator.GPU
                 return Result;
 
             pending.Jobs[pending.Count++] = new Job { Command = command, Data = data, FrameSerial = frameSerial, Picture = picture };
+            if (frameSerial != 0) pending.FrameSerial = frameSerial;
             if (pending.Count == pending.Jobs.Length)
                 return Flush();
             return 0;
@@ -144,7 +146,7 @@ namespace PX86.PS1Emulator.GPU
             {
                 if (Result < 0)
                     return Result;
-                retired.WaitOne(10);
+                Thread.SpinWait(16);
             }
             return Result;
         }
@@ -179,7 +181,7 @@ namespace PX86.PS1Emulator.GPU
             {
                 if (Result < 0)
                     return Result;
-                retired.WaitOne(10);
+                Thread.SpinWait(16);
             }
             return Result;
         }
@@ -193,6 +195,17 @@ namespace PX86.PS1Emulator.GPU
 
         internal int Frame(Draw display, long picture)
         {
+            // A host GPU that falls behind holds the game back. Its pictures would get older and older.
+            if (latestFrameSerial - Volatile.Read(ref finishedFrameSerial) >= FramesQueued)
+            {
+                Flush();
+                while (latestFrameSerial - Volatile.Read(ref finishedFrameSerial) >= FramesQueued)
+                {
+                    if (Result < 0)
+                        return Result;
+                    Thread.SpinWait(16);
+                }
+            }
             // One complete scanout/present job, never split across host batches.
             long serial = Interlocked.Increment(ref latestFrameSerial);
             int result = Enqueue(display, frameSerial: serial, picture: picture);
@@ -439,6 +452,8 @@ namespace PX86.PS1Emulator.GPU
                             CollectPresentedFrames();
                             Interlocked.Add(ref workerTicks, Stopwatch.GetTimestamp() - start);
                             Interlocked.Increment(ref completedBatches);
+                            if (batch.FrameSerial != 0) Volatile.Write(ref finishedFrameSerial, batch.FrameSerial);
+                            batch.FrameSerial = 0;
                             batch.Count = 0;
                             free.Enqueue(batch);
                         }
@@ -538,7 +553,6 @@ namespace PX86.PS1Emulator.GPU
                             }
                             Volatile.Write(ref batch.Completed, 1);
                         }
-                        retired.Set();
                         // Do not starve presentation if uncapped guest work keeps
                         // the queue nonempty. Host presentation remains a separate
                         // submission and never precedes an outstanding C0 result.
@@ -554,7 +568,6 @@ namespace PX86.PS1Emulator.GPU
             finally
             {
                 ready.Set();
-                retired.Set();
                 ReleaseGPU();
                 device.Dispose();
             }
@@ -567,7 +580,6 @@ namespace PX86.PS1Emulator.GPU
             if (worker != null && worker.IsAlive)
                 worker.Join();
             signal.Dispose();
-            retired.Dispose();
             ready.Dispose();
         }
     }

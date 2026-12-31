@@ -10,7 +10,7 @@ namespace PX86.SEGASaturnEmulator.GPU
         private const int VDP1Scratch = HWController.VDP1.ScratchBase;
         private readonly Queue<VideoBatch> videoBatches = new();
         private int queuedDeviceFrames;
-        private readonly AutoResetEvent readbackReady = new(false);
+        private const int FramesQueued = 2;
         private VkBuffer deviceReadback;
         private VkDeviceMemory deviceReadbackMemory;
         private uint* deviceMapped;
@@ -57,6 +57,12 @@ namespace PX86.SEGASaturnEmulator.GPU
         private int EnqueueVideo(VideoBatch batch)
         {
             if (Result < 0) return Result;
+            // A host GPU that falls behind holds the game back. Its pictures would get older and older.
+            while (batch.Kind == 0 && Volatile.Read(ref queuedDeviceFrames) >= FramesQueued && renderRunning && !stopped)
+            {
+                if (Result < 0) return Result;
+                Thread.SpinWait(16);
+            }
             lock (frameSync)
             {
                 if (!renderRunning || stopped && batch.Kind is not (5 or 6)) return -2;
@@ -110,7 +116,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             {
                 if (Result < 0) return Result;
                 if (!renderRunning) return -2;
-                readbackReady.WaitOne(10);
+                Thread.SpinWait(16);
             }
             value = batch.Value;
             return Result;
@@ -149,7 +155,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             {
                 if (Result < 0) return Result;
                 if (!renderRunning) return -2;
-                readbackReady.WaitOne(10);
+                Thread.SpinWait(16);
             }
             return Result;
         }
@@ -167,7 +173,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             {
                 if (Result < 0) return Result;
                 if (!renderRunning) return -2;
-                readbackReady.WaitOne(10);
+                Thread.SpinWait(16);
             }
             width = batch.Width;
             height = batch.Height;
@@ -184,7 +190,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             {
                 if (Result < 0) return Result;
                 if (!renderRunning) return -2;
-                readbackReady.WaitOne(10);
+                Thread.SpinWait(16);
             }
             return Result;
         }
@@ -261,7 +267,7 @@ namespace PX86.SEGASaturnEmulator.GPU
 
         private void BindVDP1Pipeline(VkCommandBuffer command)
         {
-            api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, gpuPipeline);
+            api.vkCmdBindPipeline(command, VkPipelineBindPoint.Compute, drawPipeline);
             VkDescriptorSet set = gpuSets[0];
             api.vkCmdBindDescriptorSets(command, VkPipelineBindPoint.Compute, gpuPipelineLayout, 0, 1, &set, 0, null);
         }
@@ -327,9 +333,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             if (submittedCommands >= FrameCount)
             {
                 ulong completed = submittedCommands - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                VkResult ready = api.vkWaitSemaphores(&wait, 250_000_000);
+                VkResult ready = GraphicsWait.Semaphore(api, timeline, completed);
                 if (ready != VkResult.Success) return VDP1Failure("command slot wait", ready);
             }
             VkCommandBuffer command = commands[slot];
@@ -452,9 +456,7 @@ namespace PX86.SEGASaturnEmulator.GPU
             submittedCommands = nextValue;
             if (batch.Kind is 3 or 5 or 6 or 7)
             {
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &nextValue };
-                result = api.vkWaitSemaphores(&wait, 250_000_000);
+                result = GraphicsWait.Semaphore(api, timeline, nextValue);
                 if (result != VkResult.Success) return VDP1Failure("framebuffer readback wait", result);
                 if (batch.Kind == 3) batch.Value = *deviceMapped;
                 else if (batch.Kind == 7)
@@ -488,7 +490,6 @@ namespace PX86.SEGASaturnEmulator.GPU
                     if (readback < 0) return readback;
                 }
                 Volatile.Write(ref batch.Done, 1);
-                readbackReady.Set();
             }
             return 0;
         }

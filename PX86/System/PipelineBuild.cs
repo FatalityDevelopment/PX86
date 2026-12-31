@@ -25,7 +25,8 @@ namespace PX86
         // The list as it is before a build. One that still runs is kept.
         internal static void Prepare()
         {
-            if (!Running) Entries = Array.ConvertAll(GameConsole.RegisteredConsoles(), console => new Entry(console.Type, console.Name));
+            if (!Running) Entries = GameConsole.RegisteredConsoles().Where(console => GameConsole.CheckProcessor(console.Type) == 0)
+                .Select(console => new Entry(console.Type, console.Name)).ToArray();
         }
 
         internal static bool Start()
@@ -64,7 +65,7 @@ namespace PX86
             try
             {
                 // The pipelines come before what else a console needs, such as a BIOS file that is gone.
-                bool built = GameConsole.EnsureInitialized(entry.Type) || ShaderBuild.Progress >= 1;
+                bool built = GameConsole.EnsureInitialized(entry.Type) == 0 || ShaderBuild.Progress >= 1;
                 GameConsole.ShutDown(entry.Type);
                 graphics.ClearConsoleCallbacks();
                 graphics.LinkResize(null);

@@ -123,7 +123,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
 
         private void CreateInstance()
         {
-            var extensions = new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" };
+            var extensions = new List<string> { "VK_KHR_surface", VulkanSurface.Extension };
             var layers = new List<string>();
             using var extensionNames = new VkStringArray(extensions);
             using var layerNames = new VkStringArray(layers);
@@ -153,12 +153,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
 
         private void CreateSurface()
         {
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = Marshal.GetHINSTANCE(typeof(VkGpuDevice).Module),
-                hwnd = hwnd,
-            };
-            CheckResult(InstanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+            CheckResult(VulkanSurface.Create(InstanceApi, hwnd, out surface), "Creating the Vulkan surface");
         }
 
         private void PickPhysicalDevice()
@@ -273,7 +268,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             VkSurfaceFormatKHR chosenFormat = formats[0];
             foreach (var f in formats)
             {
-                if (f.format == VkFormat.B8G8R8A8Unorm && f.colorSpace == VkColorSpaceKHR.SrgbNonLinear)
+                if (f.format == VulkanSurface.Format && f.colorSpace == VkColorSpaceKHR.SrgbNonLinear)
                 {
                     chosenFormat = f;
                     break;
@@ -304,8 +299,8 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(InstanceApi, PhysicalDevice, Api, caps, chosenFormat.format, new VkExtent2D(w, h), VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain,
@@ -356,7 +351,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             // acquisition. Normal guest rendering never waits on it.
             if (acquirePending)
             {
-                CheckResult(Api.vkWaitForFences(acquireFence, true, ulong.MaxValue), "vkWaitForFences(acquire release)");
+                CheckResult(GraphicsWait.Fence(Api, acquireFence), "vkWaitForFences(acquire release)");
                 acquirePending = false;
             }
             DestroySwapchainViews();
@@ -456,15 +451,8 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             ulong waitValue = slotSubmission[frameSlot];
             if (waitValue != 0 && CompletedSubmissionCount() < waitValue)
             {
-                VkSemaphore timeline = frameTimeline;
-                var waitInfo = new VkSemaphoreWaitInfo
-                {
-                    semaphoreCount = 1,
-                    pSemaphores = &timeline,
-                    pValues = &waitValue,
-                };
                 long fenceStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(frame timeline)");
+                CheckResult(GraphicsWait.Semaphore(Api, frameTimeline, waitValue), "vkWaitSemaphores(frame timeline)");
                 long waited = System.Diagnostics.Stopwatch.GetTimestamp() - fenceStart;
                 Interlocked.Add(ref FenceWaitTicks, waited);
                 Interlocked.Increment(ref FenceWaitCount);
@@ -686,6 +674,16 @@ namespace PX86.PS1Emulator.GPU.Vulkan
         // ---- Memory / resource helpers (few, large, long-lived allocations; VMA can
         // replace this if the allocation count ever grows) ----
 
+        public int GuestSlot => frameSlot;
+
+        public bool HasMemoryType(VkMemoryPropertyFlags wanted)
+        {
+            InstanceApi.vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, out VkPhysicalDeviceMemoryProperties memProps);
+            for (int i = 0; i < memProps.memoryTypeCount; i++)
+                if ((memProps.memoryTypes[i].propertyFlags & wanted) == wanted) return true;
+            return false;
+        }
+
         public uint FindMemoryType(uint typeBits, VkMemoryPropertyFlags required)
         {
             InstanceApi.vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, out VkPhysicalDeviceMemoryProperties memProps);
@@ -790,14 +788,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
             if (submittedFrameCount == 0)
                 return;
             ulong waitValue = submittedFrameCount;
-            VkSemaphore timeline = frameTimeline;
-            var waitInfo = new VkSemaphoreWaitInfo
-            {
-                semaphoreCount = 1,
-                pSemaphores = &timeline,
-                pValues = &waitValue,
-            };
-            CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(readback)");
+            CheckResult(GraphicsWait.Semaphore(Api, frameTimeline, waitValue), "vkWaitSemaphores(readback)");
         }
 
         public void WaitIdle()
@@ -818,7 +809,7 @@ namespace PX86.PS1Emulator.GPU.Vulkan
                 }
                 if (acquireFence != VkFence.Null)
                 {
-                    if (acquirePending) Api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                    if (acquirePending) GraphicsWait.Fence(Api, acquireFence);
                     Api.vkDestroyFence(acquireFence);
                     acquireFence = VkFence.Null;
                     acquirePending = false;

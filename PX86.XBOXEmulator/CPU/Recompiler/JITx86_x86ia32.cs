@@ -45,12 +45,6 @@ namespace PX86.XBOXEmulator.CPU
         private static readonly int[] labels = new int[CPU.ServiceCount];
 
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern nint VirtualAlloc(nint address, nuint size, uint type, uint protection);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int VirtualFree(nint address, nuint size, uint type);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern int FlushInstructionCache(nint process, nint address, nuint size);
         [DllImport("kernel32.dll")]
         private static extern byte RtlAddFunctionTable(nint table, uint count, ulong baseAddress);
         [DllImport("kernel32.dll")]
@@ -76,10 +70,10 @@ namespace PX86.XBOXEmulator.CPU
             state->CodePages = (nint)codePages;
             // Same reserved/committed arena model as the EE. A large virtual
             // reservation does not commit a gigabyte of physical RAM.
-            arena = VirtualAlloc(0, ArenaSize, 0x2000, 0x01);
+            arena = SystemMemory.Reserve(ArenaSize);
             if (arena == 0)
                 return Error("Xbox native executable arena reservation failed.");
-            if (VirtualAlloc(arena + TailOffset, (nuint)(ArenaSize - TailOffset), 0x1000, 0x40) == 0)
+            if (!SystemMemory.Commit(arena + TailOffset, (nuint)(ArenaSize - TailOffset), executable: true))
                 return Error("Xbox native transient/unwind region commit failed.");
             state->RecoveryBase = arena + TailOffset;
             if (NativeCold.Init() < 0) return Error("Xbox native cold chain initialization failed.");
@@ -120,12 +114,12 @@ namespace PX86.XBOXEmulator.CPU
             if (offset < CodeLimit && end > committedCode)
             {
                 int next = Math.Min(CodeLimit, (end + CommitSize - 1) & -CommitSize);
-                if (VirtualAlloc(arena + committedCode, (nuint)(next - committedCode), 0x1000, 0x40) == 0)
+                if (!SystemMemory.Commit(arena + committedCode, (nuint)(next - committedCode), executable: true))
                     return false;
                 committedCode = next;
             }
             Marshal.Copy(emitter.Code, 0, arena + offset, emitter.Length);
-            return FlushInstructionCache((nint)(-1), arena + offset, (nuint)emitter.Length) != 0;
+            return SystemMemory.FlushCode(arena + offset, (nuint)emitter.Length);
         }
 
         private static void AssemblyCacheFree(JitCacheEntry* slot) => new Span<ulong>(slot, 4096).Clear();
@@ -162,7 +156,7 @@ namespace PX86.XBOXEmulator.CPU
             if (!ReferenceEquals(cpu, processor) || arena == 0) return;
             Invalidate();
             int kept = (firstBlock + 4095) & ~4095;
-            if (committedCode > kept && VirtualFree(arena + kept, (nuint)(committedCode - kept), 0x4000) != 0)
+            if (committedCode > kept && SystemMemory.Decommit(arena + kept, (nuint)(committedCode - kept)))
                 committedCode = kept;
         }
 
@@ -177,7 +171,7 @@ namespace PX86.XBOXEmulator.CPU
             }
             if (arena != 0)
             {
-                VirtualFree(arena, 0, 0x8000);
+                SystemMemory.Free(arena);
                 arena = 0;
             }
             if (codePages != null)

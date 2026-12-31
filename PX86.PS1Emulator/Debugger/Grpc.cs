@@ -41,14 +41,17 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         [new("cpu", 0, 1UL << 32, true), new("ram", 0, RAM.SIZE_RAM, true, 0, false), new("bios", 0, RAM.SIZE_ROM0, false, 0x1FC00000, false),
          new("scratchpad", 0, RAM.SIZE_SCRATCHPAD, true, 0x1F800000, false)];
     // By space; the memory watches' backings (MemoryWatches.Main...) are in another order.
-    private static readonly IntPtr[] SpaceMemory = [0, (IntPtr)RAM.MainRAM, (IntPtr)RAM.ROM0, (IntPtr)RAM.SCRATCHPAD];
+    private static class SpaceTable // Apart, so that it is read once the memory exists.
+    {
+        internal static readonly IntPtr[] Memory = [0, (IntPtr)RAM.MainRAM, (IntPtr)RAM.ROM0, (IntPtr)RAM.SCRATCHPAD];
+    }
     private static readonly int[] SpaceBacking = [-1, MemoryWatches.Main, MemoryWatches.Bios, MemoryWatches.Scratchpad];
     public override bool ReadPhysical(int space, ulong offset, Span<byte> destination)
     {
-        if ((uint)space >= (uint)SpaceMemory.Length || SpaceMemory[space] == 0) return false;
+        if ((uint)space >= (uint)SpaceTable.Memory.Length || SpaceTable.Memory[space] == 0) return false;
         ulong size = Spaces[space].Size;
         if (offset > size || (ulong)destination.Length > size - offset) return false;
-        new ReadOnlySpan<byte>((byte*)SpaceMemory[space] + offset, destination.Length).CopyTo(destination);
+        new ReadOnlySpan<byte>((byte*)SpaceTable.Memory[space] + offset, destination.Length).CopyTo(destination);
         return true;
     }
     public override (int Region, uint Offset) WriteRegion(int space, uint offset) => (space == 1 ? 0 : space == 3 ? 1 : -1, offset);
@@ -63,7 +66,7 @@ public sealed unsafe partial class Grpc(Program backend) : GrpcAdapter
         uint at = address - entry.vBase;
         if (entry.mem8 == null || entry.ramType == PX86.PS1Emulator.Memory.TLB.RAM_TYPE_HW || at >= entry.size ||
             write && entry.ramType == PX86.PS1Emulator.Memory.TLB.RAM_TYPE_ROM) return false;
-        space = Array.IndexOf(SpaceMemory, (IntPtr)entry.mem8);
+        space = Array.IndexOf(SpaceTable.Memory, (IntPtr)entry.mem8);
         offset = at;
         return space > 0;
     }

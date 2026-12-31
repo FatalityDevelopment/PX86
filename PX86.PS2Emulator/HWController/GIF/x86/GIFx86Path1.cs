@@ -2070,7 +2070,7 @@ namespace PX86.PS2Emulator.HWController
         [ThreadStatic] private static List<int> pendingTagFlushCalls;
 
         private const int CellTail = 0, CellHeadRead = 8, CellHead = 64, CellLimit = Gs.FrontCellLimit * 8,
-            CellData = Gs.FrontCellData * 8, CellPending = Gs.FrontCellPendingTag * 8, CellWake = Gs.FrontCellWake * 8;
+            CellData = Gs.FrontCellData * 8, CellPending = Gs.FrontCellPendingTag * 8, CellRecent = Gs.FrontCellRecent * 8, CellWake = Gs.FrontCellWake * 8;
         // Calls to the room routine and jumps to the wake one, patched when they are placed.
         [ThreadStatic] private static List<int> frontRoomCalls, frontWakeJumps;
         private static void BeginFrontRoutines()
@@ -2220,18 +2220,14 @@ namespace PX86.PS2Emulator.HWController
             x.Add64RegReg(R9, RCX);
             x.Xor32RegReg(RDX, RDX);                             // the record at data[0]
             x.PatchRel32(noPad, x.Position);
-            // The next limit: up to FrontRewindBytes, then a step at a time, and never past the
-            // room behind the head last read.
+            x.MovMem64(R10, CellRecent, R9);
+            // The next limit: a step at a time, and never past the room behind the head last read.
             x.MovReg64Reg64(R8, R9);
             x.Sub64RegReg(R8, RDX);                              // where the ring's first byte is
-            x.MovReg32Imm32(R11, Gs.FrontRewindBytes);
-            x.Cmp32RegReg(RDX, R11);
-            int first = x.JbRel32Placeholder();
             x.MovReg32Reg32(R11, RDX);
             x.Add32RegReg(R11, RBX);
             x.Add32Imm(R11, Gs.FrontRewindStep - 1);
             x.And32Imm(R11, -Gs.FrontRewindStep);
-            x.PatchRel32(first, x.Position);
             x.Add64RegReg(R11, R8);
             x.Mov64(R8, R10, CellHeadRead);
             x.Add64Imm(R8, cap);

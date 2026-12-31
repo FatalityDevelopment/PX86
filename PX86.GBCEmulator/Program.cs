@@ -16,6 +16,7 @@ namespace PX86.GBCEmulator
         public const int cpuCycleLimit = 128;
 
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
@@ -72,11 +73,12 @@ namespace PX86.GBCEmulator
             return true;
         }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
 
         public void SetFpsLimit(bool enabled) => limit = enabled;
@@ -522,9 +524,9 @@ namespace PX86.GBCEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.GameBoyColor, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.GameBoyColor, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GameBoyColor, "GameBoy Color", "Console-11.png", new PX86.Menus.ConsoleSettings.GameBoyColor(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),

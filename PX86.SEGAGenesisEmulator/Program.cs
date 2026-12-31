@@ -13,6 +13,7 @@ namespace PX86.SEGAGenesisEmulator
         private const int CpuSliceCycles = 120;
         private const string ConsoleName = SEGAGenesis.Console;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         public M68000Processor m68000 = null!;
         public Z80Processor z80 = null!;
         internal Hardware hw = null!;
@@ -35,9 +36,10 @@ namespace PX86.SEGAGenesisEmulator
         // The once-a-second caption rates (the debugger's speed call).
         internal double RateFps, RateVbs;
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             gs = graphics;
+            this.osMode = osMode;
             instance = this;
             Grpc = new Debugger.Grpc(this);
         }

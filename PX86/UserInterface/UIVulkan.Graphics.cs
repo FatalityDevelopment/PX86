@@ -9,7 +9,8 @@ namespace PX86
     // command queue, render targets, or synchronization primitives.
     internal sealed unsafe partial class UIVulkan
     {
-        private const VkFormat UIFormat = VkFormat.B8G8R8A8Unorm;
+        private const VkFormat UIFormat = VulkanSurface.Format;
+        private const VkFormat AtlasFormat = VkFormat.B8G8R8A8Unorm; // As the decoded pictures are.
 
         [StructLayout(LayoutKind.Sequential)]
         private struct UIPush
@@ -359,8 +360,8 @@ namespace PX86
                 if (atlasImages[i] == VkImage.Null)
                 {
                     atlasImages[i] = CreateDrawImage(UIVulkanCanvas.TextureAtlasWidth,
-                        UIVulkanCanvas.TextureAtlasHeight, VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst, out atlasMemories[i]);
-                    atlasViews[i] = CreateDrawView(atlasImages[i]);
+                        UIVulkanCanvas.TextureAtlasHeight, VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst, out atlasMemories[i], AtlasFormat);
+                    atlasViews[i] = CreateDrawView(atlasImages[i], AtlasFormat);
                 }
                 VkFormat backdropFormat = UIFormat;
                 backdropImages[i] = CreateDrawImage(width, height,
@@ -499,12 +500,10 @@ namespace PX86
             if (submittedFrames >= FrameCount)
             {
                 ulong readyValue = submittedFrames - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &readyValue };
                 // Allow one display interval for UI-only GPU backpressure so
                 // a missed two-millisecond deadline doesn't skip a slide frame.
                 // This never waits on the emulator's execution thread.
-                VkResult result = api.vkWaitSemaphores(&wait, 16_000_000);
+                VkResult result = GraphicsWait.Semaphore(api, timeline, readyValue, 16);
                 if (result == VkResult.Timeout) return;
                 Check(result, "vkWaitSemaphores(UI GPU)");
             }
@@ -515,7 +514,7 @@ namespace PX86
             uint imageIndex = (uint)slot;
             if (!offscreen)
             {
-                VkResult acquired = api.vkAcquireNextImageKHR(swapchain, 16_000_000, acquireSemaphores[slot], VkFence.Null, out imageIndex);
+                VkResult acquired = GraphicsWait.Image(api, swapchain, acquireSemaphores[slot], 16, out imageIndex);
                 if (acquired == VkResult.NotReady || acquired == VkResult.Timeout) return;
                 if (acquired == VkResult.ErrorOutOfDateKHR) { swapchainDirty = true; return; }
                 if (acquired != VkResult.Success && acquired != VkResult.SuboptimalKHR) Check(acquired, "vkAcquireNextImageKHR(UI GPU)");

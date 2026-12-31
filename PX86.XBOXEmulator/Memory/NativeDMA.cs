@@ -13,15 +13,6 @@ namespace PX86.XBOXEmulator.Memory
         [DllImport("msvcrt.dll", EntryPoint = "memcmp", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern int Compare(void* left, void* right, nuint length);
 
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern nint VirtualAlloc(nint address, nuint size, uint type, uint protection);
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern int VirtualProtect(nint address, nuint size, uint protection, out uint oldProtection);
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern int FlushInstructionCache(nint process, nint address, nuint size);
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern int VirtualFree(nint address, nuint size, uint type);
-
         // One process-lifetime executable routine, installed before hardware runs.
         internal static int Init()
         {
@@ -38,15 +29,15 @@ namespace PX86.XBOXEmulator.Memory
                     0xF3, 0xA4,             // rep movsb
                     0x5F, 0x5E, 0xC3        // pop rdi; pop rsi; ret
                 ];
-                nint address = VirtualAlloc(0, (nuint)code.Length, 0x3000, 0x04);
+                nint address = SystemMemory.Allocate((nuint)code.Length);
                 if (address == 0) return -2;
                 // Code installation only, not guest DMA.
                 fixed (byte* source = code)
                     Buffer.MemoryCopy(source, (void*)address, code.Length, code.Length);
-                if (VirtualProtect(address, (nuint)code.Length, 0x20, out _) == 0 ||
-                    FlushInstructionCache((nint)(-1), address, (nuint)code.Length) == 0)
+                if (!SystemMemory.MakeExecutable(address, (nuint)code.Length) ||
+                    !SystemMemory.FlushCode(address, (nuint)code.Length))
                 {
-                    VirtualFree(address, 0, 0x8000);
+                    SystemMemory.Free(address);
                     return -2;
                 }
                 Copy = (delegate* unmanaged[SuppressGCTransition]<void*, void*, nuint, void>)address;

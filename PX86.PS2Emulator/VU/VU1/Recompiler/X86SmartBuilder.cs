@@ -253,6 +253,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // The pair's flags are observed only through latches: compute and latch them, but
         // leave the run-time flag pipe (and its clock) alone.
         private static bool _smartSkipFlagRing;
+        private static bool _smartStoreChecked;
         private static bool _smartSkipClipRing;
         // smartV2: only the end of the program, or a computed jump whose delay pair queues the
         // flags itself (_smartPublishSettled), sees this pair's flags. The stop refills the
@@ -276,6 +277,8 @@ namespace PX86.PS2Emulator.VU.VU1
         // smartV2: every way into the pair being emitted is past the last divide's latency, so
         // a result still parked is due.
         private static bool _smartQDue;
+        private static bool _smartQDone;
+        private static bool _smartPDue;
         private static int _smartFlagNow;
         // A sticky STATUS read makes every arithmetic producer relevant, but most of
         // those producers still do not need a MAC/STATUS pipe entry. For such a pair
@@ -310,7 +313,30 @@ namespace PX86.PS2Emulator.VU.VU1
         // program. Reuse that otherwise-dead nonvolatile GPR as one hot VI mirror. VI
         // writes remain write-through, so external state is always current; this only
         // removes repeated sign-extending loads from the hottest loop counter/address VI.
+        // smartV2 keeps up to three, RDI, R14 and R15, and stores them only on the way out.
         private static int _smartViCache = -1;
+        private static readonly int[] _smartViHost = CreateEmptyVfCache();
+        private static readonly X64Reg[] SmartViHosts = { X64Reg.RDI, X64Reg.R14, X64Reg.R15 };
+
+        // smartV2: R13 points into the VF file, so that sixteen registers from this one are a
+        // short displacement away; RBX reaches VF21 up that way. -1: not used.
+        private static int _smartVfWindow = -1;
+        private const int VfWindowMiddle = 128;
+        // Its slot in the cache map, after the kept registers.
+        private const int SmartCacheMapWindow = SmartCacheXmmCount + 3;
+        private static bool InVfWindow(int reg) =>
+            _smartVfWindow >= 0 && reg >= _smartVfWindow && reg < _smartVfWindow + 16;
+        private static X64Reg VfBase(int reg) => InVfWindow(reg) ? Reg.Cycles : Reg.Vu;
+        private static int VfDisp(int reg) =>
+            InVfWindow(reg) ? (reg - _smartVfWindow) * 16 - VfWindowMiddle : Vu.VF + reg * 16;
+
+        private static void SetViCache(int reg)
+        {
+            _smartViCache = reg;
+            Array.Fill(_smartViHost, -1);
+            if (reg >= 0)
+                _smartViHost[reg] = (int)SmartViHosts[0];
+        }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static int[] CreateEmptyVfCache()
         {
@@ -942,6 +968,7 @@ namespace PX86.PS2Emulator.VU.VU1
             for (int r = 1; r < 16; r++)
                 if (viScore[r] != 0 && (_smartViCache < 0 || viScore[r] > viScore[_smartViCache]))
                     _smartViCache = r;
+            SetViCache(_smartViCache);
 
             for (int r = 0; r < 32; r++)
                 _smartVfCache[r] = -1;
@@ -969,7 +996,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     cacheMap[k] = (ulong)&_vu.runState->SmartCacheDummy;
                 for (int k = 0; k < cachedVf.Count; k++)
                     cacheMap[_smartVfCache[cachedVf[k]] - SmartCacheFirstXmm] =
-                        (ulong)((byte*)_vu.v1registers + Vu.VF + cachedVf[k] * 16);
+                        (ulong)((byte*)_vu.v1registers + Vu.Base + Vu.VF + cachedVf[k] * 16);
                 cacheMapAddress = (long)cacheMap;
             }
 
@@ -2382,7 +2409,7 @@ namespace PX86.PS2Emulator.VU.VU1
 
             _smartEmit = false;
             _smartClampedVf = 0;
-            _smartViCache = -1;
+            SetViCache(-1);
             for (int r = 0; r < 32; r++)
                 _smartVfCache[r] = -1;
 
@@ -2769,7 +2796,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // keep XMM/VI residency intact with no flush/reload.
             for (int r = 0; r < 32; r++)
                 _smartVfCache[r] = plan.VfCache[r];
-            _smartViCache = plan.ViCache;
+            SetViCache(plan.ViCache);
             _smartEmit = true;
 
             X64Emitter x = AcquireCompileEmitter();
@@ -3381,7 +3408,7 @@ namespace PX86.PS2Emulator.VU.VU1
 
             _smartEmit = false;
             _smartClampedVf = 0;
-            _smartViCache = -1;
+            SetViCache(-1);
             _smartCycleBias = 0;
             _smartStickyOnly = false;
             _smartSkipFlagRing = false;
@@ -3704,6 +3731,17 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(pipeEmpty, x.Position);
         }
 
+        private static bool UpperReadsQ(int up)
+        {
+            if (!SupportsUpper(up) || up == U.ASM_UPPER_OPMULA || up == U.ASM_UPPER_OPMSUB ||
+                up == U.ASM_UPPER_NOP || up == U.ASM_UPPER_ABS || up == U.ASM_UPPER_CLIP ||
+                (up >= U.ASM_UPPER_FTOI0 && up <= U.ASM_UPPER_ITOF4) ||
+                (up >= U.ASM_UPPER_MAX && up <= U.ASM_UPPER_MINIz))
+                return false;
+            int variant = ArithmeticVariant(up, out _);
+            return (variant >= 8 ? variant - 6 : variant) == 3;
+        }
+
         // One pair's work, entered with R10 = SmartEventLimit - (the cycle this pair
         // starts at). Returns the pair's static cycle cost -- its FMAC stall plus the
         // cycle it issues in -- which the caller takes off R10, or -1 if an emitter
@@ -3719,16 +3757,7 @@ namespace PX86.PS2Emulator.VU.VU1
             bool pInterlock = !p.I_BIT && (LowerWritesP(op) || op == L.ASM_LOWER_WAITP);
 
             // An upper op whose right-hand operand is Q.
-            bool upperReadsQ = false;
-            if (SupportsUpper(up) && up != U.ASM_UPPER_OPMULA && up != U.ASM_UPPER_OPMSUB &&
-                !(up == U.ASM_UPPER_NOP || up == U.ASM_UPPER_ABS || up == U.ASM_UPPER_CLIP ||
-                  (up >= U.ASM_UPPER_FTOI0 && up <= U.ASM_UPPER_ITOF4) ||
-                  (up >= U.ASM_UPPER_MAX && up <= U.ASM_UPPER_MINIz)))
-            {
-                int variant = ArithmeticVariant(up, out _);
-                int rhs = variant >= 8 ? variant - 6 : variant;
-                upperReadsQ = rhs == 3;
-            }
+            bool upperReadsQ = UpperReadsQ(up);
 
             // A lower op that reads the P countdown. The VI backup the integer, LQ/SQ
             // increment and branch ops touch is an absolute cycle (SmartViExpire) they
@@ -3740,7 +3769,6 @@ namespace PX86.PS2Emulator.VU.VU1
             // SmartAge only advances Q/P. Flag publication/read timing is handled by
             // SmartFlagDelta/FlagCycle and has no dependency on Q or P, so do not pay
             // the QBusy/PBusy loads + branch on every flag-producing arithmetic pair.
-            bool needsAge = lowerAges || upperReadsQ;
             bool flagPipeOp = !p.I_BIT && op >= L.ASM_LOWER_FCAND && op <= L.ASM_LOWER_FSSET;
             _smartFoldFlags = flagPipeOp && op >= L.ASM_LOWER_FMAND || !_smartV2Emit;
             _smartFoldClip = flagPipeOp && op < L.ASM_LOWER_FMAND || !_smartV2Emit;
@@ -3751,6 +3779,29 @@ namespace PX86.PS2Emulator.VU.VU1
                  (op == L.ASM_LOWER_FSSET ? true : op == L.ASM_LOWER_FCSET ? !_smartSkipClipRing : _smartFlagReadSlot < 0));
 
             // ---- the runtime pipes, brought up to the cycle this pair issues in -----
+            bool ageQ = upperReadsQ, ageP = lowerAges;
+            if (!(qInterlock || pInterlock))
+            {
+                if (ageQ && _smartQDue)
+                {
+                    // No clock to read: a parked result is due, and publishing it is all ageing would
+                    // do that anything can see.
+                    if (!_smartQDone)
+                    {
+                        x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
+                        int published = x.JzRel32Placeholder();
+                        x.MovMem32Imm32(Reg.State, St.QBusy, 0);
+                        EmitInlineCommitQ(x, RAX, RDX);
+                        x.PatchRel32(published, x.Position);
+                    }
+                    ageQ = false;
+                }
+                if (ageP && _smartPDue)
+                {
+                    x.MovMem32Imm32(Reg.State, St.PBusy, 0);
+                    ageP = false;
+                }
+            }
             if ((qInterlock || pInterlock) && !interlockAlreadyServiced)
             {
                 x.Mov64(RCX, Reg.State, St.SmartEventLimit);
@@ -3763,17 +3814,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 EmitCallRoutine(x, qInterlock ? SmartWaitQSlot : SmartWaitPSlot);
                 x.Sub64RegReg(R10, RAX);
             }
-            else if (!(qInterlock || pInterlock) && upperReadsQ && !lowerAges && _smartQDue)
-            {
-                // No clock to read: a parked result is due, and publishing it is all ageing would
-                // do that anything can see. P stays lazily aged from SmartAgeCycle.
-                x.CmpMem32Imm8(Reg.State, St.PendingQValid, 0);
-                int published = x.JzRel32Placeholder();
-                x.MovMem32Imm32(Reg.State, St.QBusy, 0);
-                EmitInlineCommitQ(x, RAX, RDX);
-                x.PatchRel32(published, x.Position);
-            }
-            else if (!(qInterlock || pInterlock) && needsAge)
+            else if (!(qInterlock || pInterlock) && (ageQ || ageP))
             {
                 // SmartAge only has work while a Q or P result is in flight. Every Q/P
                 // producer ages to now before arming its countdown, so skipping it while
@@ -3781,13 +3822,13 @@ namespace PX86.PS2Emulator.VU.VU1
                 // Only the pipe this pair reads: ageing is lazy and additive (the countdowns
                 // saturate at zero), so a busy pipe it does not read is aged as exactly by
                 // the next call that does.
-                if (upperReadsQ && lowerAges)
+                if (ageQ && ageP)
                 {
                     x.Mov32(RAX, Reg.State, St.QBusy);
                     x.Or32(RAX, Reg.State, St.PBusy);
                 }
                 else
-                    x.CmpMem32Imm8(Reg.State, upperReadsQ ? St.QBusy : St.PBusy, 0);
+                    x.CmpMem32Imm8(Reg.State, ageQ ? St.QBusy : St.PBusy, 0);
                 int pipesIdle = x.JzRel32Placeholder();
                 x.Mov64(RCX, Reg.State, St.SmartEventLimit);
                 x.Sub64RegReg(RCX, R10);
@@ -3796,12 +3837,10 @@ namespace PX86.PS2Emulator.VU.VU1
                 {
                     // SmartAge inline while nothing commits (Q or P still counting down past
                     // now): the routine's own steps -- the gap since SmartAgeCycle off both
-                    // countdowns, saturating -- with no call. A Q result finishing now (or a
-                    // gap past 2^31) calls the routine, which publishes it; nothing has been
-                    // written by then.
+                    // countdowns, saturating -- with no call. A gap past 2^31, or before
+                    // SmartAgeCycle, calls the routine; nothing has been written by then.
                     x.MovReg64Reg64(RAX, RCX);
                     x.Sub64(RAX, Reg.State, St.SmartAgeCycle);
-                    int noGap = x.JbeRel32Placeholder();
                     x.Cmp64Imm(RAX, 0x7FFFFFFF);
                     int longGap = x.JaRel32Placeholder();
                     x.MovMem64(Reg.State, St.SmartAgeCycle, RCX);
@@ -3809,7 +3848,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     int pBusy = x.JgRel32Placeholder();
                     int pAged = x.Position;
                     int qIdle = -1;
-                    if (!upperReadsQ || lowerAges)       // otherwise Q was just seen busy
+                    if (!ageQ || ageP)       // otherwise Q was just seen busy
                     {
                         x.CmpMem32Imm8(Reg.State, St.QBusy, 0);
                         qIdle = x.JleRel32Placeholder();
@@ -3825,7 +3864,6 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.PatchRel32(noResult, aged);
                     x.PatchRel32(qStill, aged);
                     if (qIdle >= 0) x.PatchRel32(qIdle, aged);
-                    x.PatchRel32(noGap, aged);
                     x.AddColdPath(longGap, c =>
                     {
                         EmitCallRoutine(c, SmartAgeSlot);
@@ -3894,7 +3932,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 if (_smartVfCache[p.L_FT] >= 0)
                     x.Pextrd(RAX, (byte)_smartVfCache[p.L_FT], (byte)p.L_FTF);
                 else
-                    x.Mov32(RAX, Reg.Vu, Vu.VF + p.L_FT * 16 + p.L_FTF * 4);
+                    x.Mov32(RAX, VfBase(p.L_FT), VfDisp(p.L_FT) + p.L_FTF * 4);
                 x.MovMem32(X64Reg.RSP, Reg.ScratchFt, RAX);
             }
 
@@ -3953,9 +3991,11 @@ namespace PX86.PS2Emulator.VU.VU1
                     }
                     if (zeroTest > 0)
                     {
-                        bool fromFile = zeroTest != _smartViCache &&
-                            _smartBranchBackupReg != -2 && _smartBranchBackupReg != zeroTest;
-                        if (fromFile)
+                        bool noBackup = _smartBranchBackupReg != -2 && _smartBranchBackupReg != zeroTest;
+                        bool held = ViHost(zeroTest, out X64Reg tested);
+                        if (noBackup && held)
+                            x.Test32RegReg(tested, tested);
+                        else if (noBackup)
                             x.CmpMem16Imm8(Reg.Vu, Vu.VI + zeroTest * 2, 0);
                         else
                         {
@@ -3973,14 +4013,21 @@ namespace PX86.PS2Emulator.VU.VU1
                         }, X64Reg.RSP, condSlot);
                     }
                     else if (_smartV2Emit && op is L.ASM_LOWER_IBEQ or L.ASM_LOWER_IBNE &&
-                        p.L_IS != _smartViCache && p.L_IT != _smartViCache &&
                         (_smartBranchBackupReg != -2 && _smartBranchBackupReg != p.L_IS && _smartBranchBackupReg != p.L_IT))
                     {
                         // smartV2: both operands straight from the register file -- one load
                         // and a 16-bit compare against the other (equality of the 16 bits is
                         // equality of the sign-extended values).
-                        x.Movzx32FromMem16(RAX, Reg.Vu, Vu.VI + p.L_IS * 2);
-                        x.Alu16RegMem(0x3B, RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
+                        bool leftHeld = ViHost(p.L_IS, out X64Reg left), rightHeld = ViHost(p.L_IT, out X64Reg right);
+                        if (leftHeld && rightHeld)
+                            x.Cmp32RegReg(left, right);
+                        else if (leftHeld || rightHeld)
+                            x.Alu16RegMem(0x3B, leftHeld ? left : right, Reg.Vu, Vu.VI + (leftHeld ? p.L_IT : p.L_IS) * 2);
+                        else
+                        {
+                            x.Movzx32FromMem16(RAX, Reg.Vu, Vu.VI + p.L_IS * 2);
+                            x.Alu16RegMem(0x3B, RAX, Reg.Vu, Vu.VI + p.L_IT * 2);
+                        }
                         x.SetccMem8(op == L.ASM_LOWER_IBEQ ? (byte)0x94 : (byte)0x95, X64Reg.RSP, condSlot);
                     }
                     else switch (op)
@@ -4055,8 +4102,7 @@ namespace PX86.PS2Emulator.VU.VU1
                             }
                             x.PatchRel32(normalLink, x.Position);
                         }
-                        x.MovMem16FromReg16(Reg.Vu, Vu.VI + p.L_IT * 2, RAX);
-                        if (_smartEmit && p.L_IT == _smartViCache) { x.Code.Add(0x0F); x.Code.Add(0xBF); x.Code.Add(0xF8); } // movsx edi, ax
+                        WriteVI(x, p.L_IT, RAX);
                     }
                     if (_smartLateFlags >= 0)
                         EmitFlagsByWay(x, _smartLateFlags);

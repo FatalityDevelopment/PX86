@@ -126,6 +126,13 @@ namespace PX86
             SignalHost();
         }
 
+        // Over the library, from any thread.
+        public void ShowNotice(string title, string text)
+        {
+            mainMenu.RequestNotice(title, text);
+            Show(mainMenu.Name);
+        }
+
         internal (string Name, string File)[] DiscLibrary(Consoles type) => mainMenu.DiscLibrary(type);
 
         public bool IsDiscManuallyInserted(Consoles type) => mainMenu.IsDiscManuallyInserted(type);
@@ -222,14 +229,13 @@ namespace PX86
 
             if (page == null) return;
 
-            SpinWait spin = new();
             while (window.Enabled && !page.IsAnimationComplete())
             {
                 lock (stateLock)
                 {
                     if (!requestedVisible || requestedPage != page.Name) return;
                 }
-                spin.SpinOnce();
+                Thread.SpinWait(64);
             }
         }
 

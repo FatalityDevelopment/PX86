@@ -49,16 +49,170 @@ namespace PX86.PS2Emulator.VU.VU1
         private static readonly byte CreditShift =
             (byte)System.Numerics.BitOperations.TrailingZeroCount(VU1.XgkickCyclesPerQword);
 
+        // A mark is R10 - offset + this: never 0, and SmartEventLimit + this - mark is its cycle.
+        private const int XgkickMarkBias = 0x40000000;
+
+        private static void EmitXgkickMark(X64Emitter x, int nowOffset)
+        {
+            x.Lea64(RAX, R10, XgkickMarkBias - nowOffset);
+            x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+        }
+
+        // The mark of cycle SmartXgBase.
+        private static void EmitXgkickMarkAtBase(X64Emitter x)
+        {
+            x.Mov64(RAX, Reg.State, St.SmartEventLimit);
+            x.Sub64(RAX, Reg.State, St.SmartXgBase);
+            x.Add64Imm(RAX, XgkickMarkBias);
+            x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+        }
+
+        // RAX = the event limit about to be stored: a waiting mark keeps its cycle.
+        private static void EmitXgkickMarkRebase(X64Emitter x)
+        {
+            x.Mov64(RCX, Reg.State, St.XgkickMarkTime);
+            x.Test64RegReg(RCX, RCX);
+            int none = x.JzRel32Placeholder();
+            x.Add64RegReg(RCX, RAX);
+            x.Sub64(RCX, Reg.State, St.SmartEventLimit);
+            x.MovMem64(Reg.State, St.XgkickMarkTime, RCX);
+            x.PatchRel32(none, x.Position);
+        }
+
+        private static bool IsXgkickCheckedStore(in VU1.VU_ICacheEntry p) =>
+            !p.I_BIT && p.L_DEST != 0 && p.LowerIndex is
+                L.ASM_LOWER_SQ or L.ASM_LOWER_SQD or L.ASM_LOWER_SQI or
+                L.ASM_LOWER_ISW or L.ASM_LOWER_ISWR;
+
+        // The addresses of the stores in pairs first..last, as a VI's value at first plus a
+        // constant: at[k] = (register << 16) | (constant & 0xFFFF), in store order, up to the
+        // first that cannot be written that way. Returns how many, lastStore the last one's pair.
+        private static int XgkickStoreAddresses(VU1.VU_ICacheEntry[] d, int first, int last, Span<int> at, out int lastStore)
+        {
+            lastStore = first;
+            Span<int> vi = stackalloc int[32];
+            for (int r = 0; r < 32; r++) vi[r] = r << 16;
+            int stores = 0;
+            for (int i = first; i <= last; i++)
+            {
+                ref VU1.VU_ICacheEntry p = ref d[i];
+                if (p.I_BIT || p.LowerIndex < 0) continue;
+                int op = p.LowerIndex;
+                bool vectorStore = op is L.ASM_LOWER_SQ or L.ASM_LOWER_SQD or L.ASM_LOWER_SQI;
+                int address = vectorStore ? p.L_IT : p.L_IS;
+                if (IsXgkickCheckedStore(in p))
+                {
+                    if (vi[address] < 0) return stores;
+                    lastStore = i;
+                    int offset = op == L.ASM_LOWER_SQD ? -1
+                        : op is L.ASM_LOWER_SQ or L.ASM_LOWER_ISW ? p.L_IMM11 : 0;
+                    at[stores++] = Plus(vi[address], offset);
+                }
+                switch (op)
+                {
+                    case L.ASM_LOWER_LQD: case L.ASM_LOWER_SQD:
+                        if (address != 0) vi[address] = Plus(vi[address], -1);
+                        break;
+                    case L.ASM_LOWER_LQI: case L.ASM_LOWER_SQI:
+                        if (address != 0) vi[address] = Plus(vi[address], 1);
+                        break;
+                    case L.ASM_LOWER_IADDI:
+                        if (p.L_IT != 0) vi[p.L_IT] = Plus(vi[p.L_IS], p.L_IMM5);
+                        break;
+                    case L.ASM_LOWER_IADDIU:
+                        if (p.L_IT != 0) vi[p.L_IT] = Plus(vi[p.L_IS], p.L_IMM15);
+                        break;
+                    case L.ASM_LOWER_ISUBIU:
+                        if (p.L_IT != 0) vi[p.L_IT] = Plus(vi[p.L_IS], -p.L_IMM15);
+                        break;
+                    case L.ASM_LOWER_IADD: case L.ASM_LOWER_IOR:
+                        if (p.L_ID != 0)
+                            vi[p.L_ID] = p.L_IT == 0 ? vi[p.L_IS] : p.L_IS == 0 ? vi[p.L_IT] : -1;
+                        break;
+                    case L.ASM_LOWER_ISUB: case L.ASM_LOWER_IAND:
+                        if (p.L_ID != 0) vi[p.L_ID] = -1;
+                        break;
+                    case L.ASM_LOWER_ILW: case L.ASM_LOWER_ILWR: case L.ASM_LOWER_MTIR:
+                    case L.ASM_LOWER_XTOP: case L.ASM_LOWER_XITOP:
+                        if (p.L_IT != 0) vi[p.L_IT] = -1;
+                        break;
+                    case L.ASM_LOWER_FCAND: case L.ASM_LOWER_FCEQ: case L.ASM_LOWER_FCOR:
+                        vi[1] = -1;
+                        break;
+                    case L.ASM_LOWER_FCGET:
+                    case L.ASM_LOWER_FMAND: case L.ASM_LOWER_FMEQ: case L.ASM_LOWER_FMOR:
+                    case L.ASM_LOWER_FSAND: case L.ASM_LOWER_FSEQ: case L.ASM_LOWER_FSOR:
+                        if (p.L_IT != 0) vi[p.L_IT] = -1;
+                        break;
+                    case L.ASM_LOWER_FCSET: case L.ASM_LOWER_FSSET:
+                    case L.ASM_LOWER_LQ: case L.ASM_LOWER_SQ: case L.ASM_LOWER_ISW: case L.ASM_LOWER_ISWR:
+                    case L.ASM_LOWER_MOVE: case L.ASM_LOWER_MR32: case L.ASM_LOWER_MFIR: case L.ASM_LOWER_MFP:
+                    case L.ASM_LOWER_B: case L.ASM_LOWER_JR:
+                    case L.ASM_LOWER_IBEQ: case L.ASM_LOWER_IBNE: case L.ASM_LOWER_IBGEZ:
+                    case L.ASM_LOWER_IBGTZ: case L.ASM_LOWER_IBLEZ: case L.ASM_LOWER_IBLTZ:
+                        break;
+                    default:
+                        for (int r = 1; r < 32; r++) vi[r] = -1;
+                        break;
+                }
+            }
+            return stores;
+
+            static int Plus(int value, int add) =>
+                value < 0 ? -1 : (value & ~0xFFFF) | ((value + add) & 0xFFFF);
+        }
+
+        // The tests of a run of a block's stores ahead of the first: all outside what the transfer in
+        // flight can still read, or one of the jumps added to inside is taken. lastOffset is
+        // the last store's cycle, the one mark they leave.
+        private static void EmitXgkickRunCheck(X64Emitter x, ReadOnlySpan<int> stores, int lastOffset, List<int> inside)
+        {
+            const int GroupSpan = 32;
+            bool near = stores.Length <= 2;
+            x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
+            int idle = near ? x.JccRel8Placeholder(0x84) : x.JzRel32Placeholder();
+            uint done = 0;
+            for (int k = 0; k < stores.Length; k++)
+            {
+                if ((done >> k & 1) != 0) continue;
+                int low = (short)stores[k], high = low;
+                for (int n = k; n < stores.Length; n++)
+                {
+                    if ((done >> n & 1) != 0 || stores[n] >> 16 != stores[k] >> 16) continue;
+                    int c = (short)stores[n], lower = Math.Min(low, c), upper = Math.Max(high, c);
+                    if (upper - lower >= GroupSpan) continue;
+                    low = lower;
+                    high = upper;
+                    done |= 1u << n;
+                }
+                ReadVIPlus(x, RCX, stores[k] >> 16, low);
+                x.Sub32(RCX, Reg.State, St.XgkickExtentStart);
+                x.And32Imm(RCX, 0x3FF);
+                x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
+                inside.Add(x.JbRel32Placeholder());
+                if (high != low)
+                {
+                    x.Cmp32Imm(RCX, 0x3FF - (high - low));
+                    inside.Add(x.JaRel32Placeholder());
+                }
+            }
+            EmitXgkickMark(x, lastOffset);
+            if (near) x.PatchRel8(idle, x.Position);
+            else x.PatchRel32(idle, x.Position);
+        }
+
         private static void EmitXgkickBeforeStore(X64Emitter x, in VU1.VU_ICacheEntry p,
             bool smart, int nowOffset = 0)
         {
+            if (_smartStoreChecked) return;
             if (p.I_BIT || p.L_DEST == 0 || p.LowerIndex is not
                 (L.ASM_LOWER_SQ or L.ASM_LOWER_SQD or L.ASM_LOWER_SQI or
                  L.ASM_LOWER_ISW or L.ASM_LOWER_ISWR))
                 return;
 
+            bool byExtent = smart && _smartV2Emit && XgkickExtentEntry != 0;
             x.CmpMem32Imm8(Reg.State, St.XgkickEnabled, 0);
-            int idle = x.JzRel32Placeholder();
+            int idle = byExtent ? x.JccRel8Placeholder(0x84) : x.JzRel32Placeholder();
             int op = p.LowerIndex;
             bool vectorStore = op is L.ASM_LOWER_SQ or L.ASM_LOWER_SQD or L.ASM_LOWER_SQI;
             int addressReg = vectorStore ? p.L_IT : p.L_IS;
@@ -66,8 +220,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 : op is L.ASM_LOWER_SQ or L.ASM_LOWER_ISW ? p.L_IMM11 : 0;
             void StoreQword(X64Reg r)
             {
-                ReadVI(x, r, addressReg);
-                if (offset != 0) x.Add32Imm(r, offset);
+                ReadVIPlus(x, r, addressReg, offset);
             }
             void Now(X64Reg r)
             {
@@ -75,7 +228,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Sub64RegReg(r, R10);
                 if (nowOffset != 0) x.Add64Imm(r, nowOffset);
             }
-            if (smart && _smartV2Emit && XgkickExtentEntry != 0)
+            if (byExtent)
             {
                 // A store outside where the transfer can still read (the extent) changes
                 // nothing it takes: it only marks the cycle the per-store drain would have run
@@ -87,10 +240,8 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Cmp32(RCX, Reg.State, St.XgkickExtentLen);
                 int inside = x.JbRel32Placeholder();
                 int markFast = x.Position;
-                Now(RAX);
-                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
-                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
-                x.PatchRel32(idle, x.Position);
+                EmitXgkickMark(x, nowOffset);
+                x.PatchRel8(idle, x.Position);
                 int resume = x.Position;
                 // The rest is out of line (EmitColdPaths): nearly every store stops above, and
                 // it is several times the size of the store itself.
@@ -127,9 +278,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.Cmp32RegReg(RCX, RAX);
                     int drainNowExt = x.JbRel32Placeholder();
                     x.PatchRel32(markOnly, x.Position);
-                    x.Mov64(RAX, Reg.State, St.SmartXgBase);
-                    x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
-                    x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                    EmitXgkickMarkAtBase(x);
                     x.PatchRel32(x.JmpRel32Placeholder(), resume);
                     x.PatchRel32(drainNowExt, x.Position);
                     x.PatchRel32(armingNow, x.Position);
@@ -173,9 +322,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Sar32Imm(RAX, CreditShift);
                 x.Cmp32RegReg(RCX, RAX);
                 int drainNow = x.JbRel32Placeholder();
-                x.Mov64(RAX, Reg.State, St.SmartXgBase);
-                x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xE8); x.Code.Add(63);   // bts rax, 63
-                x.MovMem64(Reg.State, St.XgkickMarkTime, RAX);
+                EmitXgkickMarkAtBase(x);
                 skip = x.JmpRel32Placeholder();
                 x.PatchRel32(drainNow, x.Position);
                 x.PatchRel32(arming, x.Position);
@@ -205,7 +352,9 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RAX, Reg.State, St.XgkickMarkTime);
             x.Test64RegReg(RAX, RAX);
             int none = x.JzRel32Placeholder();
-            x.Code.Add(0x48); x.Code.Add(0x0F); x.Code.Add(0xBA); x.Code.Add(0xF0); x.Code.Add(63);   // btr rax, 63
+            x.Neg64(RAX);
+            x.Add64(RAX, Reg.State, St.SmartEventLimit);
+            x.Add64Imm(RAX, XgkickMarkBias);
             x.Sub64(RAX, Reg.State, St.SmartXgBase);
             x.MovMem32(Reg.State, St.XgkickMarkRest, RAX);
             x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
@@ -295,7 +444,7 @@ namespace PX86.PS2Emulator.VU.VU1
         // publish as not the transfer's last batch (XgkickTransferable -1 around them all;
         // the value is back before the GIF's end-of-transfer step). Its loop's two ends --
         // an oversized tag, 0xFFFF qwords streamed -- as there. Inside the drain's frame
-        // (RSP 16-aligned); RSI the run state, R12 data memory, R14 the routines, RBX VU1's
+        // (RSP 16-aligned); RSI the run state, R12 data memory, RBP the routines, RBX VU1's
         // registers. Volatile registers clobbered.
         private static void EmitXgkickForceDrain(X64Emitter x)
         {
@@ -509,13 +658,11 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.Mov64(RCX, Reg.State, St.XgkickStagingBase);
                 x.Add64RegReg(R8, RCX);
                 x.MovReg32Reg32(RCX, RAX);
-                int fastCopy = x.Position;
-                x.MovdquLoad(0, RDX, 0);
-                x.MovdquStore(R8, 0, 0);
-                x.Add64Imm(RDX, 16);
-                x.Add64Imm(R8, 16);
-                x.Sub32Imm(RCX, 1);
-                x.PatchRel32(x.JnzRel32Placeholder(), fastCopy);
+                x.Shl64Imm(RCX, 4);
+                x.Add64RegReg(RDX, RCX);
+                x.Add64RegReg(R8, RCX);
+                x.Neg64(RCX);
+                EmitQwordCopy(x, R8, RDX);
                 x.MovMem32(Reg.State, St.XgkickStagingQwords, R9);
                 x.Add32RegReg(R11, RAX);
                 x.And32Imm(R11, 0x3FF);
@@ -875,13 +1022,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RDX, Reg.State, St.XgkickStagingBase);
             x.Add64RegReg(R9, RDX);
             x.MovReg32Reg32(RCX, RAX);
-            int copyTop = x.Position;
-            x.MovdquLoad(0, R8, 0);
-            x.MovdquStore(R9, 0, 0);
-            x.Add64Imm(R8, 16);
-            x.Add64Imm(R9, 16);
-            x.Sub32Imm(RCX, 1);
-            x.PatchRel32(x.JnzRel32Placeholder(), copyTop);
+            x.Shl64Imm(RCX, 4);
+            x.Add64RegReg(R8, RCX);
+            x.Add64RegReg(R9, RCX);
+            x.Neg64(RCX);
+            EmitQwordCopy(x, R9, R8);
 
             x.Mov32(RAX, Reg.State, St.XgkickStagingQwords);
             x.Add32(RAX, Reg.State, St.XgkickTransferable);
@@ -1094,6 +1239,26 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Add32MemReg(Reg.State, St.XgkickCycleCredit, RAX);
             x.PatchRel32(x.JmpRel32Placeholder(), next);
             foreach (int j in general) x.PatchRel32(j, loopTop);
+        }
+
+        // EAX qwords, at least one, up to the ends to and from; RCX = -their bytes. XMM0-1.
+        private static void EmitQwordCopy(X64Emitter x, X64Reg to, X64Reg from)
+        {
+            x.Test32Imm(RAX, 1);
+            int even = x.JzRel32Placeholder();
+            x.MovdquLoadBaseIndex(0, from, RCX);
+            x.MovdquStoreBaseIndex(to, RCX, 0);
+            x.Add64Imm(RCX, 16);
+            int done = x.JzRel32Placeholder();
+            x.PatchRel32(even, x.Position);
+            int top = x.Position;
+            x.MovdquLoadBaseIndex(0, from, RCX);
+            x.MovdquLoadBaseIndexDisp(1, from, RCX, 16);
+            x.MovdquStoreBaseIndex(to, RCX, 0);
+            x.MovdquStoreBaseIndexDisp(to, RCX, 16, 1);
+            x.Add64Imm(RCX, 32);
+            x.PatchRel32(x.JnzRel32Placeholder(), top);
+            x.PatchRel32(done, x.Position);
         }
 
         // qwordAddress += transferable (wrapping the 1024-qword data memory),

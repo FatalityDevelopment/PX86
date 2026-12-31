@@ -64,8 +64,7 @@ public sealed unsafe partial class VulkanCapture : IDisposable
     internal void AwaitPresenter()
     {
         // Only the capture worker can wait for a renderer already inside Record.
-        var spin = new SpinWait();
-        while (Volatile.Read(ref recording) != 0) spin.SpinOnce();
+        while (Volatile.Read(ref recording) != 0) Thread.SpinWait(16);
     }
 
     // If a submission failed there may still be a graphics reference to the

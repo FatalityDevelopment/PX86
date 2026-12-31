@@ -9,6 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>PX86</RootNamespace>
     <AssemblyName>PX86</AssemblyName>
+    <OSMode Condition="'$(OSMode)' == ''">Windows</OSMode>
     <ApplicationIcon>Resources/PX86_Icon.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
@@ -22,6 +23,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="PX86.CaptureTests" />
     <InternalsVisibleTo Include="PX86.GrpcTests" />
+    <!-- The part of the system PX86 is built for. -->
+    <Compile Include="../PX86.$(OSMode)/**/*.cs" LinkBase="PX86.$(OSMode)" />
     <EmbeddedResource Include="Resources/**/*.png" />
   </ItemGroup>
   <ItemGroup>

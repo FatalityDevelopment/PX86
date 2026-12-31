@@ -13,13 +13,15 @@ namespace PX86.GBAEmulator.HWController
         public const int ScreenHeight = 160;
         public const int LineCycles = 1232;
         public const int FrameCycles = LineCycles * 228;
-        // A frame for the renderer: every line's registers, palette and OAM, then the VRAM
-        // pages each line shows. A page is stored again only when its bytes have changed.
+        // A frame for the renderer: every line's registers, palette and OAM, the sprites on each line, then
+        // the VRAM pages each line shows. A page is stored again only when its bytes have changed.
         public const int LineStride = 0x880;
         private const int PageSize = 0x1000;
         private const int LinePages = 0x18000 / PageSize;
         private const int PageTableOffset = LineStride * ScreenHeight;
-        public const int PagesOffset = PageTableOffset + ScreenHeight * LinePages * 4;
+        private const int SpriteMaskOffset = PageTableOffset + ScreenHeight * LinePages * 4;
+        private const int SpriteMaskStride = 16;
+        public const int PagesOffset = SpriteMaskOffset + ScreenHeight * SpriteMaskStride;
         public const int FrameStateBytes = PagesOffset + ScreenHeight * LinePages * PageSize;
 
         public byte[] FrameState = new byte[FrameStateBytes];
@@ -97,6 +99,26 @@ namespace PX86.GBAEmulator.HWController
             byte* state = frame + row * LineStride;
             Buffer.MemoryCopy(palette, state + 0x80, 0x400, 0x400);
             Buffer.MemoryCopy(oam, state + 0x480, 0x400, 0x400);
+
+            uint* masks = (uint*)(frame + SpriteMaskOffset + row * SpriteMaskStride);
+            for (int n = 0; n < 4; n++) masks[n] = 0;
+            ushort* attributes = (ushort*)oam;
+            for (int i = 0; i < 128; i++)
+            {
+                int at0 = attributes[i * 4], at1 = attributes[i * 4 + 1];
+                bool affine = (at0 & 256) != 0;
+                if ((!affine && (at0 & 512) != 0) || (at0 >> 14) == 3) continue;
+                int size = at1 >> 14;
+                int height = (at0 >> 14) switch
+                {
+                    0 => 8 << size,
+                    1 => size < 2 ? 8 : 16 << (size - 2),
+                    _ => size == 0 ? 16 : size == 1 ? 32 : size == 2 ? 32 : 64
+                };
+                if (affine && (at0 & 512) != 0) height *= 2;
+                if (((row - (at0 & 255)) & 255) < height)
+                    masks[i >> 5] |= 1u << (i & 31);
+            }
 
             if (row == 0)
                 storedPages = 0;

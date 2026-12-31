@@ -145,6 +145,7 @@ namespace PX86.SEGADreamcastEmulator.ARM7.Recompiler
                 entry = default;
                 entry.Index = UndefinedOpcode;
                 entry.Raw32 = raw;
+                _arm7.XCache[index].Clocks = 0;     // the interpreter decodes the word again
             }
             entry.iIndex = index;
             entry.blockOwners = owners;

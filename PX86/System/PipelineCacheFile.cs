@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using Vortice.Vulkan;
 
 namespace PX86
 {
@@ -30,6 +31,42 @@ namespace PX86
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
+
+        // For a console whose pipelines are all built at once: opened before the first and closed after the last.
+        // Not every driver keeps them by itself.
+        public static unsafe VkPipelineCache Open(VkInstanceApi instance, VkPhysicalDevice device, VkDeviceApi api, string console, out string path, out nuint size)
+        {
+            var properties = instance.vkGetPhysicalDeviceProperties(device);
+            path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PX86", "Pipelines", console,
+                $"pipelines-{properties.vendorID:X8}-{properties.deviceID:X8}-{properties.driverVersion:X8}-{Convert.ToHexString(new ReadOnlySpan<byte>(properties.pipelineCacheUUID, 16))}.bin");
+            Clean(path);
+            byte[] saved = [];
+            try { if (File.Exists(path)) saved = File.ReadAllBytes(path); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            size = (nuint)saved.Length;
+            VkPipelineCache cache;
+            fixed (byte* data = saved)
+            {
+                var info = new VkPipelineCacheCreateInfo { initialDataSize = size, pInitialData = data };
+                if (api.vkCreatePipelineCache(in info, out cache) == VkResult.Success) return cache;
+            }
+            size = 0;
+            return api.vkCreatePipelineCache(new VkPipelineCacheCreateInfo(), out cache) == VkResult.Success ? cache : VkPipelineCache.Null;
+        }
+
+        // At the size it was opened with, no pipeline was missing.
+        public static unsafe void Close(VkDeviceApi api, VkPipelineCache cache, string path, nuint opened)
+        {
+            if (cache == VkPipelineCache.Null) return;
+            nuint size = 0;
+            if (api.vkGetPipelineCacheData(cache, &size, null) == VkResult.Success && size != 0 && size != opened)
+            {
+                byte[] built = new byte[(int)size];
+                fixed (byte* data = built)
+                    if (api.vkGetPipelineCacheData(cache, &size, data) == VkResult.Success) Save(path, built.AsSpan(0, (int)size));
+            }
+            api.vkDestroyPipelineCache(cache);
         }
 
         // A cache that cannot be written only costs the build again next time.

@@ -50,16 +50,9 @@ namespace PX86.PS2Emulator.EE
             internal int* List(uint word) => (word & ~FlagBits) == 0 ? null : (int*)(Base + ((word & ~FlagBits) >> OffsetShift));
             internal uint Word(int* list) => list == null ? 0 : (uint)((byte*)list - Base) << OffsetShift;
 
-            private const uint MEM_COMMIT = 0x1000, MEM_RESERVE = 0x2000, PAGE_NOACCESS = 0x01, PAGE_READWRITE = 0x04;
-            [DllImport("kernel32", SetLastError = true)]
-            private static extern void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
-
             private static byte* Reserve()
             {
-                // Elsewhere an untouched allocation takes no memory by itself.
-                byte* at = OperatingSystem.IsWindows()
-                    ? (byte*)VirtualAlloc(null, PoolBytes, MEM_RESERVE, PAGE_NOACCESS)
-                    : (byte*)NativeMemory.AlignedAlloc(PoolBytes, 4096);
+                byte* at = (byte*)SystemMemory.Reserve(PoolBytes);
                 if (at == null)
                     throw new OutOfMemoryException("Unable to reserve the JIT owner-list pool.");
                 return at;
@@ -94,7 +87,7 @@ namespace PX86.PS2Emulator.EE
                     int step = (used + blockBytes - committed + ChunkBytes - 1) & ~(ChunkBytes - 1);
                     if (step > PoolBytes - committed)
                         throw new InvalidOperationException("JIT owner-list pool exhausted.");
-                    if (OperatingSystem.IsWindows() && VirtualAlloc(Base + committed, (nuint)step, MEM_COMMIT, PAGE_READWRITE) == null)
+                    if (!SystemMemory.Commit((nint)(Base + committed), (nuint)step))
                         throw new OutOfMemoryException("Unable to commit the JIT owner-list pool.");
                     committed += step;
                 }

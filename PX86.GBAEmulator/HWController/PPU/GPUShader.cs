@@ -236,23 +236,27 @@ int b(int offset) {
     int a=row*2176+offset;
     return int((state.words[a>>2]>>((a&3)*8))&255u);
 }
+// Registers, palette entries and OAM attributes are read at their own alignment.
 int h(int a) {
-    return b(a)|(b(a+1)<<8);
+    return int((state.words[row*544+(a>>2)]>>((a&2)*8))&65535u);
 }
 int sh(int a) {
     return (h(a)<<16)>>16;
 }
 int word(int a) {
-    return h(a)|(h(a+2)<<16);
+    return int(state.words[row*544+(a>>2)]);
 }
-int vr(int a) {
+uint vramWord(int a) {
     a&=131071;
     if(a>=98304)a-=32768;
     uint page=state.words[87040+row*24+(a>>12)];
-    return int((state.words[90880u+page*1024u+uint((a&4095)>>2)]>>((a&3)*8))&255u);
+    return state.words[91520u+page*1024u+uint((a&4095)>>2)];
+}
+int vr(int a) {
+    return int((vramWord(a)>>((a&3)*8))&255u);
 }
 int vh(int a) {
-    return vr(a)|(vr(a+1)<<8);
+    return int((vramWord(a)>>((a&2)*8))&65535u);
 }
 int pal(int index) {
     return h(128+(index&511)*2);
@@ -345,7 +349,10 @@ void objects(int x,int y,vec2 samplePoint,out int color,out int priority,out boo
     semi=false;
     window=false;
     int display=h(0),mode=display&7,budget=(display&32)!=0?954:1210;
-    for(int i=0;i<128;i++) {
+    for(int group=0;group<4;group++) {
+      uint candidates=state.words[90880+y*4+group];
+      while(candidates!=0u) {
+        int i=group*32+findLSB(candidates); candidates&=candidates-1u;
         int a=1152+i*8,at0=h(a),at1=h(a+2),at2=h(a+4);
         bool affine=(at0&256)!=0;
         if(!affine&&(at0&512)!=0)continue;
@@ -358,7 +365,7 @@ void objects(int x,int y,vec2 samplePoint,out int color,out int priority,out boo
         int cost=affine?box.x*2+10:box.x;
         int available=budget;
         budget-=cost;
-        if(available<=0)break;
+        if(available<=0)return;
         int px=(x-(at1&511))&511;
         if(px>=box.x)continue;
         if((affine?px*2+10:px)>=available)continue;
@@ -408,7 +415,10 @@ void objects(int x,int y,vec2 samplePoint,out int color,out int priority,out boo
             color=pal(256+index+(eight?0:(at2>>12)*16));
             priority=p;
             semi=objMode==1;
+            // Behind the first dot of a sprite only the sprite window still counts.
+            if((display&0x8000)==0)return;
         }
+      }
     }
 }
 // VRAM bitmap modes already contain the game's final pixels.  Their colors
@@ -435,29 +445,32 @@ void main() {
         if((display&0x4000)!=0&&inside(x,h(0x42))&&inside(y,h(0x46)))mask=(h(0x48)>>8)&63;
         if((display&0x2000)!=0&&inside(x,h(0x40))&&inside(y,h(0x44)))mask=h(0x48)&63;
     }
-    int colors[6],keys[6];
-    for(int i=0;i<4;i++) {
-        colors[i]=-1;
-        keys[i]=99;
-        if((display&(256<<i))!=0&&(mask&(1<<i))!=0) {
-            colors[i]=background(i,x,y,mode,samplePoint);
-            keys[i]=(h(8+i*2)&3)*8+i+1;
+    // Layers from the front. The one below the first matters only where the two are blended.
+    int color=pal(0),below=color,first=5,second=5,found=0;
+    int blend=h(0x50),effect=(blend>>6)&3;
+    bool effects=(mask&32)!=0,alpha=false;
+    if((mask&16)==0)objColor=-1;
+    for(int priority=0;priority<4&&found<2;priority++) {
+        for(int i=-1;i<4&&found<2;i++) {
+            int c=-1;
+            if(i<0) { if(objPriority==priority)c=objColor; }
+            else if((display&(256<<i))!=0&&(mask&(1<<i))!=0&&(h(8+i*2)&3)==priority)
+                c=background(i,x,y,mode,samplePoint);
+            if(c<0)continue;
+            int layer=i<0?4:i;
+            if(found==0) {
+                color=c; first=layer; found=1;
+                alpha=layer==4&&semi&&effects;
+                if(!alpha&&(!effects||effect!=1||(blend&(1<<layer))==0))found=2;
+            }
+            else { below=c; second=layer; found=2; }
         }
     }
-    colors[4]=(mask&16)!=0?objColor:-1;
-    keys[4]=objPriority*8;
-    colors[5]=pal(0);
-    keys[5]=98;
-    int first=5,second=5;
-    for(int i=0;i<5;i++)if(colors[i]>=0&&keys[i]<keys[first])first=i;
-    for(int i=0;i<6;i++)if(i!=first&&colors[i]>=0&&keys[i]<keys[second])second=i;
-    ivec3 result=rgb(colors[first]);
-    int blend=h(0x50),effect=(blend>>6)&3;
-    bool effects=(mask&32)!=0,alpha=first==4&&semi&&effects;
+    ivec3 result=rgb(color);
     if(effects&&((blend&(1<<first))!=0||alpha)) {
         if((effect==1||alpha)&&(blend&(256<<second))!=0) {
             int a=min(h(0x52)&31,16),b=min((h(0x52)>>8)&31,16);
-            result=min(ivec3(31),(result*a+rgb(colors[second])*b)>>4);
+            result=min(ivec3(31),(result*a+rgb(below)*b)>>4);
         }
         else if(!alpha&&effect==2)result+=((ivec3(31)-result)*min(h(0x54)&31,16))>>4;
         else if(!alpha&&effect==3)result-=(result*min(h(0x54)&31,16))>>4;

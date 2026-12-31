@@ -34,7 +34,6 @@ namespace PX86
             return (width, height);
         }
         public IntPtr Handle => hwnd;
-        public IntPtr HInstance => GetModuleHandle(null);
         private readonly ManualResetEventSlim closed = new(false);
         private readonly ManualResetEventSlim created = new(false);
         public void WaitForClose() => closed.Wait();
@@ -1021,6 +1020,12 @@ namespace PX86
                 case WM_MOUSE_HWHEEL:
                     if (userInterface?.HandleHostPointer(msg, wParam, lParam) == true)
                         return IntPtr.Zero;
+                    // A game that takes the mouse is told when the pointer leaves the window.
+                    if (msg is WM_MOUSE_MOVE or WM_MOUSE_LBUTTONDOWN && OnMouseMessage != null)
+                    {
+                        var tracking = new TRACKMOUSEEVENT { cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(), dwFlags = 2, hwndTrack = hWnd };
+                        TrackMouseEvent(ref tracking);
+                    }
                     OnMouseMessage?.Invoke(hWnd, msg, wParam, lParam);
                     return IntPtr.Zero;
             }
@@ -1333,6 +1338,15 @@ namespace PX86
         private static extern IntPtr GetModuleHandle(string lpModuleName);
         [DllImport("gdi32.dll")]
         private static extern IntPtr GetStockObject(int fnObject);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TRACKMOUSEEVENT
+        {
+            public uint cbSize, dwFlags;
+            public IntPtr hwndTrack;
+            public uint dwHoverTime;
+        }
+        [DllImport("user32.dll")]
+        private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT tracking);
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]

@@ -31,7 +31,7 @@ namespace PX86.N64Emulator
 
             // Calibrate over ~20 ms; an invariant TSC holds this rate from then on.
             long s0 = Stopwatch.GetTimestamp(), t0 = readTsc();
-            Thread.Sleep(20);
+            while (Stopwatch.GetTimestamp() - s0 < Stopwatch.Frequency / 50) Thread.SpinWait(16);
             long s1 = Stopwatch.GetTimestamp(), t1 = readTsc();
             long ticks = t1 - t0, elapsed = s1 - s0;
             Frequency = ticks > 0 && elapsed > 0

@@ -64,7 +64,7 @@ void main() {
 
         // One invocation owns one destination pixel. Storage words contain the
         // native 15-bit RGB and mask bit; extra bits are never guest-visible.
-        internal const string Raster = """
+        private const string RasterSource = """
 #version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(std430, binding=0) buffer Vram { uint vram[]; };
@@ -79,7 +79,7 @@ struct Draw {
     uint displayFlags, count, start, unused;
 };
 layout(push_constant) uniform Command { Draw command; int scaleN; int scaleD; };
-layout(std430, binding=4) readonly buffer DrawList { Draw commands[]; };
+layout(std430, binding=4) readonly buffer DrawList { uvec2 bounds[1024]; Draw commands[]; };
 layout(std430, binding=5) buffer ScaledVram { uint scaledVram[]; };
 layout(std430, binding=6) buffer ScaledTransfer { uint scaledTransfer[]; };
 layout(rgba8, binding=7) uniform readonly image2D previousScanout;
@@ -155,16 +155,14 @@ bool fieldProtected(int y, int row, int rows) {
     }
     return uint(y & 1) == parity;
 }
-void drawPixel(ivec2 q, ivec3 c, ivec2 t, int row, int rows) {
-    if (fieldProtected(q.y, row, rows)) return;
-    uint a=highPass ? highPixel : address(q);
-    uint old=highPass ? scaledVram[a] : vram[a];
-    if((p.mode&4096u)!=0u && (old&32768u)!=0u) return;
+bool shade(ivec2 q, ivec3 c, ivec2 t, int row, int rows, inout uint value) {
+    if (fieldProtected(q.y, row, rows)) return false;
+    if((p.mode&4096u)!=0u && (value&32768u)!=0u) return false;
     uint tex=0u;
     bool textured=(p.flags&1u)!=0u;
     if(textured) {
         tex=texel(t);
-        if(tex==0u) return;
+        if(tex==0u) return false;
         if((p.flags&2u)!=0u) c=unpack15(tex)*8;
         else c=min(ivec3(255),(unpack15(tex)*c)>>4);
     }
@@ -172,7 +170,7 @@ void drawPixel(ivec2 q, ivec3 c, ivec2 t, int row, int rows) {
         c+=ivec3(dither[(q.y&3)*4+(q.x&3)]);
     c=clamp(c,ivec3(0),ivec3(255))>>3;
     if((p.flags&4u)!=0u && (!textured || (tex&32768u)!=0u)) {
-        ivec3 b=unpack15(old);
+        ivec3 b=unpack15(value);
         switch((p.page>>5)&3u) {
             case 0u: c=(b>>1)+(c>>1); break;
             case 1u: c=min(ivec3(31),b+c); break;
@@ -180,8 +178,14 @@ void drawPixel(ivec2 q, ivec3 c, ivec2 t, int row, int rows) {
             case 3u: c=min(ivec3(31),b+(c>>2)); break;
         }
     }
-    uint result=pack15(c)|(tex&32768u)|((p.mode&2048u)<<4);
-    if(highPass) scaledVram[a]=result; else vram[a]=result;
+    value=pack15(c)|(tex&32768u)|((p.mode&2048u)<<4);
+    return true;
+}
+void drawPixel(ivec2 q, ivec3 c, ivec2 t, int row, int rows) {
+    uint a=highPass ? highPixel : address(q);
+    uint value=highPass ? scaledVram[a] : vram[a];
+    if(!shade(q,c,t,row,rows,value)) return;
+    if(highPass) scaledVram[a]=value; else vram[a]=value;
 }
 void writeTransfer(ivec2 q,uint c) {
     uint a=address(q);
@@ -237,31 +241,43 @@ ivec2 polygonUV(ivec2 a, ivec2 b, ivec2 c, ivec2 q, int area) {
     uvec2 fixedUV=uvec2(t*4096+2048)+uvec2(dx)*uint(offset.x)+uvec2(dy)*uint(offset.y);
     return ivec2((fixedUV>>12)&255u);
 }
+// What a triangle needs once it covers the pixel.
+void loadAttributes();
+bool cover(ivec2 q, out ivec3 color, out ivec2 t) {
+    if(p.kind==1u) {
+        loadAttributes();
+        ivec2 delta=q-ivec2(p.x0,p.y0);
+        if((p.flags&32u)!=0u) delta.x=-delta.x;
+        if((p.flags&64u)!=0u) delta.y=-delta.y;
+        color=rgb(p.c0);
+        t=uv(p.uv0)+delta;
+        return true;
+    }
+    // Triangle, affine Gouraud and texture interpolation
+    ivec2 a=ivec2(p.x0,p.y0), b=ivec2(p.x1,p.y1), c=ivec2(p.x2,p.y2);
+    int area=edge(a,b,c);
+    if(area==0) return false;
+    int s=area>0?1:-1;
+    int ea=edge(b,c,q), eb=edge(c,a,q), ec=edge(a,b,q);
+    if(!inside(ea,b,c,s)||!inside(eb,c,a,s)||!inside(ec,a,b,s)) return false;
+    loadAttributes();
+    // The PS1 attributes are affine integers. Avoid floating-point
+    // normalization turning exact integer texel coordinates into N-1.
+    color=(rgb(p.c0)*ea+rgb(p.c1)*eb+rgb(p.c2)*ec)/area;
+    t=ivec2(0);
+    if ((p.flags&1u)!=0u) t=polygonUV(a,b,c,q,area);
+    return true;
+}
 void raster(ivec2 local) {
     if(local.x>=p.width || local.y>=p.height) return;
     ivec2 q=local+ivec2(p.left,p.top);
     uint i=uint(local.y*p.width+local.x);
     switch(p.kind) {
-        case 0u: { // Triangle, affine Gouraud and texture interpolation
-            ivec2 a=ivec2(p.x0,p.y0), b=ivec2(p.x1,p.y1), c=ivec2(p.x2,p.y2);
-            int area=edge(a,b,c);
-            if(area==0) return;
-            int s=area>0?1:-1;
-            int ea=edge(b,c,q), eb=edge(c,a,q), ec=edge(a,b,q);
-            if(!inside(ea,b,c,s)||!inside(eb,c,a,s)||!inside(ec,a,b,s)) return;
-            // The PS1 attributes are affine integers. Avoid floating-point
-            // normalization turning exact integer texel coordinates into N-1.
-            ivec3 color=(rgb(p.c0)*ea+rgb(p.c1)*eb+rgb(p.c2)*ec)/area;
-            ivec2 t=ivec2(0);
-            if ((p.flags&1u)!=0u) t=polygonUV(a,b,c,q,area);
-            drawPixel(q,color,t,local.y,p.height);
-            break;
-        }
-        case 1u: { // Rectangle/sprite
-            ivec2 delta=q-ivec2(p.x0,p.y0);
-            if((p.flags&32u)!=0u) delta.x=-delta.x;
-            if((p.flags&64u)!=0u) delta.y=-delta.y;
-            drawPixel(q,rgb(p.c0),uv(p.uv0)+delta,local.y,p.height);
+        case 0u:
+        case 1u: {
+            ivec3 color;
+            ivec2 t;
+            if(cover(q,color,t)) drawPixel(q,color,t,local.y,p.height);
             break;
         }
         case 2u: { // Line: one invocation per major-axis step
@@ -311,59 +327,69 @@ float highEdge(ivec2 a,ivec2 b,ivec2 g) {
 bool insideHigh(float e,ivec2 a,ivec2 b,int signValue) {
     return e*float(signValue)>0.0 || (e==0.0 && (signValue>0?topLeft(a,b):topLeft(b,a)));
 }
+bool coverHigh(ivec2 g, out ivec3 color, out ivec2 t) {
+    if(p.kind==1u) {
+        loadAttributes();
+        ivec2 delta=nativeCell(g)-ivec2(p.x0,p.y0);
+        textureSub=subPixel;
+        if((p.flags&32u)!=0u) { delta.x=-delta.x; textureSub.x=1.0-textureSub.x; }
+        if((p.flags&64u)!=0u) { delta.y=-delta.y; textureSub.y=1.0-textureSub.y; }
+        color=rgb(p.c0);
+        t=uv(p.uv0)+delta;
+        return true;
+    }
+    ivec2 a=ivec2(p.x0,p.y0), b=ivec2(p.x1,p.y1), c=ivec2(p.x2,p.y2);
+    int area=edge(a,b,c);
+    if(area==0) return false;
+    int signValue=area>0?1:-1;
+    float ea=highEdge(b,c,g), eb=highEdge(c,a,g), ec=highEdge(a,b,g);
+    if(!insideHigh(ea,b,c,signValue)||!insideHigh(eb,c,a,signValue)||!insideHigh(ec,a,b,signValue)) return false;
+    loadAttributes();
+    textureSub=subPixel;
+    vec3 w=vec3(ea,eb,ec)/(float(area)*float(scaleN));
+    // Difference form preserves constant attributes exactly, even at
+    // fractional sample positions (no 247.999 -> 247 color loss).
+    color=ivec3(vec3(rgb(p.c0))+vec3(rgb(p.c1)-rgb(p.c0))*w.y+vec3(rgb(p.c2)-rgb(p.c0))*w.z);
+    t=ivec2(0);
+    if ((p.flags&1u)!=0u) {
+        // Evaluate the enhanced sample inside the actual triangle.
+        // The native fixed-point anchor/slope stepping can extrapolate
+        // outside its UV range at fractional edge samples. In particular
+        // a negative coordinate wraps to texel 255 in the texture page.
+        ivec2 t0=uv(p.uv0), t1=uv(p.uv1), t2=uv(p.uv2);
+        precise vec2 sourceUV=vec2(t0)+vec2(t1-t0)*w.y+vec2(t2-t0)*w.z;
+        sourceUV=clamp(sourceUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
+        if (((p.page>>7)&3u)>=2u) {
+            // Keep the continuous enhanced lattice for render-to-texture.
+            textureSub=fract(sourceUV);
+            t=ivec2(floor(sourceUV));
+        } else {
+            // Indexed textures contain native texels, not enhanced
+            // color samples. The native bias is half a texel at a pixel's
+            // corner, so each enhanced sample is taken from its centre,
+            // half a pixel back: the samples of one native pixel surround
+            // the native coordinate, and a polygon's last ones stay inside
+            // its texture instead of reading the texel past its edge.
+            float back=(float(scaleD)/float(2*scaleN)-0.5)/float(area);
+            vec2 shift=vec2((a.x-c.x)-(a.y-c.y),(b.x-a.x)-(b.y-a.y))*back;
+            precise vec2 centreUV=vec2(t0)+vec2(t1-t0)*(w.y+shift.x)+vec2(t2-t0)*(w.z+shift.y);
+            centreUV=clamp(centreUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
+            t=ivec2(floor(centreUV+0.5));
+        }
+    }
+    return true;
+}
 void rasterHigh(ivec2 local) {
     if(p.kind==0u || p.kind==1u) {
         ivec2 first=gridStart(ivec2(p.left,p.top));
         ivec2 extent=gridStart(ivec2(p.left+p.width,p.top+p.height))-first;
         if(any(greaterThanEqual(local,extent))) return;
         ivec2 g=first+local, q=nativeCell(g);
-        subPixel=cellFraction(g); textureSub=subPixel;
+        subPixel=cellFraction(g);
         highPixel=gridAddress(g);
-        if(p.kind==0u) {
-            ivec2 a=ivec2(p.x0,p.y0), b=ivec2(p.x1,p.y1), c=ivec2(p.x2,p.y2);
-            int area=edge(a,b,c);
-            if(area==0) return;
-            int signValue=area>0?1:-1;
-            float ea=highEdge(b,c,g), eb=highEdge(c,a,g), ec=highEdge(a,b,g);
-            if(!insideHigh(ea,b,c,signValue)||!insideHigh(eb,c,a,signValue)||!insideHigh(ec,a,b,signValue)) return;
-            vec3 w=vec3(ea,eb,ec)/(float(area)*float(scaleN));
-            // Difference form preserves constant attributes exactly, even at
-            // fractional sample positions (no 247.999 -> 247 color loss).
-            ivec3 color=ivec3(vec3(rgb(p.c0))+vec3(rgb(p.c1)-rgb(p.c0))*w.y+vec3(rgb(p.c2)-rgb(p.c0))*w.z);
-            ivec2 t=ivec2(0);
-            if ((p.flags&1u)!=0u) {
-                // Evaluate the enhanced sample inside the actual triangle.
-                // The native fixed-point anchor/slope stepping can extrapolate
-                // outside its UV range at fractional edge samples. In particular
-                // a negative coordinate wraps to texel 255 in the texture page.
-                ivec2 t0=uv(p.uv0), t1=uv(p.uv1), t2=uv(p.uv2);
-                precise vec2 sourceUV=vec2(t0)+vec2(t1-t0)*w.y+vec2(t2-t0)*w.z;
-                sourceUV=clamp(sourceUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
-                if (((p.page>>7)&3u)>=2u) {
-                    // Keep the continuous enhanced lattice for render-to-texture.
-                    textureSub=fract(sourceUV);
-                    t=ivec2(floor(sourceUV));
-                } else {
-                    // Indexed textures contain native texels, not enhanced
-                    // color samples. The native bias is half a texel at a pixel's
-                    // corner, so each enhanced sample is taken from its centre,
-                    // half a pixel back: the samples of one native pixel surround
-                    // the native coordinate, and a polygon's last ones stay inside
-                    // its texture instead of reading the texel past its edge.
-                    float back=(float(scaleD)/float(2*scaleN)-0.5)/float(area);
-                    vec2 shift=vec2((a.x-c.x)-(a.y-c.y),(b.x-a.x)-(b.y-a.y))*back;
-                    precise vec2 centreUV=vec2(t0)+vec2(t1-t0)*(w.y+shift.x)+vec2(t2-t0)*(w.z+shift.y);
-                    centreUV=clamp(centreUV,vec2(min(t0,min(t1,t2))),vec2(max(t0,max(t1,t2))));
-                    t=ivec2(floor(centreUV+0.5));
-                }
-            }
-            drawPixel(q,color,t,q.y-p.top,p.height);
-        } else {
-            ivec2 delta=q-ivec2(p.x0,p.y0);
-            if((p.flags&32u)!=0u) { delta.x=-delta.x; textureSub.x=1.0-textureSub.x; }
-            if((p.flags&64u)!=0u) { delta.y=-delta.y; textureSub.y=1.0-textureSub.y; }
-            drawPixel(q,rgb(p.c0),uv(p.uv0)+delta,q.y-p.top,p.height);
-        }
+        ivec3 color;
+        ivec2 t;
+        if(coverHigh(g,color,t)) drawPixel(q,color,t,q.y-p.top,p.height);
         return;
     }
     if(p.kind==8u) {
@@ -424,77 +450,134 @@ void rasterHigh(ivec2 local) {
         }
     }
 }
+""";
+
+        // Apart, because some drivers lose the device when these barriers share a shader with other work.
+        internal const string Raster = RasterSource + "\n" + """
+void loadAttributes() { }
 void main() {
     p=command;
     highPass=(p.kind&0x80000000u)!=0u;
     p.kind&=0x7fffffffu;
     ivec2 local=ivec2(gl_GlobalInvocationID.xy);
-    if (p.kind == 13u) {
-        // Compare only the actual presented extent, not offscreen VRAM. Each
-        // 8x8 workgroup checks a 32x32 tile and contributes at most one global atomic.
-        if (gl_LocalInvocationIndex == 0u) changedTile=0u;
-        barrier();
-        ivec2 origin=ivec2(gl_WorkGroupID.xy)*32+ivec2(gl_LocalInvocationID.xy);
-        bool changed=false;
-        for (int y=0; y<32 && !changed; y+=8) {
-            for (int x=0; x<32; x+=8) {
-                ivec2 pos=origin+ivec2(x,y);
-                if (pos.x<p.width && pos.y<p.height &&
-                    any(notEqual(imageLoad(scanout,pos),imageLoad(previousScanout,pos)))) {
-                    changed=true;
-                    break;
-                }
-            }
-        }
-        if (changed) atomicOr(changedTile,1u);
-        barrier();
-        if (gl_LocalInvocationIndex == 0u && changedTile!=0u) atomicOr(frameDifference,1u);
-        return;
-    }
-    if (p.kind != 9u) {
-        if(highPass) rasterHigh(local); else raster(local);
-        return;
-    }
+    if(highPass) rasterHigh(local); else raster(local);
+}
+""";
 
-    // One mask word per 32 commands. All tile pixels visit the same ordered
-    // list, without a CPU-generated tile list or a per-primitive dispatch.
+        internal const string RasterBatch = RasterSource + "\n" + """
+// Bit 31 of the lower right corner: the draw needs the pixel below it.
+shared uint tileOrdered[64];
+uint current;
+void loadAttributes() {
+    p.c0=commands[current].c0; p.c1=commands[current].c1; p.c2=commands[current].c2;
+    p.uv0=commands[current].uv0; p.uv1=commands[current].uv1; p.uv2=commands[current].uv2;
+    p.clut=commands[current].clut; p.page=commands[current].page; p.window=commands[current].window;
+}
+bool surface(uint index,ivec2 g,ivec2 q,inout uint value) {
+    uvec2 b=bounds[index];
+    ivec2 first=ivec2(b.x&65535u,b.x>>16), last=ivec2(b.y&65535u,(b.y>>16)&32767u);
+    if(any(lessThan(q,first)) || any(greaterThanEqual(q,last))) return false;
+    current=index;
+    p.kind=commands[index].kind; p.flags=commands[index].flags&~16u; p.mode=commands[index].mode;
+    p.left=first.x; p.top=first.y; p.width=last.x-first.x; p.height=last.y-first.y;
+    p.x0=commands[index].x0; p.y0=commands[index].y0;
+    if(p.kind==0u) {
+        p.x1=commands[index].x1; p.y1=commands[index].y1;
+        p.x2=commands[index].x2; p.y2=commands[index].y2;
+    }
+    if((p.mode&0x480400u)==0x480000u) {
+        p.count=commands[index].count; p.displayFlags=commands[index].displayFlags;
+        p.start=commands[index].start; p.unused=commands[index].unused;
+    }
+    ivec3 color;
+    ivec2 t;
+    if(!(highPass ? coverHigh(g,color,t) : cover(q,color,t))) return false;
+    return shade(q,color,t,q.y-p.top,p.height,value);
+}
+void main() {
+    p=command;
+    highPass=(p.kind&0x80000000u)!=0u;
+    ivec2 local=ivec2(gl_GlobalInvocationID.xy);
     ivec2 origin=ivec2(p.left,p.top);
     ivec2 extent=ivec2(p.width,p.height);
     if(highPass) { extent=gridStart(origin+extent)-gridStart(origin); origin=gridStart(origin); }
     ivec2 tile=ivec2(gl_WorkGroupID.xy)*8+origin;
+    ivec2 tileFirst=tile, tileLast=tile+7;
+    if(highPass) { tileFirst=nativeCell(tileFirst); tileLast=nativeCell(tileLast); }
     uint lane=gl_LocalInvocationIndex;
-    uint count=p.count;
-    // Four lanes cooperate on each 32-command mask. Each reads eight
-    // contiguous commands instead of one lane serially reading all 32.
-    // Keep the lane masks separate: no atomics or CPU tile preparation.
-    uint mask=0u;
+    uint list=p.start, count=p.count;
+    // Each lane reads eight contiguous draws of the list for its tile.
+    uint mask=0u, ordered=0u;
     uint firstCommand=lane*8u;
     for (uint bit=0u; bit<8u && firstCommand+bit<count; ++bit) {
-        Draw d=commands[firstCommand+bit];
-        ivec2 first=ivec2(d.left,d.top), last=first+ivec2(d.width,d.height);
-        if(highPass) { first=gridStart(first); last=gridStart(last); }
-        if (first.x<tile.x+8 && first.y<tile.y+8 && last.x>tile.x && last.y>tile.y)
+        uvec2 b=bounds[list+firstCommand+bit];
+        if (int(b.x&65535u)<=tileLast.x && int(b.x>>16)<=tileLast.y &&
+            int(b.y&65535u)>tileFirst.x && int((b.y>>16)&32767u)>tileFirst.y) {
             mask |= 1u<<bit;
-    }
-    tileMask[lane]=mask;
-    barrier();
-    if (any(greaterThanEqual(local,extent))) return;
-    ivec2 pixel=local+origin;
-    for (uint word=0u; word<(count+31u)/32u; ++word) {
-        uint slot=word*4u;
-        uint mask=tileMask[slot] | (tileMask[slot+1u]<<8u) |
-                  (tileMask[slot+2u]<<16u) | (tileMask[slot+3u]<<24u);
-        while (mask != 0u) {
-            uint bit=uint(findLSB(mask));
-            mask &= mask-1u;
-            p=commands[word*32u+bit];
-            ivec2 first=ivec2(p.left,p.top);
-            if(highPass) first=gridStart(first);
-            ivec2 offset=pixel-first;
-            if (offset.x>=0 && offset.y>=0)
-                { if(highPass) rasterHigh(offset); else raster(offset); }
+            ordered |= (b.y>>31)<<bit;
         }
     }
+    tileMask[lane]=mask;
+    tileOrdered[lane]=ordered;
+    barrier();
+    if (any(greaterThanEqual(local,extent))) return;
+    ivec2 g=local+origin, q=g;
+    if(highPass) {
+        q=nativeCell(g);
+        subPixel=cellFraction(g); textureSub=subPixel;
+        highPixel=gridAddress(g);
+    }
+    uint a=highPass ? highPixel : address(q);
+    uint value=0u;
+    // The last solid draw hides all before it. Only what needs the pixel below follows on top.
+    int solid=-1;
+    int slots=int((count+7u)/8u);
+    for (int slot=slots-1; slot>=0 && solid<0; --slot) {
+        uint bits=tileMask[slot]&~tileOrdered[slot];
+        while (bits!=0u) {
+            int bit=findMSB(bits);
+            bits^=1u<<uint(bit);
+            if(surface(list+uint(slot*8+bit),g,q,value)) { solid=slot*8+bit; break; }
+        }
+    }
+    bool written=solid>=0;
+    if(!written) value=highPass ? scaledVram[a] : vram[a];
+    for (int slot=max(solid,0)/8; slot<slots; ++slot) {
+        uint bits=tileOrdered[slot];
+        while (bits!=0u) {
+            int bit=findLSB(bits);
+            bits&=bits-1u;
+            if(slot*8+bit>solid && surface(list+uint(slot*8+bit),g,q,value)) written=true;
+        }
+    }
+    if(!written) return;
+    if(highPass) scaledVram[a]=value; else vram[a]=value;
+}
+""";
+
+        internal const string Compare = RasterSource + "\n" + """
+void loadAttributes() { }
+void main() {
+    p=command;
+    // Compare only the actual presented extent, not offscreen VRAM. Each
+    // 8x8 workgroup checks a 32x32 tile and contributes at most one global atomic.
+    if (gl_LocalInvocationIndex == 0u) changedTile=0u;
+    barrier();
+    ivec2 origin=ivec2(gl_WorkGroupID.xy)*32+ivec2(gl_LocalInvocationID.xy);
+    bool changed=false;
+    for (int y=0; y<32 && !changed; y+=8) {
+        for (int x=0; x<32; x+=8) {
+            ivec2 pos=origin+ivec2(x,y);
+            if (pos.x<p.width && pos.y<p.height &&
+                any(notEqual(imageLoad(scanout,pos),imageLoad(previousScanout,pos)))) {
+                changed=true;
+                break;
+            }
+        }
+    }
+    if (changed) atomicOr(changedTile,1u);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && changedTile!=0u) atomicOr(frameDifference,1u);
 }
 """;
     }

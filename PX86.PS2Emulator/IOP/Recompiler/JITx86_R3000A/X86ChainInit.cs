@@ -164,6 +164,22 @@ namespace PX86.PS2Emulator.IOP.Recompiler
             _iopHwRegsPtr = (uint*)_iopHwRegsHandle.AddrOfPinnedObject();
         }
 
+        // The block the next slice starts at: out of the caches since the last one.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void PrefetchNextBlock()
+        {
+            IopChainContext* c = _iopChain;
+            uint index = (uint)*c->GlobalIndexPtr;
+            if (index >= (uint)c->ICacheCount)
+                return;
+            JitICacheEntry* e = (JitICacheEntry*)c->ICachePtr + index;
+            System.Runtime.Intrinsics.X86.Sse.Prefetch0(c->GPrPtr);
+            System.Runtime.Intrinsics.X86.Sse.Prefetch0((byte*)c->GPrPtr + 64);
+            byte* code = (byte*)e->x86DelegatePtr;
+            System.Runtime.Intrinsics.X86.Sse.Prefetch0(code);
+            System.Runtime.Intrinsics.X86.Sse.Prefetch0(code + 64);
+        }
+
         internal static void InitializeX86Chain(IOP cpu)
         {
             if (_iopChainCode != IntPtr.Zero) _retiredIopChainCode.Add(_iopChainCode);

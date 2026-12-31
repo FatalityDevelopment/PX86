@@ -121,7 +121,7 @@ namespace PX86.PS1Emulator.HLE.NoBios
             code.Build();
 
             resident.CopyTo(rom, ResidentAt);
-            Font.Draw(rom.AsSpan((int)FontBase));
+            Font.Load(rom.AsSpan((int)FontBase));
             bootConfig = (int)(code.Address("BootConfig") - RomBase);
             return rom;
         }

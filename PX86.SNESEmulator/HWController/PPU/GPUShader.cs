@@ -237,8 +237,9 @@ int bgMapEntry(int layer,int x,int y,int line) {
     int tileHeight=large?16:8;
     int width=(settings&1)!=0?64:32;
     int height=(settings&2)!=0?64:32;
-    int tx=(x&(width*tileWidth-1))/tileWidth;
-    int ty=(y&(height*tileHeight-1))/tileHeight;
+    // Some drivers cannot build this shader with divisions here.
+    int tx=(x&(width*tileWidth-1))>>(tileWidth==16?4:3);
+    int ty=(y&(height*tileHeight-1))>>(tileHeight==16?4:3);
     int block=(tx>>5)+(ty>>5)*((settings&1)!=0?2:1);
     int address=(((settings&0xFC)<<9)+block*2048+((ty&31)*32+(tx&31))*2)&65535;
     return int(vr(address)|(vr(address+1)<<8u));
@@ -284,7 +285,8 @@ void background(int mode,int layer,int x,int physicalX,int y,int enabled,bool su
     // not necessarily at screen X=8 when fine horizontal scrolling is active.
     int offsetUnit=highResolution?16:8;
     int baseScroll=highResolution?hscroll*2:hscroll;
-    if((mode==2||mode==4||mode==6) && (xx/offsetUnit)!=(baseScroll/offsetUnit)) {
+    int offsetShift=highResolution?4:3;
+    if((mode==2||mode==4||mode==6) && (xx>>offsetShift)!=(baseScroll>>offsetShift)) {
         int valid=layer==0?0x2000:0x4000;
         int offsetX=((sampleX-offsetUnit)&~(offsetUnit-1))+
             ((scroll(2,0,y)*(highResolution?2:1))&~(offsetUnit-1))+(xx&(offsetUnit-1));
@@ -304,15 +306,15 @@ void background(int mode,int layer,int x,int physicalX,int y,int enabled,bool su
 
     xx&=mapWidth*tileWidth-1;
     yy&=mapHeight*tileHeight-1;
-    int tx=xx/tileWidth;
-    int ty=yy/tileHeight;
+    int tx=xx>>(tileWidth==16?4:3);
+    int ty=yy>>(tileHeight==16?4:3);
     int block=(tx>>5)+(ty>>5)*((settings&1)!=0?2:1);
     int addr=(mapBase+block*2048+((ty&31)*32+(tx&31))*2)&65535;
     int entry=int(vr(addr)|(vr(addr+1)<<8u));
     int importance=bgPriority(mode,layer,(entry&0x2000)!=0,y);
     if(importance<priority) return;
-    int px=xx%tileWidth;
-    int py=yy%tileHeight;
+    int px=xx&(tileWidth-1);
+    int py=yy&(tileHeight-1);
     if((entry&0x4000)!=0) px=tileWidth-1-px;
     if((entry&0x8000)!=0) py=tileHeight-1-py;
 

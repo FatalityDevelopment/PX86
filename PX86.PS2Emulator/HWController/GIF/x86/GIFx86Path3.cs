@@ -10,7 +10,7 @@ namespace PX86.PS2Emulator.HWController
 {
     // ============================================================================
     //  PATH3's DMA side of the GIF, emitted: a DMA payload into the PATH3 ring (copy,
-    //  publication sequence, flags, occupancy, the FQC latch, the STAT commit), one
+    //  occupancy, the FQC latch, the STAT commit), one
     //  qword (a DMA tag's TTE data), the inline drain the DMAC runs after a transfer
     //  (DrainInline: the drain, then the VIF1 / DMA2 wake-ups it owes), FinishPath3Dma
     //  and CanAcceptPath3Dma. The emitted DMAC's channel 2 calls these through Path3Cells.
@@ -27,32 +27,34 @@ namespace PX86.PS2Emulator.HWController
     //              [9] Path2RawEnqueue(RCX words, EDX qwords, R8D DIRECTHL)
     //              [10] Path1RawEnqueue(RCX words, EDX qwords)
     //              [11] EnqueuePath3Qword(RCX lo, RDX hi)   (the FIFO register's; and drain)
+    //              [12] SettlePath3Lent()   (a transfer given up before its drain)
     // ============================================================================
     internal static unsafe partial class GIFx86
     {
         internal static readonly long* Path3Cells = (long*)NativeMemory.AllocZeroed(16, 8);
         private static bool _path3Built;
 
+        // { int slot; int qwords; ulong source } each: ring slots taken but not filled. Only from
+        // an Enqueue to the drain its DMA handler ends with, where what is left goes to the ring.
+        private const int Path3LentMax = 128, Path3LendOver = 32;
+        private static readonly long* Path3Lent = (long*)NativeMemory.AlignedAlloc(Path3LentMax * 16, 64);
+        private static readonly int GP3LentCount = GG(nameof(GifRuntimeState.Path3LentCount));
+        private static readonly int GP3LentFirst = GG(nameof(GifRuntimeState.Path3LentFirst));
+
         private static int GG(string f) => (int)Marshal.OffsetOf<GifRuntimeState>(f);
-        private static readonly int GEnqueueSeq = GG(nameof(GifRuntimeState.EnqueueSeq));
         private static readonly int GP3Head = GG(nameof(GifRuntimeState.Path3Head));
         private static readonly int GP3Tail = GG(nameof(GifRuntimeState.Path3Tail));
         private static readonly int GP3Mask = GG(nameof(GifRuntimeState.Path3Mask));
         private static readonly int GP3Capacity = GG(nameof(GifRuntimeState.Path3Capacity));
         private static readonly int GP3Payload = GG(nameof(GifRuntimeState.Path3Payload));
-        private static readonly int GP3Sequence = GG(nameof(GifRuntimeState.Path3Sequence));
-        private static readonly int GP3Flags = GG(nameof(GifRuntimeState.Path3Flags));
         private static readonly int GP2Tail = GG(nameof(GifRuntimeState.Path2Tail));
         private static readonly int GP1Tail = GG(nameof(GifRuntimeState.Path1Tail));
         private static readonly int GP1Mask = GG(nameof(GifRuntimeState.Path1Mask));
         private static readonly int GP1Capacity = GG(nameof(GifRuntimeState.Path1Capacity));
         private static readonly int GP1Payload = GG(nameof(GifRuntimeState.Path1Payload));
-        private static readonly int GP1Sequence = GG(nameof(GifRuntimeState.Path1Sequence));
-        private static readonly int GP1Flags = GG(nameof(GifRuntimeState.Path1Flags));
         private static readonly int GP2Mask = GG(nameof(GifRuntimeState.Path2Mask));
         private static readonly int GP2Capacity = GG(nameof(GifRuntimeState.Path2Capacity));
         private static readonly int GP2Payload = GG(nameof(GifRuntimeState.Path2Payload));
-        private static readonly int GP2Sequence = GG(nameof(GifRuntimeState.Path2Sequence));
         private static readonly int GP2Flags = GG(nameof(GifRuntimeState.Path2Flags));
 
         internal static void BuildPath3()
@@ -64,6 +66,7 @@ namespace PX86.PS2Emulator.HWController
             var x = new X64Emitter();
             var drainInline = new Sub();
             var commit = new Sub();
+            var settle = new Sub();
 
             // ================= Enqueue(RCX source, EDX qwords, R8D drain) =================
             int eEnqueue = x.Position;
@@ -99,9 +102,33 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg32Reg32(R13, RAX);
                 Here(x, fits);
                 x.Cmp32Imm(R13, 0); ret.Add(x.JleRel32Placeholder());
-                // The block of publication numbers.
-                x.MovReg32Reg32(RBX, R13);
-                x.U8(0xF0); x.U8(0x49); x.U8(0x0F); x.U8(0xC1); x.U8(0x5F); x.U8((byte)GEnqueueSeq);   // lock xadd [r15+d8], rbx
+                // A large piece that does not reach the ring's end is lent, not copied.
+                var fill = new List<int>();
+                x.Cmp32Imm(R13, Path3LendOver); fill.Add(x.JleRel32Placeholder());
+                x.CmpMem32Imm8(R15, P1.InlineDrainInProgress, 0); fill.Add(x.JnzRel32Placeholder());
+                x.MovReg64Imm64(RAX, (long)DmacNative.GatherBuffer);
+                x.Cmp64RegReg(R12, RAX); fill.Add(x.JeRel32Placeholder());
+                x.Mov32(RAX, R15, GP3Tail);
+                x.Cmp32(RAX, R15, GP3Head); fill.Add(x.JlRel32Placeholder());
+                x.MovReg32Reg32(RCX, RAX);
+                x.Add32RegReg(RCX, R13);
+                x.Cmp32(RCX, R15, GP3Capacity); fill.Add(x.JgeRel32Placeholder());
+                x.Mov32(RDX, R15, GP3LentFirst);
+                x.Add32(RDX, R15, GP3LentCount);
+                x.Cmp32Imm(RDX, Path3LentMax); fill.Add(x.JgeRel32Placeholder());
+                x.Shl64Imm(RDX, 4);
+                x.MovReg64Imm64(R8, (long)Path3Lent);
+                x.Add64RegReg(R8, RDX);
+                x.MovMem32(R8, 0, RAX);
+                x.MovMem32(R8, 4, R13);
+                x.MovMem64(R8, 8, R12);
+                x.AddMem32Imm32(R15, GP3LentCount, 1);
+                x.MovMem32(R15, GP3Tail, RCX);
+                x.Mov32(RAX, R15, P1.Path3Count);
+                x.Add32RegReg(RAX, R13);
+                x.MovMem32(R15, P1.Path3Count, RAX);
+                int lent = x.JmpRel32Placeholder();
+                Here(x, fill);
                 // RSI = first part (to the ring's end), the rest from slot 0.
                 x.Mov32(RSI, R15, GP3Capacity);
                 x.Sub32(RSI, R15, GP3Tail);
@@ -125,49 +152,6 @@ namespace PX86.PS2Emulator.HWController
                     x.MovMem64(X64Reg.RSP, 32, RAX);
                     x.MovReg64Imm64(RAX, X86.NativeHelpers.CopyRoutine);
                     x.CallReg(RAX);
-                    // The sequence and flag of each slot.
-                    x.Mov32(RCX, X64Reg.RSP, 40);
-                    x.Mov64(RDX, R15, GP3Sequence);
-                    x.Mov64(R8, R15, GP3Flags);
-                    x.MovReg32Reg32(R9, RSI);
-                    x.Cmp32Imm(R9, 8);
-                    int few = x.JlRel32Placeholder();
-                    // Four slots at a time.
-                    x.MovqXmmFromReg64(0, RBX);
-                    x.Lea64(RAX, RBX, 1);
-                    x.MovqXmmFromReg64(1, RAX);
-                    x.Punpcklqdq(0, 1);
-                    x.MovReg32Imm32(RAX, 2);
-                    x.MovqXmmFromReg64(1, RAX);
-                    x.Punpcklqdq(1, 1);
-                    x.MovReg32Reg32(RAX, RCX);
-                    x.Shl64Imm(RAX, 3);
-                    x.Add64RegReg(RDX, RAX);
-                    x.Add64RegReg(R8, RCX);
-                    x.Xor32RegReg(RCX, RCX);
-                    int four = x.Position;
-                    x.MovdquStore(RDX, 0, 0);
-                    x.U8(0x66); x.U8(0x0F); x.U8(0xD4); x.U8(0xC1);    // paddq xmm0, xmm1
-                    x.MovdquStore(RDX, 16, 0);
-                    x.U8(0x66); x.U8(0x0F); x.U8(0xD4); x.U8(0xC1);    // paddq xmm0, xmm1
-                    x.MovMem32Imm32(R8, 0, 0);
-                    x.Add64Imm(RDX, 32);
-                    x.Add64Imm(R8, 4);
-                    x.Add64Imm(RBX, 4);
-                    x.Sub32Imm(R9, 4);
-                    x.Cmp32Imm(R9, 4);
-                    x.PatchRel32(x.JgeRel32Placeholder(), four);
-                    x.Test32RegReg(R9, R9);
-                    int filled = x.JzRel32Placeholder();
-                    Here(x, few);
-                    int fill = x.Position;
-                    x.MovMem64BaseIndexScale8Disp32(RDX, RCX, 0, RBX);
-                    x.MovMem8Imm8BaseIndex(R8, RCX, 0);
-                    x.Add64Imm(RBX, 1);
-                    x.Add32Imm(RCX, 1);
-                    x.Sub32Imm(R9, 1);
-                    x.PatchRel32(x.JnzRel32Placeholder(), fill);
-                    Here(x, filled);
                     // The rest, from slot 0.
                     x.MovReg32Reg32(RAX, RSI);
                     x.Shl64Imm(RAX, 4);
@@ -185,6 +169,7 @@ namespace PX86.PS2Emulator.HWController
                     x.Test32RegReg(R13, R13);
                     x.PatchRel32(x.JnzRel32Placeholder(), part);
                 }
+                Here(x, lent);
                 // FinishPath3BulkEnqueueNoDrain: the queued flag, the FQC latch, the commit.
                 x.MovMem32Imm32(R15, P1.Path3Queued, 1);
                 x.Mov32(RAX, R15, P1.Path3Count);
@@ -221,20 +206,13 @@ namespace PX86.PS2Emulator.HWController
                 x.Test32Imm(RAX, 8); ret.Add(x.JnzRel32Placeholder());
                 x.Mov32(RAX, R15, P1.Path3Count);
                 x.Cmp32(RAX, R15, GP3Capacity); ret.Add(x.JgeRel32Placeholder());
-                // payload[tail] = lo, hi; sequence[tail] = EnqueueSeq++; flags[tail] = 0.
+                // payload[tail] = lo, hi.
                 x.Mov32(R8, R15, GP3Tail);
                 x.MovReg64Reg64(R9, R8);
                 x.Shl64Imm(R9, 4);
                 x.Add64(R9, R15, GP3Payload);
                 x.MovMem64(R9, 0, RCX);
                 x.MovMem64(R9, 8, RDX);
-                x.Mov64(R9, R15, GEnqueueSeq);
-                x.Mov64(R10, R15, GP3Sequence);
-                x.MovMem64BaseIndexScale8Disp32(R10, R8, 0, R9);
-                x.Add64Imm(R9, 1);
-                x.MovMem64(R15, GEnqueueSeq, R9);
-                x.Mov64(R10, R15, GP3Flags);
-                x.MovMem8Imm8BaseIndex(R10, R8, 0);
                 x.Add32Imm(R8, 1);
                 x.And32(R8, R15, GP3Mask);
                 x.MovMem32(R15, GP3Tail, R8);
@@ -259,8 +237,7 @@ namespace PX86.PS2Emulator.HWController
             }
 
             // ================= EnqueuePath3Qword(RCX lo, RDX hi): the FIFO register's qword =================
-            // EnqueuePath3QwordNoStat (a publication number taken even when the ring is full,
-            // the qword then dropped) and FinishPath3BulkEnqueue: the queued flag, the FQC latch,
+            // EnqueuePath3QwordNoStat (dropped when the ring is full) and FinishPath3BulkEnqueue: the queued flag, the FQC latch,
             // the commit, the drain. No path-disabled test: the register path has none.
             int eFifoQword = x.Position;
             {
@@ -270,9 +247,6 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Imm64(R15, (long)CurrentState);
                 x.Mov64(R15, R15, 0);
                 x.Test64RegReg(R15, R15); ret.Add(x.JzRel32Placeholder());
-                x.Mov64(R9, R15, GEnqueueSeq);
-                x.Lea64(R11, R9, 1);
-                x.MovMem64(R15, GEnqueueSeq, R11);                     // gifEnqueueSeq++
                 x.Mov32(RAX, R15, P1.Path3Count);
                 x.Cmp32(RAX, R15, GP3Capacity);
                 int full = x.JgeRel32Placeholder();
@@ -282,10 +256,6 @@ namespace PX86.PS2Emulator.HWController
                 x.Add64(R10, R15, GP3Payload);
                 x.MovMem64(R10, 0, RCX);
                 x.MovMem64(R10, 8, RDX);
-                x.Mov64(R10, R15, GP3Sequence);
-                x.MovMem64BaseIndexScale8Disp32(R10, R8, 0, R9);
-                x.Mov64(R10, R15, GP3Flags);
-                x.MovMem8Imm8BaseIndex(R10, R8, 0);
                 x.Add32Imm(R8, 1);
                 x.And32(R8, R15, GP3Mask);
                 x.MovMem32(R15, GP3Tail, R8);
@@ -426,15 +396,12 @@ namespace PX86.PS2Emulator.HWController
             }
 
             // The PATH2 ring enqueue (EnqueueBulkFromPointer): R12 the words, R13D the qwords,
-            // R14D the flag byte, R15 the state, a 48-byte frame. Clamped to the free slots;
-            // reserveAll: RBX already holds the sequence reserved for every qword asked
-            // (Path2StagedFrom's ReserveEnqueueSequence), else it reserves what is taken.
+            // R14D PATH2's flag byte, R15 the state, a 48-byte frame. Clamped to the free slots.
             // [rsp+44] = the qwords taken; none taken jumps to `none`.
-            void EmitPathRing(int path, bool reserveAll, List<int> none)
+            void EmitPathRing(int path, List<int> none)
             {
                 int rTail = path == 1 ? GP1Tail : GP2Tail, rMask = path == 1 ? GP1Mask : GP2Mask,
                     rCap = path == 1 ? GP1Capacity : GP2Capacity, rPayload = path == 1 ? GP1Payload : GP2Payload,
-                    rSeq = path == 1 ? GP1Sequence : GP2Sequence, rFlags = path == 1 ? GP1Flags : GP2Flags,
                     rCount = path == 1 ? P1.Path1Count : P1.Path2Count;
                     // The ring: clamped to the free slots.
                     x.Mov32(RAX, R15, rCap);
@@ -445,11 +412,6 @@ namespace PX86.PS2Emulator.HWController
                     Here(x, fits);
                     x.Cmp32Imm(R13, 0); none.Add(x.JleRel32Placeholder());
                     x.MovMem32(X64Reg.RSP, 44, R13);                         // accepted
-                    if (!reserveAll)
-                    {
-                        x.MovReg32Reg32(RBX, R13);
-                        x.U8(0xF0); x.U8(0x49); x.U8(0x0F); x.U8(0xC1); x.U8(0x5F); x.U8((byte)GEnqueueSeq);   // lock xadd [r15+d8], rbx
-                    }
                     x.Mov32(RSI, R15, rCap);
                     x.Sub32(RSI, R15, rTail);
                     x.Cmp32RegReg(RSI, R13);
@@ -471,17 +433,17 @@ namespace PX86.PS2Emulator.HWController
                         x.MovMem64(X64Reg.RSP, 32, RAX);
                         x.MovReg64Imm64(RAX, X86.NativeHelpers.CopyRoutine);
                         x.CallReg(RAX);
-                        x.Mov32(RCX, X64Reg.RSP, 40);
-                        x.Mov64(RDX, R15, rSeq);
-                        x.Mov64(R8, R15, rFlags);
-                        x.MovReg32Reg32(R9, RSI);
-                        int fill = x.Position;
-                        x.MovMem64BaseIndexScale8Disp32(RDX, RCX, 0, RBX);
-                        x.MovMem8FromReg8BaseIndex(R8, RCX, R14);
-                        x.Add64Imm(RBX, 1);
-                        x.Add32Imm(RCX, 1);
-                        x.Sub32Imm(R9, 1);
-                        x.PatchRel32(x.JnzRel32Placeholder(), fill);
+                        if (path == 2)
+                        {
+                            x.Mov32(RCX, X64Reg.RSP, 40);
+                            x.Mov64(R8, R15, GP2Flags);
+                            x.MovReg32Reg32(R9, RSI);
+                            int fill = x.Position;
+                            x.MovMem8FromReg8BaseIndex(R8, RCX, R14);
+                            x.Add32Imm(RCX, 1);
+                            x.Sub32Imm(R9, 1);
+                            x.PatchRel32(x.JnzRel32Placeholder(), fill);
+                        }
                         x.MovReg32Reg32(RAX, RSI);
                         x.Shl64Imm(RAX, 4);
                         x.Add64RegReg(RDI, RAX);
@@ -500,7 +462,7 @@ namespace PX86.PS2Emulator.HWController
                     }
             }
 
-            void EmitPath2Ring(bool reserveAll, List<int> none) => EmitPathRing(2, reserveAll, none);
+            void EmitPath2Ring(List<int> none) => EmitPathRing(2, none);
 
             // ================= Path2Admission(ECX DIRECTHL) -> EAX qwords (leaf) =================
             // GetPath2AdmissionQwc: 16 with PATH2 disabled; 0 while another path owns the GIF (PATH3
@@ -583,7 +545,7 @@ namespace PX86.PS2Emulator.HWController
                 done.Add(x.JmpRel32Placeholder());
                 noPublish.Add(declined);
                 Here(x, noPublish);
-                EmitPath2Ring(reserveAll: false, ret0);
+                EmitPath2Ring(ret0);
                 // FinishPath2BulkEnqueue: the queued flag, the commit, the drain.
                 x.MovMem32Imm32(R15, P1.Path2Queued, 1);
                 commit.Call(x);
@@ -601,7 +563,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ================= Path2RawEnqueue(RCX words, EDX qwords, R8D DIRECTHL) =================
             // Path2StagedFrom's leftover: the qwords the GIF stopped short of wait in the PATH2
-            // ring, in order -- the sequence reserved for all of them, nothing committed.
+            // ring, in order, nothing committed.
             int ePath2Raw = x.Position;
             {
                 x.Push(RBX); x.Push(RSI); x.Push(RDI); x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
@@ -615,9 +577,7 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg32Reg32(R13, RDX);
                 x.MovReg32Reg32(R14, R8);
                 x.And32Imm(R14, 1);
-                x.MovReg32Reg32(RBX, R13);
-                x.U8(0xF0); x.U8(0x49); x.U8(0x0F); x.U8(0xC1); x.U8(0x5F); x.U8((byte)GEnqueueSeq);   // lock xadd [r15+d8], rbx
-                EmitPath2Ring(reserveAll: true, rawOut);
+                EmitPath2Ring(rawOut);
                 Here(x, rawOut);
                 x.AddRspImm32(48);
                 x.Pop(R15); x.Pop(R14); x.Pop(R13); x.Pop(R12); x.Pop(RDI); x.Pop(RSI); x.Pop(RBX);
@@ -626,7 +586,7 @@ namespace PX86.PS2Emulator.HWController
 
             // ================= Path1RawEnqueue(RCX words, EDX qwords) =================
             // ContinueStagedPath1's leftover: the qwords the GIF stopped short of wait in the
-            // PATH1 ring, in order -- the sequence reserved for all of them, nothing committed.
+            // PATH1 ring, in order, nothing committed.
             int ePath1Raw = x.Position;
             {
                 x.Push(RBX); x.Push(RSI); x.Push(RDI); x.Push(R12); x.Push(R13); x.Push(R14); x.Push(R15);
@@ -639,12 +599,73 @@ namespace PX86.PS2Emulator.HWController
                 x.MovReg64Reg64(R12, RCX);
                 x.MovReg32Reg32(R13, RDX);
                 x.Xor32RegReg(R14, R14);
-                x.MovReg32Reg32(RBX, R13);
-                x.U8(0xF0); x.U8(0x49); x.U8(0x0F); x.U8(0xC1); x.U8(0x5F); x.U8((byte)GEnqueueSeq);   // lock xadd [r15+d8], rbx
-                EmitPathRing(1, reserveAll: true, rawOut);
+                EmitPathRing(1, rawOut);
                 Here(x, rawOut);
                 x.AddRspImm32(48);
                 x.Pop(R15); x.Pop(R14); x.Pop(R13); x.Pop(R12); x.Pop(RDI); x.Pop(RSI); x.Pop(RBX);
+                x.Ret();
+            }
+
+            // SettlePath3Lent()
+            int eSettle = x.Position;
+            {
+                x.Push(R15);
+                x.SubRspImm32(32);
+                x.MovReg64Imm64(R15, (long)CurrentState);
+                x.Mov64(R15, R15, 0);
+                x.Test64RegReg(R15, R15);
+                int none = x.JzRel32Placeholder();
+                settle.Call(x);
+                Here(x, none);
+                x.AddRspImm32(32);
+                x.Pop(R15);
+                x.Ret();
+            }
+
+            // What the drain left of the lent pieces goes to its ring slots, R15 the state
+            settle.Place(x);
+            {
+                x.CmpMem32Imm8(R15, GP3LentCount, 0);
+                int some = x.JnzRel32Placeholder();
+                x.Ret();
+                Here(x, some);
+                x.Push(RBX); x.Push(RSI); x.Push(RDI);
+                x.SubRspImm32(48);
+                var cleared = new List<int>();
+                x.CmpMem32Imm8(R15, P1.Path3Count, 0); cleared.Add(x.JzRel32Placeholder());
+                x.Mov32(RBX, R15, GP3LentFirst);
+                x.Shl64Imm(RBX, 4);
+                x.MovReg64Imm64(RAX, (long)Path3Lent);
+                x.Add64RegReg(RBX, RAX);
+                x.Mov32(RSI, R15, GP3LentCount);
+                int next = x.Position;
+                x.Mov32(R9, RBX, 0);                                   // slot
+                x.Mov32(RDX, R15, GP3Head);
+                x.Sub32RegReg(RDX, R9);                                // taken by the drain
+                int partly = x.JgRel32Placeholder();
+                x.Xor32RegReg(RDX, RDX);
+                Here(x, partly);
+                x.Mov32(RAX, RBX, 4);
+                x.Sub32RegReg(RAX, RDX);
+                int gone = x.JleRel32Placeholder();
+                x.Add32RegReg(R9, RDX);
+                x.Shl64Imm(R9, 4);
+                x.Shl64Imm(RDX, 4);
+                x.Shl64Imm(RAX, 4);
+                x.Mov64(RCX, RBX, 8);
+                x.Mov64(R8, R15, GP3Payload);
+                x.MovMem64(X64Reg.RSP, 32, RAX);
+                x.MovReg64Imm64(RAX, X86.NativeHelpers.CopyRoutine);
+                x.CallReg(RAX);
+                Here(x, gone);
+                x.Add64Imm(RBX, 16);
+                x.Sub32Imm(RSI, 1);
+                x.PatchRel32(x.JnzRel32Placeholder(), next);
+                Here(x, cleared);
+                x.MovMem32Imm32(R15, GP3LentCount, 0);
+                x.MovMem32Imm32(R15, GP3LentFirst, 0);
+                x.AddRspImm32(48);
+                x.Pop(RDI); x.Pop(RSI); x.Pop(RBX);
                 x.Ret();
             }
 
@@ -652,15 +673,17 @@ namespace PX86.PS2Emulator.HWController
             drainInline.Place(x);
             {
                 var ret = new List<int>();
+                var closed = new List<int>();
                 x.SubRspImm32(40);
-                x.CmpMem32Imm8(R15, P1.InlineDrainInProgress, 0); ret.Add(x.JnzRel32Placeholder());
-                x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); ret.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(R15, P1.InlineDrainInProgress, 0); closed.Add(x.JnzRel32Placeholder());
+                x.CmpMem32Imm8(R15, P1.SignalSchedulerYieldPending, 0); closed.Add(x.JnzRel32Placeholder());
                 x.MovMem32Imm32(R15, P1.InlineDrainInProgress, 1);
                 x.MovReg32Imm32(RDX, int.MaxValue);
                 x.MovReg32Imm32(R8, 1);
                 x.MovReg64Imm64(RAX, (long)DrainEntry);
                 x.CallReg(RAX);
                 x.MovMem32Imm32(R15, P1.InlineDrainInProgress, 0);
+                settle.Call(x);
                 // ResumeDrainedDma.
                 x.CmpMem32Imm8(R15, P1.Vif1ResumePending, 0);
                 int noVif = x.JzRel32Placeholder();
@@ -685,6 +708,10 @@ namespace PX86.PS2Emulator.HWController
                 Here(x, ret);
                 x.AddRspImm32(40);
                 x.Ret();
+                Here(x, closed);
+                settle.Call(x);
+                x.AddRspImm32(40);
+                x.Ret();
             }
 
             // ---- CommitStat, R15 the state ----
@@ -694,10 +721,11 @@ namespace PX86.PS2Emulator.HWController
 
             drainInline.Patch(x);
             commit.Patch(x);
+            settle.Patch(x);
             IntPtr code = JITx86ExecutableMemory.AllocateRaw(x.Code.ToArray());
             JITx86ExecutableMemory.NameRegionLabels(code, "GIF PATH3 DMA",
-                new[] { "enqueue", "enqueue qword", "drain inline", "finish path3 dma", "can accept" },
-                new[] { eEnqueue, eQword, eDrain, eFinish, eCanAccept });
+                new[] { "enqueue", "enqueue qword", "drain inline", "finish path3 dma", "can accept", "settle", "drain" },
+                new[] { eEnqueue, eQword, eDrain, eFinish, eCanAccept, eSettle, drainInline.Entry });
             long b = (long)code;
             Path3Cells[0] = b + eEnqueue;
             Path3Cells[1] = b + eQword;
@@ -711,6 +739,46 @@ namespace PX86.PS2Emulator.HWController
             Path3Cells[9] = b + ePath2Raw;
             Path3Cells[10] = b + ePath1Raw;
             Path3Cells[11] = b + eFifoQword;
+            Path3Cells[12] = b + eSettle;
+        }
+
+        // `head` = where PATH3's head qword is, RAX the run from there, at most what it holds: a
+        // lent piece's own memory, or the ring up to the next one. RCX, RDX, R8, R9 clobbered.
+        private static void EmitPath3Head(X64Emitter x, X64Reg head)
+        {
+            x.Mov64(head, R15, GP3Payload);
+            x.Mov32(RDX, R15, GP3Head);
+            x.Shl64Imm(RDX, 4);
+            x.Add64RegReg(head, RDX);
+            int top = x.Position;
+            x.CmpMem32Imm8(R15, GP3LentCount, 0);
+            int none = x.JzRel32Placeholder();
+            x.Mov32(RDX, R15, GP3LentFirst);
+            x.Shl64Imm(RDX, 4);
+            x.MovReg64Imm64(R8, (long)Path3Lent);
+            x.Add64RegReg(R8, RDX);
+            x.Mov32(RDX, R15, GP3Head);
+            x.Sub32(RDX, R8, 0);
+            int before = x.JlRel32Placeholder();
+            x.Mov32(R9, R8, 4);
+            x.Sub32RegReg(R9, RDX);
+            int inside = x.JgRel32Placeholder();
+            x.AddMem32Imm32(R15, GP3LentFirst, 1);
+            x.AddMem32Imm32(R15, GP3LentCount, -1);
+            x.PatchRel32(x.JmpRel32Placeholder(), top);
+            Here(x, inside);
+            x.Shl64Imm(RDX, 4);
+            x.Mov64(head, R8, 8);
+            x.Add64RegReg(head, RDX);
+            int limit = x.JmpRel32Placeholder();
+            Here(x, before);
+            x.Neg32(RDX);
+            x.MovReg32Reg32(R9, RDX);
+            Here(x, limit);
+            x.Cmp32RegReg(RAX, R9);
+            int fits = x.JleRel32Placeholder();
+            x.MovReg32Reg32(RAX, R9);
+            Here(x, none, fits);
         }
 
         // Path3ActivePacketInProgress: falls through when PATH3 is inside a packet, jumps to

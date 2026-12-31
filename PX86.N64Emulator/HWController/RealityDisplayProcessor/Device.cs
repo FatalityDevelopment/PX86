@@ -9,7 +9,7 @@ namespace PX86.N64Emulator.HWController
     {
         private int CreateInstance()
         {
-            using var extensions = new VkStringArray(["VK_KHR_surface", "VK_KHR_win32_surface"]);
+            using var extensions = new VkStringArray(["VK_KHR_surface", GraphicsSystem.SurfaceExtension]);
             fixed (byte* name = "PX86 N64\0"u8)
             {
                 var application = new VkApplicationInfo
@@ -32,15 +32,10 @@ namespace PX86.N64Emulator.HWController
             }
             instanceApi = new VkInstanceApi(instance);
 
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = graphics.HInstance,
-                hwnd = graphics.WindowHandle
-            };
-            VkResult created = instanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface);
+            VkResult created = graphics.CreateSurface(instanceApi, out surface);
             if (created != VkResult.Success)
             {
-                ErrorContext = $"N64 vkCreateWin32SurfaceKHR failed: {created}.";
+                ErrorContext = $"N64 Creating the Vulkan surface failed: {created}.";
                 return -2;
             }
             return 0;
@@ -269,7 +264,7 @@ namespace PX86.N64Emulator.HWController
                 imageExtent = extent, imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
                 compositeAlpha = (VkCompositeAlphaFlagsKHR)alpha,
                 presentMode = presentMode, clipped = true,
                 oldSwapchain = swapchain
@@ -307,7 +302,7 @@ namespace PX86.N64Emulator.HWController
         {
             if (acquirePending)
             {
-                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                GraphicsWait.Fence(api, acquireFence);
                 acquirePending = false;
             }
             foreach (VkSemaphore semaphore in presentSemaphores)

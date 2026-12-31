@@ -142,8 +142,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     // SmartVU1 spends XMM7/XMM8 on two more hot VF registers. I and Q
                     // are scalar and comparatively cold, so load/broadcast them only at
                     // the instructions that actually consume them.
-                    x.MovdXmmFromMem32(target, Reg.Vu, rhs == 2 ? Vu.I : Vu.Q);
-                    x.Pshufd(target, target, 0);
+                    LoadBroadcast(x, target, Reg.Vu, rhs == 2 ? Vu.I : Vu.Q);
                 }
                 else
                 {
@@ -160,11 +159,24 @@ namespace PX86.PS2Emulator.VU.VU1
                 // Broadcast straight out of the cached register.
                 x.Pshufd(target, (byte)_smartVfCache[p.U_FT], (byte)((rhs == 4 ? 3 : rhs - 5) * 0x55));
             }
+            else if (rhs >= 4 && _smartV2Emit)
+                LoadBroadcast(x, target, VfBase(p.U_FT), VfDisp(p.U_FT) + (rhs == 4 ? 3 : rhs - 5) * 4);
             else
             {
                 LoadVf(x, target, p.U_FT);
                 if (rhs >= 4) x.Pshufd(target, target, (byte)((rhs == 4 ? 3 : rhs - 5) * 0x55));
             }
+        }
+
+        private static void LoadBroadcast(X64Emitter x, byte target, X64Reg at, int disp)
+        {
+            if (_smartV2Emit && X64Emitter.UseAvx)
+            {
+                x.VbroadcastssMem(target, at, disp);
+                return;
+            }
+            x.MovdXmmFromMem32(target, at, disp);
+            x.Pshufd(target, target, 0);
         }
 
         // smartV2's operands and operation in VEX forms: cached VF registers and ACC are read
@@ -179,6 +191,46 @@ namespace PX86.PS2Emulator.VU.VU1
             bool rhsInRange = VuFastMath || rhsKind == 3 ||
                 (rhsKind != 2 && (((_smartClampedVf >> p.U_FT) & 1) != 0 ||
                     LanesInRange(p.U_FT, cross || rhsKind <= 1 ? used : 1u << (rhsKind == 4 ? 3 : rhsKind - 5))));
+
+            // A product with an in-range operand still in memory reads it there.
+            if (!cross && !reuseFs && (operation == 2 || operation >= 3 && !(rhsKind == 4 && p.U_FT == 0)))
+            {
+                bool fsHeld = _smartVfCache[p.U_FS] >= 0, ftHeld = _smartVfCache[p.U_FT] >= 0;
+                int from = -1;
+                byte other = 0;
+                if (rhsKind <= 1 && !ftHeld && rhsInRange && (fsHeld || !fsInRange))
+                {
+                    from = p.U_FT;
+                    other = OperandVf(x, 0, p.U_FS);
+                    if (!fsInRange)
+                    {
+                        ClampVectorAvx(x, 0, other);
+                        other = 0;
+                    }
+                }
+                else if (!fsHeld && fsInRange)
+                {
+                    from = p.U_FS;
+                    if (rhsKind <= 1) other = OperandVf(x, 1, p.U_FT);
+                    else
+                    {
+                        LoadArithmeticRhs(x, in p, variant, 1);
+                        other = 1;
+                    }
+                    if (!rhsInRange)
+                    {
+                        ClampVectorAvx(x, 1, other);
+                        other = 1;
+                    }
+                }
+                if (from >= 0)
+                {
+                    x.VmulpsMem(operation == 2 ? target : (byte)0, other, VfBase(from), VfDisp(from));
+                    if (operation == 3) AddAligned(x, target, 0, Reg.AccXmm, VuFastMath);
+                    else if (operation == 4) SubAligned(x, target, Reg.AccXmm, 0, VuFastMath);
+                    return;
+                }
+            }
 
             byte fs = OperandVf(x, 0, p.U_FS), rhs;
             // MADDw/MSUBw by VF00 (w = 1.0): the product is FS itself. Only a denormal FS
@@ -759,6 +811,32 @@ namespace PX86.PS2Emulator.VU.VU1
             // FTOI0 reads its source in place when smartVU holds it in a register: there is
             // no scale to apply, so XMM0 would only be a copy.
             byte src = 0;
+            if (_smartV2Emit && X64Emitter.UseAvx)
+            {
+                src = OperandVf(x, 0, p.U_FS);
+                int held = p.U_DEST == 15 ? _smartVfCache[p.U_FT] : -1;
+                byte result = held >= 0 ? (byte)held : (byte)0;
+                int scaleAt = SmartConstScale + ((toFloat ? 3 : 0) + (fraction == 4 ? 0 : fraction == 12 ? 1 : 2)) * 16;
+                if (toFloat)
+                {
+                    x.Cvtdq2ps(result, src);
+                    if (fraction != 0) x.VmulpsMem(result, result, Reg.Routines, scaleAt);
+                }
+                else
+                {
+                    if (fraction != 0)
+                    {
+                        x.VmulpsMem(0, src, Reg.Routines, scaleAt);
+                        src = 0;
+                    }
+                    // As below: a positive lane past 2^31 is the only one to put right.
+                    x.Cvttps2dq(1, src);
+                    x.VpcmpgtdMem(3, src, Reg.Routines, SmartConstFtoiLimit);
+                    x.Vpxor(result, 1, 3);
+                }
+                if (held < 0) StoreVector(x, p.U_FT, p.U_DEST);
+                return;
+            }
             if (_smartEmit && SmartPeepholeEnabled && !toFloat && fraction == 0 && _smartVfCache[p.U_FS] >= 0)
                 src = (byte)_smartVfCache[p.U_FS];
             else
@@ -802,13 +880,17 @@ namespace PX86.PS2Emulator.VU.VU1
             bool min = p.UpperIndex >= U.ASM_UPPER_MINI;
             int variant = p.UpperIndex - (min ? U.ASM_UPPER_MINI : U.ASM_UPPER_MAX);
 
-            LoadVf(x, 0, p.U_FS);
-            if (variant == 1)
+            bool avx = _smartV2Emit && X64Emitter.UseAvx;
+            byte a = 0, b = 1;
+            if (avx) a = OperandVf(x, 0, p.U_FS);
+            else LoadVf(x, 0, p.U_FS);
+            if (avx && variant == 0)
+                b = OperandVf(x, 1, p.U_FT);
+            else if (variant == 1)
             {
                 if (_smartEmit)
                 {
-                    x.MovdXmmFromMem32(1, Reg.Vu, Vu.I);
-                    x.Pshufd(1, 1, 0);
+                    LoadBroadcast(x, 1, Reg.Vu, Vu.I);
                 }
                 else
                 {
@@ -819,6 +901,8 @@ namespace PX86.PS2Emulator.VU.VU1
             {
                 if (variant >= 2 && _smartEmit && _smartVfCache[p.U_FT] >= 0)
                     x.Pshufd(1, (byte)_smartVfCache[p.U_FT], (byte)((variant == 2 ? 3 : variant - 3) * 0x55));
+                else if (variant >= 2 && _smartV2Emit)
+                    LoadBroadcast(x, 1, VfBase(p.U_FT), VfDisp(p.U_FT) + (variant == 2 ? 3 : variant - 3) * 4);
                 else
                 {
                     LoadVf(x, 1, p.U_FT);
@@ -830,12 +914,14 @@ namespace PX86.PS2Emulator.VU.VU1
             {
                 // The select's sign bit: a > b as signed integers, inverted where both are
                 // negative.
-                x.Vpand(3, 0, 1);
-                x.Vpcmpgtd(4, 0, 1);
+                int held = avx && p.U_DEST == 15 ? _smartVfCache[p.U_FD] : -1;
+                byte result = held >= 0 ? (byte)held : (byte)0;
+                x.Vpand(3, a, b);
+                x.Vpcmpgtd(4, a, b);
                 x.Vpxor(4, 4, 3);
-                if (min) x.Vblendvps(0, 0, 1, 4);
-                else x.Vblendvps(0, 1, 0, 4);
-                StoreVector(x, p.U_FD, p.U_DEST);
+                if (min) x.Vblendvps(result, a, b, 4);
+                else x.Vblendvps(result, b, a, 4);
+                if (held < 0) StoreVector(x, p.U_FD, p.U_DEST);
                 return;
             }
             x.MovdquReg(3, 0); x.PandXmm(3, 1); x.PsradImm(3, 31);
@@ -857,8 +943,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     x.Pshufd(1, (byte)_smartVfCache[p.U_FT], 0xFF);
                 else
                 {
-                    x.MovdXmmFromMem32(1, Reg.Vu, Vu.VF + p.U_FT * 16 + 12);
-                    x.Pshufd(1, 1, 0);
+                    LoadBroadcast(x, 1, VfBase(p.U_FT), VfDisp(p.U_FT) + 12);
                 }
                 x.PandMem(1, Reg.Routines, SmartConstAbsMask);
                 x.PmaxsdMem(1, Reg.Routines, SmartV2NearMaxDenormal);
@@ -868,7 +953,7 @@ namespace PX86.PS2Emulator.VU.VU1
             if (_smartEmit && _smartVfCache[p.U_FT] >= 0)
                 x.Pextrd(RCX, (byte)_smartVfCache[p.U_FT], 3);
             else
-                x.Mov32(RCX, Reg.Vu, Vu.VF + p.U_FT * 16 + 12);
+                x.Mov32(RCX, VfBase(p.U_FT), VfDisp(p.U_FT) + 12);
             x.And32Imm(RCX, 0x7FFFFFFF);
             x.Test32Imm(RCX, 0x7F800000);
             int normal = x.JnzRel32Placeholder();
@@ -898,16 +983,14 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.And32Imm(RCX, 7);
                 x.Shl32Imm(RCX, 3);
                 x.Or32RegReg(RCX, RAX);
-                // movzx r8d, byte ptr [r14 + rcx + SmartClipTable]
-                x.Code.Add(0x45); x.Code.Add(0x0F); x.Code.Add(0xB6); x.Code.Add(0x84); x.Code.Add(0x0E);
-                x.Code.AddI32(SmartClipTable);
+                x.Movzx32FromMem8BaseIndexDisp(R8, Reg.Routines, RCX, SmartClipTable);
             }
             else
             {
             x.Xor32RegReg(R8, R8);
             for (int lane = 0; lane < 3; lane++)
             {
-                x.Mov32(RDX, Reg.Vu, Vu.VF + p.U_FS * 16 + lane * 4);
+                x.Mov32(RDX, VfBase(p.U_FS), VfDisp(p.U_FS) + lane * 4);
                 for (int sign = 0; sign < 2; sign++)
                 {
                     if (sign != 0) x.Xor32Imm(RDX, unchecked((int)0x80000000));

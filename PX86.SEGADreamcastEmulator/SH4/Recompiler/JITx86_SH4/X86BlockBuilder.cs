@@ -354,6 +354,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                             EmitEdge(c, p, index, target);
                         });
                     }
+                    if (shape.PollingBranches.Contains(index)) X86BlockEmitter.EmitPollLoopLeft(x);
                     p.GprCacheProducer = cacheStands ? index + (hasSlot ? 1 : 0) : -1;
                     return true;
                 }
@@ -379,6 +380,7 @@ namespace PX86.SEGADreamcastEmulator.SH4
                         EmitEdge(c, p, index, target);
                     });
                 }
+                if (shape.PollingBranches.Contains(index)) X86BlockEmitter.EmitPollLoopLeft(x);
                 p.GprCacheProducer = cacheStands ? index : -1;
                 EmitDelaySlotInstruction(x, p, index, ContinueIndex, index + 2);
                 return true;

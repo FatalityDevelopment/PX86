@@ -395,12 +395,11 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(remaining, x.Position);
         }
 
-        // jmp qword ptr [R14 + slot] -- a terminal shared block, never returns.
+        // jmp qword ptr [RBP + slot] -- a terminal shared block, never returns.
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static void EmitJumpToRoutine(X64Emitter x, int slot)
         {
-            x.Code.Add(0x41); x.Code.Add(0xFF); x.Code.Add(0xA6);
-            x.Code.AddI32(slot);
+            x.JmpMem(Reg.Routines, slot);
         }
 
         // ---------------------------------------------------------------------
@@ -421,7 +420,7 @@ namespace PX86.PS2Emulator.VU.VU1
                 else x.Blendps(cached, 0, BlendMask(mask));
                 return;
             }
-            StoreVectorAt(x, Reg.Vu, Vu.VF + target * 16, mask);
+            StoreVectorAt(x, VfBase(target), VfDisp(target), mask);
         }
 
         // StoreVector for a result that is in another XMM: a cached destination takes it
@@ -440,7 +439,7 @@ namespace PX86.PS2Emulator.VU.VU1
             }
             if (source != 0)
                 x.MovdquReg(0, source);
-            StoreVectorAt(x, Reg.Vu, Vu.VF + target * 16, mask);
+            StoreVectorAt(x, VfBase(target), VfDisp(target), mask);
         }
 
         // A whole VF operand into an XMM: from the register smartVU keeps it in, or from
@@ -451,7 +450,7 @@ namespace PX86.PS2Emulator.VU.VU1
             if (_smartEmit && _smartVfCache[register] >= 0)
                 x.MovdquReg(xmm, (byte)_smartVfCache[register]);
             else
-                x.MovdquLoad(xmm, Reg.Vu, Vu.VF + register * 16);
+                x.MovdquLoad(xmm, VfBase(register), VfDisp(register));
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
@@ -468,8 +467,13 @@ namespace PX86.PS2Emulator.VU.VU1
                     return;
                 // Merge multi-lane register writes without extracting each lane.
                 // CDI data-memory stores retain their original write width.
-                x.MovdquLoad(5, baseReg, offset);
-                x.Blendps(5, 0, BlendMask(mask));
+                if (_smartV2Emit && X64Emitter.UseAvx)
+                    x.VblendpsMem(5, 0, baseReg, offset, (byte)(BlendMask(mask) ^ 15));
+                else
+                {
+                    x.MovdquLoad(5, baseReg, offset);
+                    x.Blendps(5, 0, BlendMask(mask));
+                }
                 x.MovdquStore(baseReg, offset, 5);
                 return;
             }

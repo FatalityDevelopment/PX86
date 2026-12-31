@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 
 namespace PX86.PS2Emulator.Memory
 {
@@ -29,9 +28,7 @@ namespace PX86.PS2Emulator.Memory
             {
                 if (range == null)
                 {
-                    range = OperatingSystem.IsWindows()
-                        ? (byte*)VirtualAlloc(null, RangeBytes, 0x2000, 0x01)                  // MEM_RESERVE, PAGE_NOACCESS
-                        : (byte*)NativeMemory.AllocZeroed(RangeBytes);
+                    range = (byte*)SystemMemory.Reserve(RangeBytes);
                     if (range == null)
                         throw new OutOfMemoryException("No address range for the VU0 register file and its tables.");
                 }
@@ -39,7 +36,7 @@ namespace PX86.PS2Emulator.Memory
                 if (size > RangeBytes - used)
                     throw new OutOfMemoryException("The VU0 table range is full.");
                 byte* p = range + used;
-                if (OperatingSystem.IsWindows() && VirtualAlloc(p, size, 0x1000, 0x04) == null) // MEM_COMMIT, PAGE_READWRITE
+                if (!SystemMemory.Commit((nint)p, size))
                     throw new OutOfMemoryException("VU0 table memory could not be committed.");
                 used += size;
                 return p;
@@ -53,8 +50,5 @@ namespace PX86.PS2Emulator.Memory
             source.CopyTo(new Span<T>(p, source.Length));
             return (ulong)p;
         }
-
-        [DllImport("kernel32.dll")]
-        private static extern void* VirtualAlloc(void* address, nuint size, uint type, uint protect);
     }
 }

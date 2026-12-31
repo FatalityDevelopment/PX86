@@ -22,6 +22,7 @@ namespace PX86.SNESEmulator
         public const int cpuCycleLimit = 32;
 
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         internal volatile bool paused;
         internal volatile bool running;
         private volatile bool LimitFPS;
@@ -98,11 +99,12 @@ namespace PX86.SNESEmulator
             return true;
         }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
 
         public void Init()
@@ -653,9 +655,9 @@ namespace PX86.SNESEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.SNES, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.SNES, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.SNES, "Super Nintendo", "Console-06.png", new PX86.Menus.ConsoleSettings.SuperNintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),

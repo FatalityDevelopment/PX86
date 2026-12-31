@@ -19,6 +19,7 @@ namespace PX86.NESEmulator
 
         private const long CPUFrequency = 1789773;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
@@ -74,11 +75,12 @@ namespace PX86.NESEmulator
             return true;
         }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
         public void SetFpsLimit(bool enabled) => limit = enabled;
 
@@ -474,11 +476,6 @@ namespace PX86.NESEmulator
             }
             if (message != 0x0200 && message != 0x0201 && message != 0x0202 && message != 0x0203)
                 return;
-            if (message == 0x0200) // track the pointer leaving the game window
-            {
-                var tracking = new TRACKMOUSEEVENT { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<TRACKMOUSEEVENT>(), dwFlags = 2, hwndTrack = hwnd };
-                TrackMouseEvent(ref tracking);
-            }
             long packed = lParam.ToInt64();
             int clientX = (short)(packed & 0xFFFF);
             int clientY = (short)((packed >> 16) & 0xFFFF);
@@ -490,17 +487,6 @@ namespace PX86.NESEmulator
             if (message == 0x0201 || message == 0x0203) // left click / double-click
                 bus.controllers.PullZapperTrigger();
         }
-
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct TRACKMOUSEEVENT
-        {
-            public uint cbSize, dwFlags;
-            public IntPtr hwndTrack;
-            public uint dwHoverTime;
-        }
-
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT tracking);
 
         public void Stop()
         {
@@ -530,9 +516,9 @@ namespace PX86.NESEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.NES, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.NES, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.NES, "Nintendo", "Console-07.png", new PX86.Menus.ConsoleSettings.Nintendo(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 4),

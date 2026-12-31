@@ -45,9 +45,6 @@ namespace PX86.PS2Emulator.HWController
             internal static readonly int Path1Mask = Off(nameof(GifRuntimeState.Path1Mask));
             internal static readonly int Path1Capacity = Off(nameof(GifRuntimeState.Path1Capacity));
             internal static readonly int Path1Payload = Off(nameof(GifRuntimeState.Path1Payload));
-            internal static readonly int Path1Sequence = Off(nameof(GifRuntimeState.Path1Sequence));
-            internal static readonly int Path1Flags = Off(nameof(GifRuntimeState.Path1Flags));
-            internal static readonly int EnqueueSeq = Off(nameof(GifRuntimeState.EnqueueSeq));
 
             private static int Off(string field) => (int)Marshal.OffsetOf<GifRuntimeState>(field);
         }
@@ -172,16 +169,15 @@ namespace PX86.PS2Emulator.HWController
         //     would have been dropped;
         //   EnsureCapacity -- which never grows the ring, it retires the oldest
         //     entries by advancing head;
-        //   then per qword: copy 16 bytes, stamp the publication sequence, stamp the
-        //     flag byte;
+        //   then per qword: copy 16 bytes;
         //   then advance tail and count.
         //
         // One qword per iteration rather than two bulk copies plus separate fills:
         // the ring wrap falls out of masking the destination index, so there is no
-        // split to get wrong, and the three writes for a qword stay together.
+        // split to get wrong.
         private static void EmitEnqueuePath1(X64Emitter x, GifRuntimeState* state)
         {
-            // RCX = source base, EDX = word offset, R8D = qword count, R9D = flag byte.
+            // RCX = source base, EDX = word offset, R8D = qword count.
             x.Push(RBX);
             x.Push(RSI);
             x.Push(RDI);
@@ -248,22 +244,6 @@ namespace PX86.PS2Emulator.HWController
             x.Add64RegReg(RCX, RDI);
             x.MovdquStore(RCX, 0, 0);
 
-            // sequence[dstIdx] = EnqueueSeq++
-            x.Mov64(RCX, R11, St.Path1Sequence);
-            x.MovReg32Reg32(RDI, RAX);
-            x.Shl64Imm(RDI, 3);
-            x.Add64RegReg(RCX, RDI);
-            x.Mov64(RSI, R11, St.EnqueueSeq);
-            x.MovMem64(RCX, 0, RSI);
-            x.Add64Imm(RSI, 1);
-            x.MovMem64(R11, St.EnqueueSeq, RSI);
-
-            // flags[dstIdx]
-            x.Mov64(RCX, R11, St.Path1Flags);
-            x.MovReg32Reg32(RDI, RAX);
-            x.Add64RegReg(RCX, RDI);
-            x.MovMem8FromReg8(RCX, 0, R9);
-
             x.Add32Imm(R10, 1);
             x.PatchRel32(x.JmpRel32Placeholder(), loopTop);
             x.PatchRel32(loopDone, x.Position);
@@ -276,7 +256,7 @@ namespace PX86.PS2Emulator.HWController
             // Locked, and deliberately last. The consumer subtracts from this word on
             // another thread, so a plain load/add/store would drop its decrements; and
             // because occupancy is what lets the consumer read a slot at all, publishing
-            // it with a locked add also fences the payload, sequence, flag and tail
+            // it with a locked add also fences the payload and tail
             // writes above it.
             x.LockAdd32Mem(R11, St.Path1Count, R8);
 

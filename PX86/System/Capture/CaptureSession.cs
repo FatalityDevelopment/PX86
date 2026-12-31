@@ -213,7 +213,7 @@ internal sealed class CapturePipeline(ICaptureSink recorder, VulkanCapture? sour
                         end = now;
                         EncodeAudioTo(now);
                     }
-                    Thread.Sleep(1);
+                    Thread.SpinWait(64);
                     continue;
                 }
                 if (audio < 0) audio = time;

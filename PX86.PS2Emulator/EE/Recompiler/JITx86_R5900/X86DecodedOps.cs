@@ -53,7 +53,17 @@ namespace PX86.PS2Emulator.EE
                 public uint Compile;     // the compile that last used it
                 public uint BaseAddress;
                 public bool Valid;       // the word is an instruction
+                public GprFacts Gpr;
             }
+
+            // What the word does to the GPRs, worked out once: a compile asks for it many times.
+            internal struct GprFacts
+            {
+                public uint Reads, Writes;
+                public bool Known, Ends;
+            }
+
+            internal ref GprFacts Facts(int index) => ref slots[Find(index)].Gpr;
 
             private readonly Slot* slots = (Slot*)NativeMemory.AllocZeroed(SlotCount, (nuint)sizeof(Slot));
             private readonly R5900.ICacheEntry* decoded = (R5900.ICacheEntry*)NativeMemory.AllocZeroed(SlotCount, (nuint)sizeof(R5900.ICacheEntry));
@@ -110,6 +120,7 @@ namespace PX86.PS2Emulator.EE
                     uint raw = words[index];
                     if (slot->Key != index + 1 || slot->BaseAddress != baseAddress || decoded[at].u32 != raw)
                     {
+                        slot->Gpr = default;
                         slot->Valid = DecodeOp(ee, index, raw, baseAddress, decoded + at, null);
                         slot->Key = index + 1;
                         slot->BaseAddress = baseAddress;

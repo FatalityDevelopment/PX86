@@ -24,6 +24,12 @@ namespace PX86.PS2Emulator.GS.Vulkan
         public VkQueue Queue { get; private set; }
         public uint QueueFamily { get; private set; }
         public string DeviceName { get; private set; } = string.Empty;
+        public string DriverName { get; private set; } = string.Empty;
+        private const uint VendorNvidia = 0x10DEu, VendorAmd = 0x1002u, VendorIntel = 0x8086u;
+        private uint vendorId;
+        // Recorded work goes to the card in multiples of this. A submission costs the processor
+        // far more in NVIDIA's driver, and a readback there hardly waits for one.
+        public long SubmitUnitTicks { get; private set; } = FastClock.Frequency / 2000;
         public string PipelineCacheKey { get; private set; } = string.Empty;
         private byte[] pipelineCacheHeader = Array.Empty<byte>();
 
@@ -154,7 +160,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private void CreateInstance()
         {
-            var extensions = new List<string> { "VK_KHR_surface", "VK_KHR_win32_surface" };
+            var extensions = new List<string> { "VK_KHR_surface", VulkanSurface.Extension };
             var layers = new List<string>();
             using var extensionNames = new VkStringArray(extensions);
             using var layerNames = new VkStringArray(layers);
@@ -184,12 +190,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         private void CreateSurface()
         {
-            var surfaceInfo = new VkWin32SurfaceCreateInfoKHR
-            {
-                hinstance = Marshal.GetHINSTANCE(typeof(VkGsDevice).Module),
-                hwnd = hwnd,
-            };
-            CheckResult(InstanceApi.vkCreateWin32SurfaceKHR(in surfaceInfo, out surface), "vkCreateWin32SurfaceKHR");
+            CheckResult(VulkanSurface.Create(InstanceApi, hwnd, out surface), "Creating the Vulkan surface");
         }
 
         private void PickPhysicalDevice()
@@ -225,6 +226,13 @@ namespace PX86.PS2Emulator.GS.Vulkan
             var bestProps = InstanceApi.vkGetPhysicalDeviceProperties(PhysicalDevice);
             PipelineCacheKey = $"{bestProps.vendorID:X8}-{bestProps.deviceID:X8}-{bestProps.driverVersion:X8}-" +
                 Convert.ToHexString(new ReadOnlySpan<byte>(bestProps.pipelineCacheUUID, 16));
+            vendorId = bestProps.vendorID;
+            if (vendorId == VendorNvidia)
+                SubmitUnitTicks = FastClock.Frequency / 1000;
+            var driver = new VkPhysicalDeviceDriverProperties();
+            var props2 = new VkPhysicalDeviceProperties2 { pNext = &driver };
+            InstanceApi.vkGetPhysicalDeviceProperties2(PhysicalDevice, &props2);
+            DriverName = (VkStringInterop.ConvertToManaged(driver.driverName) + " " + VkStringInterop.ConvertToManaged(driver.driverInfo)).Trim();
             pipelineCacheHeader = new byte[32];
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader, 32);
             System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pipelineCacheHeader.AsSpan(4), 1);
@@ -405,8 +413,30 @@ namespace PX86.PS2Emulator.GS.Vulkan
             Api.vkGetDeviceQueue(QueueFamily, 0, out VkQueue queue);
             Queue = queue;
 
+            PrintCard();
+        }
+
+        private void PrintCard()
+        {
+            string vendor = vendorId switch
+            {
+                VendorNvidia => "NVIDIA",
+                VendorAmd => "AMD",
+                VendorIntel => "Intel",
+                _ => $"vendor {vendorId:X4}",
+            };
+            var used = new List<string>();
+            if (HasDualSrcBlend)
+                used.Add("two-source blending");
+            if (HasFragmentShaderInterlock)
+                used.Add("ordered pixel blending");
+            if (HasAttachmentFeedbackLoopLayout)
+                used.Add("draws reading their own target");
+            if (vendorId == VendorNvidia)
+                used.Add("fewer submissions (NVIDIA)");
+            PX86.ConsoleOutput.PrintLine(ConsoleColor.Green, $"[VULKAN] Card: {DeviceName} ({vendor}) | Driver: {DriverName}");
             PX86.ConsoleOutput.PrintLine(ConsoleColor.Green,
-                $"[VULKAN] {DeviceName} | interlock:{(HasFragmentShaderInterlock ? "yes" : "no")} EDS3-blend:{(HasExtendedDynamicState3BlendState ? "yes" : "no")} feedback-loop:{(HasAttachmentFeedbackLoopLayout ? "yes" : "no")} bresenham-lines:{(HasBresenhamLines ? "yes" : "no")}");
+                $"[VULKAN] Optimizations for this card: {(used.Count == 0 ? "none" : string.Join(", ", used))}");
         }
 
         // No swapchain can be made for a minimized window.
@@ -426,7 +456,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             VkSurfaceFormatKHR chosenFormat = formats[0];
             foreach (var f in formats)
             {
-                if (f.format == VkFormat.B8G8R8A8Unorm && f.colorSpace == VkColorSpaceKHR.SrgbNonLinear)
+                if (f.format == VulkanSurface.Format && f.colorSpace == VkColorSpaceKHR.SrgbNonLinear)
                 {
                     chosenFormat = f;
                     break;
@@ -457,8 +487,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(InstanceApi, PhysicalDevice, Api, caps, chosenFormat.format, new VkExtent2D(w, h), VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.TransferDst),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain,
@@ -466,7 +496,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             CheckResult(Api.vkCreateSwapchainKHR(in swapchainInfo, out VkSwapchainKHR newSwapchain), "vkCreateSwapchainKHR");
             if (acquirePending)
             {
-                CheckResult(Api.vkWaitForFences(acquireFence, true, ulong.MaxValue), "vkWaitForFences(acquire)");
+                CheckResult(GraphicsWait.Fence(Api, acquireFence), "vkWaitForFences(acquire)");
                 acquirePending = false;
             }
             // Views of the old swapchain images must be destroyed BEFORE the
@@ -512,7 +542,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
             if (acquirePending)
             {
-                CheckResult(Api.vkWaitForFences(acquireFence, true, ulong.MaxValue), "vkWaitForFences(acquire)");
+                CheckResult(GraphicsWait.Fence(Api, acquireFence), "vkWaitForFences(acquire)");
                 acquirePending = false;
             }
             DestroySwapchainViews();
@@ -605,15 +635,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (submittedFrameCount >= FramesInFlight)
             {
                 ulong waitValue = submittedFrameCount - (FramesInFlight - 1);
-                VkSemaphore timeline = frameTimeline;
-                var waitInfo = new VkSemaphoreWaitInfo
-                {
-                    semaphoreCount = 1,
-                    pSemaphores = &timeline,
-                    pValues = &waitValue,
-                };
                 long fenceStart = System.Diagnostics.Stopwatch.GetTimestamp();
-                CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(frame timeline)");
+                CheckResult(GraphicsWait.Semaphore(Api, frameTimeline, waitValue), "vkWaitSemaphores(frame timeline)");
                 long waited = System.Diagnostics.Stopwatch.GetTimestamp() - fenceStart;
                 FenceWaitTicks += waited;
             }
@@ -1374,15 +1397,8 @@ namespace PX86.PS2Emulator.GS.Vulkan
 
         public void WaitForReadback(ulong serial)
         {
-            VkSemaphore timeline = readbackTimeline;
-            var waitInfo = new VkSemaphoreWaitInfo
-            {
-                semaphoreCount = 1,
-                pSemaphores = &timeline,
-                pValues = &serial,
-            };
             // A lost device is the worker's to report; there is nothing left to wait for.
-            Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue);
+            GraphicsWait.Semaphore(Api, readbackTimeline, serial);
         }
 
         // Blocks until every submission so far has retired on the GPU (frame timeline). The
@@ -1393,14 +1409,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
             if (submittedFrameCount == 0)
                 return;
             ulong waitValue = submittedFrameCount;
-            VkSemaphore timeline = frameTimeline;
-            var waitInfo = new VkSemaphoreWaitInfo
-            {
-                semaphoreCount = 1,
-                pSemaphores = &timeline,
-                pValues = &waitValue,
-            };
-            CheckResult(Api.vkWaitSemaphores(&waitInfo, ulong.MaxValue), "vkWaitSemaphores(readback)");
+            CheckResult(GraphicsWait.Semaphore(Api, frameTimeline, waitValue), "vkWaitSemaphores(readback)");
         }
 
         public void WaitIdle()
@@ -1422,7 +1431,7 @@ namespace PX86.PS2Emulator.GS.Vulkan
                 }
                 if (acquirePending)
                 {
-                    CheckResult(Api.vkWaitForFences(acquireFence, true, ulong.MaxValue), "vkWaitForFences(acquire)");
+                    CheckResult(GraphicsWait.Fence(Api, acquireFence), "vkWaitForFences(acquire)");
                     acquirePending = false;
                 }
                 if (acquireFence != VkFence.Null) { Api.vkDestroyFence(acquireFence); acquireFence = VkFence.Null; }

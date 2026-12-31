@@ -182,7 +182,7 @@ namespace PX86.GCEmulator.Memory
                     {
                         ResolveGpuPage(physical, watch);
                         entry.vBase = address - offset;
-                        entry.hostBias = (long)entry.mem8 - entry.vBase;
+                        entry.hostBias = (long)entry.mem8 + offset - address;
                         entry.flags = (entry.flags & (instruction || write ? 5u : 1u)) | (user ? 8u : 0u) | (version << 4);
                         if (!instruction && entry.ramType == RAM_TYPE_HW) entry.flags |= FLAG_SLOW;
                         if (!instruction && GpuPendingPage(physical >> 12)) entry.flags |= FLAG_SLOW;

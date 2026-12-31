@@ -345,11 +345,13 @@ namespace PX86.GCEmulator.GX
         // Call immediately after SystemAdvance: GX copies have completed before
         // VI reads the XFB. A timeout/out-of-date swapchain retains the request
         // for retry on the next cycle slice without fabricating a guest field.
+        private long presentRetry;
         public int PresentPending()
         {
             // The guest executes many CPU slices between VI fields. Keep the
             // normal path free of a managed lock and Vulkan calls.
             if (!frameQueued && !dirty) return 0;
+            if (presentRetry != 0 && System.Diagnostics.Stopwatch.GetTimestamp() < presentRetry) return 0;
             lock (renderSync)
             {
                 if (stopped || (!frameQueued && !dirty) || (minimized && !dirty) ||
@@ -363,6 +365,8 @@ namespace PX86.GCEmulator.GX
                     return result;
                 }
                 frameQueued = result > 0;
+                // Asking the driver costs more than a slice: once a millisecond is enough.
+                presentRetry = frameQueued ? System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 1000 : 0;
 
                 return 0;
             }

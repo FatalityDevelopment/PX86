@@ -1,10 +1,9 @@
 using System;
-using System.Runtime.InteropServices;
 using PX86.Grpc;
 
 namespace PX86
 {
-    public static class GameConsole
+    public static partial class GameConsole
     {
         private static (Consoles Type, Func<IConsoleBackend> Create, IConsoleBackend Backend, bool Ready)[] backends = [];
         private static int launched = -1; // the console whose game ran last
@@ -72,16 +71,31 @@ namespace PX86
         internal static IEnumerable<(Consoles Type, GrpcAdapter Adapter)> GrpcTargets =>
             backends.Where(entry => entry.Backend.Grpc != null).Select(entry => (entry.Type, entry.Backend.Grpc!));
 
+        public const string NotCompatible = "Not compatible with the system's processor";
+
         public static string PreInitKey(Consoles type) => "preinit_console_" + (byte)type;
 
-        public static bool EnsureInitialized(Consoles type)
+        public static int CheckProcessor(Consoles type)
+        {
+            int index = Array.FindIndex(backends, x => x.Type == type);
+            return index < 0 ? -1 : backends[index].Backend.CheckProcessor();
+        }
+
+        // 0 = ready, -1 = failed, -3 = not compatible with the system's processor.
+        public static int EnsureInitialized(Consoles type)
         {
             for (int i = 0; i < backends.Length; i++)
             {
                 if (backends[i].Type != type) continue;
-                if (backends[i].Ready) return true;
+                if (backends[i].Ready) return 0;
 
                 IConsoleBackend backend = backends[i].Backend;
+                int processor = backend.CheckProcessor();
+                if (processor != 0)
+                {
+                    ConsoleOutput.PrintLine(ConsoleColor.Red, type + " returned " + processor + ": " + NotCompatible);
+                    return processor;
+                }
                 UnifiedMemory.Commit();
                 backend.Init();
                 // Init() has no return value. A constructed side panel and no
@@ -91,14 +105,14 @@ namespace PX86
                 {
                     ConsoleOutput.PrintLine(ConsoleColor.Red, "Console initialization failed: " + type +
                         (string.IsNullOrWhiteSpace(error) ? string.Empty : " - " + error));
-                    return false;
+                    return -1;
                 }
 
                 backends[i].Ready = true;
                 if (ActiveConsole == backend) SidePanel = backend.SidePanel;
-                return true;
+                return 0;
             }
-            return false;
+            return -1;
         }
 
         public static bool Initialize(Consoles? required = null)
@@ -110,9 +124,10 @@ namespace PX86
             for (int i = 0; i < backends.Length; i++)
             {
                 Consoles type = backends[i].Type;
-                if (type != required && (!configured.TryGetValue(PreInitKey(type), out string? setting) || setting != "1"))
+                if (type != required && (!configured.TryGetValue(PreInitKey(type), out string? setting) || setting != "1" ||
+                    backends[i].Backend.CheckProcessor() != 0))
                     continue;
-                if (!EnsureInitialized(type)) success = false;
+                if (EnsureInitialized(type) != 0) success = false;
             }
             return success;
         }
@@ -127,24 +142,6 @@ namespace PX86
             UnifiedMemory.Release();
             GC.Collect(2, shutDown ? GCCollectionMode.Aggressive : GCCollectionMode.Forced, blocking: true, compacting: shutDown);
             ReleaseFreedHeap();
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct HeapOptimizeResources
-        {
-            public uint Version, Flags;
-        }
-
-        [DllImport("kernel32.dll")]
-        private static extern unsafe bool HeapSetInformation(nint heap, int information, void* data, nuint size);
-
-        // The process heaps keep the pages of what was freed (the graphics driver's allocations
-        // for the closed game, mostly) until told to return them.
-        private static unsafe void ReleaseFreedHeap()
-        {
-            if (!OperatingSystem.IsWindows()) return;
-            HeapOptimizeResources request = new() { Version = 1 };
-            HeapSetInformation(0, 3, &request, (nuint)sizeof(HeapOptimizeResources)); // every heap, HeapOptimizeResources
         }
 
         // A game is about to launch on this console. When the last one ran on another, that
@@ -226,6 +223,8 @@ namespace PX86
         SidePanel SidePanel { get; }
         GrpcAdapter? Grpc => null;
         IConsoleDebugger? DebuggerWindow => null;
+        // Before Init(): 0, or -3 when the console cannot run on this processor.
+        int CheckProcessor() => 0;
         void Init();
         bool LoadGame(string romFile);
         bool LoadFile(string exeFile);
@@ -293,6 +292,6 @@ namespace PX86
 
     public interface IConsoleRegistration
     {
-        void Register(GraphicsSystem graphics, UserInterface? ui);
+        void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode);
     }
 }

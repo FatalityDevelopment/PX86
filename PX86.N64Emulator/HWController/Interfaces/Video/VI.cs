@@ -16,7 +16,7 @@ namespace PX86.N64Emulator.HWController
         public long VideoClock = 48681812;
         private static readonly uint[] WriteMasks =
         [
-            0x0000ffff, 0x00ffffff, 0x00000fff, 0x000003ff,
+            0x0001ffff, 0x00ffffff, 0x00000fff, 0x000003ff,
             0, 0x3fffffff, 0x000003ff, 0x001f0fff, 0x0fff0fff,
             0x03ff03ff, 0x03ff03ff, 0x03ff03ff, 0x0fff0fff, 0x0fff0fff
         ];

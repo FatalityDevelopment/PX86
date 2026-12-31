@@ -58,7 +58,26 @@ namespace PX86.PS2Emulator.HWController
                 frameCycles -= framePeriod;
                 RunFrame();
             }
-            if (frameScheduled) HWController.instance.ScheduleEvent(1, frameEvent, generation);
+            if (frameScheduled)
+                HWController.instance.ScheduleEvent(FrameEventDelay(framePeriod), frameEvent, generation);
+        }
+
+        // More IOP cycles (x 125) than one scheduler tick can retire.
+        private const ulong TickCycles = 1024 * 125;
+
+        // The ticks no frame can end in are skipped; the last ones before a frame's end are taken
+        // one by one, so it still ends in the tick that retires its last cycle.
+        private static uint FrameEventDelay(ulong framePeriod)
+        {
+            if (frameCycles >= framePeriod) return 1;
+            return (uint)Math.Clamp((framePeriod - frameCycles - 1) / TickCycles, 1, 64);
+        }
+
+        // A new frame length counts from the next tick on.
+        private static void RestartFrameEvent()
+        {
+            if (frameScheduled && HWController.instance != null)
+                HWController.instance.ScheduleEvent(1, frameEvent, ++eventGeneration);
         }
 
         private unsafe static uint FrameRemaining()

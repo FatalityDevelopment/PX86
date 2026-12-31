@@ -167,13 +167,10 @@ layout(r32ui, binding = 6) uniform readonly uimage2DArray enhancedImage;
 layout(r32ui, binding = 7) uniform readonly uimage2DArray enhancedDepthImage;
 layout(push_constant) uniform Region { uint kind; uint address; uint width; uint left; uint top; uint right; uint bottom; uint scale; } region;
 uint ditherValue(uint x, uint y, uint selector) {
-    const uint bayer[16] = uint[16](0u, 4u, 1u, 5u, 6u, 2u, 7u, 3u,
-                                   1u, 5u, 0u, 4u, 7u, 3u, 6u, 2u);
-    const uint magic[16] = uint[16](0u, 6u, 1u, 7u, 4u, 2u, 5u, 3u,
-                                   3u, 5u, 2u, 4u, 7u, 1u, 6u, 0u);
+    // Both 4x4 patterns, four bits a pixel: some GPUs build a table again for every pixel.
     uint index = ((y & 3u) << 2u) | (x & 3u);
-    if (selector == 0u) return magic[index];
-    if (selector == 1u) return bayer[index];
+    if (selector == 0u) return ((index < 8u ? 0x35247160u : 0x06174253u) >> ((index & 7u) * 4u)) & 7u;
+    if (selector == 1u) return ((index < 8u ? 0x37265140u : 0x26374051u) >> ((index & 7u) * 4u)) & 7u;
     if (selector == 2u) {
         uint noise = x * 1664525u + y * 1013904223u + 0x9e3779b9u;
         noise ^= noise >> 16u;
@@ -310,9 +307,6 @@ uint framebufferCoverage(uint address) {
 vec3 silhouetteFilter(vec3 center, uint address, uint sourceX, uint sourceY,
                       uint format, uint bytesPerPixel, uint storedCoverage) {
     if (storedCoverage == 7u) return center;
-    const ivec2 samples[6] = ivec2[6](
-        ivec2(-1, -1), ivec2(1, -1), ivec2(-2, 0),
-        ivec2(2, 0), ivec2(-1, 1), ivec2(1, 1));
     vec3 lowest = vec3(2.0);
     vec3 secondLowest = vec3(2.0);
     vec3 highest = vec3(-1.0);
@@ -321,7 +315,8 @@ vec3 silhouetteFilter(vec3 center, uint address, uint sourceX, uint sourceY,
     for (int i = -1; i < 6; i++) {
         vec3 sampleColor = center;
         if (i >= 0) {
-            ivec2 offset = samples[i];
+            int row = (i >> 1) - 1;
+            ivec2 offset = ivec2(((i & 1) * 2 - 1) * (2 - abs(row)), row);
             int sx = int(sourceX) + offset.x;
             int sy = int(sourceY) + offset.y;
             if (sx < 0 || sy < 0 || sx >= int(vi.stride)) continue;
@@ -358,6 +353,29 @@ vec3 divotFilter(vec3 color, uint address, uint sourceX,
     vec3 l = readRGB(left, format);
     vec3 r = readRGB(right, format);
     return clamp(color, min(l, r), max(l, r));
+}
+
+// The top five bits of each channel, as the filter below compares them.
+ivec3 readChannels(uint address, uint format) {
+    uint word = rdram.words[address >> 2u];
+    if (format == 3u) return ivec3(word >> 27u, (word >> 19u) & 31u, (word >> 11u) & 31u);
+    uint value = (address & 2u) == 0u ? word >> 16u : word;
+    return ivec3((value >> 11u) & 31u, (value >> 6u) & 31u, (value >> 1u) & 31u);
+}
+// The VI's dither filter (control bit 16): a fully covered pixel moves an eighth of
+// a step towards each of its eight neighbors, which takes the RDP's dithering out.
+vec3 ditherFilter(vec3 color, uint address, uint sourceX, uint format, uint bytesPerPixel) {
+    ivec3 center = readChannels(address, format);
+    ivec3 sum = ivec3(0);
+    for (int row = -1; row <= 1; row++) {
+        for (int column = -1; column <= 1; column++) {
+            int x = int(sourceX) + column;
+            int neighbor = int(address) + (row * int(vi.stride) + column) * int(bytesPerPixel);
+            if (x < 0 || x >= int(vi.stride) || neighbor < 0 || uint(neighbor) > 8388608u - bytesPerPixel) continue;
+            sum += sign(readChannels(uint(neighbor), format) - center);
+        }
+    }
+    return clamp(color + vec3(sum) / (format == 3u ? 255.0 : 248.0), 0.0, 1.0);
 }
 
 void main() {
@@ -421,6 +439,8 @@ void main() {
                     color = vec4(readRGB(address, format), 1.0);
                     uint coverageValue = framebufferCoverage(address);
                     uint aaMode = (vi.control >> 8u) & 3u;
+                    if ((vi.control & 65536u) != 0u && (coverageValue == 7u || aaMode >= 2u))
+                        color.rgb = ditherFilter(color.rgb, address, sourceX, format, bytesPerPixel);
                     if (aaMode < 2u)
                         color.rgb = silhouetteFilter(color.rgb, address, sourceX, sourceY,
                                                       format, bytesPerPixel, coverageValue);
@@ -466,7 +486,7 @@ void main() {
 #define GROUP (uint(TILE_X_INVOCATIONS) * TILE_ROWS)
 layout(local_size_x = TILE_X_INVOCATIONS, local_size_y = TILE_ROWS_I) in;
 layout(std430, binding = 0) buffer RDRAM { uint words[]; } ram;
-layout(std430, binding = 3) readonly buffer Ops { uint words[]; } ops;
+layout(std430, binding = 3) restrict readonly buffer Ops { uvec4 words[]; } ops;
 layout(std430, binding = 8) readonly buffer TileBins { uint words[]; } bins;
 layout(std430, binding = 4) buffer HiddenCoverage { uint words[]; } hidden;
 layout(std430, binding = 5) readonly buffer Versions { uint words[]; } versions;
@@ -478,124 +498,69 @@ layout(r32ui, binding = 7) uniform uimage2DArray enhancedDepthImage;
 // program order: a register cache of the latest values (tags, values, valid and
 // dirty masks, flushed on target changes) measured slower on every RDP capture,
 // with identical results.
-ivec3 enhancedPixel(uint index, ivec3 size);
+ivec3 enhancedPixel(uint index);
 void flushEnhancedCache() {
 }
-uint readEnhancedColor(uint lane, uint index, ivec3 coord) {
-    return imageLoad(enhancedImage, coord).r;
+uint readEnhancedColor(uint lane, uint index) {
+    return imageLoad(enhancedImage, enhancedPixel(index)).r;
 }
-uint readEnhancedDepth(uint lane, uint index, ivec3 coord) {
-    return imageLoad(enhancedDepthImage, coord).r;
+uint readEnhancedDepth(uint lane, uint index) {
+    return imageLoad(enhancedDepthImage, enhancedPixel(index)).r;
 }
 void writeEnhancedColor(uint lane, uint index, uint value) {
-    imageStore(enhancedImage, enhancedPixel(index, imageSize(enhancedImage)), uvec4(value, 0u, 0u, 0u));
+    imageStore(enhancedImage, enhancedPixel(index), uvec4(value, 0u, 0u, 0u));
 }
 void writeEnhancedDepth(uint lane, uint index, uint value) {
-    imageStore(enhancedDepthImage, enhancedPixel(index, imageSize(enhancedDepthImage)), uvec4(value, 0u, 0u, 0u));
+    imageStore(enhancedDepthImage, enhancedPixel(index), uvec4(value, 0u, 0u, 0u));
 }
 #endif
-layout(push_constant) uniform Segment { uint first; uint end; uint tilesX; uint tilesY; uint tileStartX; uint tileStartY; uint binBase; uint binStride; uint binTiles; uint binMode; uint enhancedBinBase; uint enhancedBinTiles; } seg;
+layout(push_constant) uniform Segment { uint first; uint end; uint tilesX; uint tilesY; uint tileStartX; uint tileStartY; uint binBase; uint binStride; uint binTiles; uint binMode; uint enhancedBinBase; uint enhancedBinTiles; uint enhancedShifts; } seg;
 #ifdef ENHANCED
-ivec3 enhancedPixel(uint index, ivec3 size) {
-    // GPU.CreateEnhancedImage makes the width a power of two, and one layer holds
-    // every sample up to 8x: shifts and masks instead of three integer divisions.
-    uint w = uint(size.x);
-    if (size.z == 1 && (w & (w - 1u)) == 0u)
-        return ivec3(int(index & (w - 1u)), int(index >> uint(findLSB(w))), 0);
-    return ivec3(int(index % uint(size.x)),
-                 int((index / uint(size.x)) % uint(size.y)),
-                 int(index / (uint(size.x) * uint(size.y))));
+ivec3 enhancedPixel(uint index) {
+    // Width and rows are powers of two (GPU.CreateEnhancedImage).
+    int across = int(seg.enhancedShifts & 31u), down = int(seg.enhancedShifts >> 5u);
+    return ivec3(bitfieldExtract(index, 0, across), bitfieldExtract(index, across, down - across), down < 32 ? index >> uint(down) : 0u);
 }
 #endif
-shared uint scan[TILE_X_INVOCATIONS * TILE_ROWS_I];
-shared uint hits[TILE_X_INVOCATIONS * TILE_ROWS_I];
-// All pixel-pair invocations consume the same operation, and opBase is
-// workgroup-uniform: its packet words are read straight from the read-only
-// operation buffer at uniform addresses, which the compiler turns into scalar
-// loads. The draw state and every constant decoded from it then live in scalar
-// registers, not one vector register each (a shared-memory packet made them
-// all per-lane values and held the tile shaders at the 256-VGPR limit).
-#define DRAWWORD(i) ops.words[opBase + (i)]
-struct Draw {
-    uint kind; uint address; uint width; uint size; uint depth;
-    uint scLeft; uint scTop; uint scRight; uint scBottom;
-    uint opcode; uint modesHi; uint modesLo; uint flags;
-    uint tileLine; uint tileTmem; uint tileFormat; uint tileSize;
-    uint tileS; uint tileT; uint tileBoundsS; uint tileBoundsT;
-    uint primColor; uint envColor; uint combineHi; uint combineLo;
-    uint left; uint top; uint right; uint bottom; uint fillColor;
-};
-Draw d;
+// Every invocation of a tile walks the same operations, read from this read-only
+// buffer where they are used. Held in variables they need more registers than smaller
+// GPUs have, and the spills cost twenty times the drawing itself.
+#define DRAWWORD(i) ops.words[opBase + ((i) >> 2u)][(i) & 3u]
 // Word index of the current operation (DPC.DrawOperation, 128 words).
 uint opBase;
 #define CMD(i) DRAWWORD(64u + (i))
-void loadDraw(uint op) {
-    opBase = op * 128u;
-    // Fill-mode rectangles consume only their decoded header.
-    uint kind = ops.words[opBase];
-    uint modes = ops.words[opBase + 22u];
-    if (kind == 1u && ((modes >> 20u) & 3u) == 3u) {
-        d.kind = kind;
-        d.modesHi = modes;
-        d.opcode = ops.words[opBase + 3u];
-        d.address = ops.words[opBase + 4u];
-        d.width = ops.words[opBase + 5u];
-        d.size = ops.words[opBase + 6u];
-        d.depth = ops.words[opBase + 7u];
-        d.left = ops.words[opBase + 8u];
-        d.top = ops.words[opBase + 9u];
-        d.right = ops.words[opBase + 10u];
-        d.bottom = ops.words[opBase + 11u];
-        d.scLeft = ops.words[opBase + 12u];
-        d.scTop = ops.words[opBase + 13u];
-        d.scRight = ops.words[opBase + 14u];
-        d.scBottom = ops.words[opBase + 15u];
-        d.fillColor = ops.words[opBase + 16u];
-        return;
-    }
-    d.kind = kind;
-    d.opcode = DRAWWORD(3u);
-    d.address = DRAWWORD(4u);
-    d.width = DRAWWORD(5u);
-    d.size = DRAWWORD(6u);
-    d.depth = DRAWWORD(7u);
-    d.left = DRAWWORD(8u);
-    d.top = DRAWWORD(9u);
-    d.right = DRAWWORD(10u);
-    d.bottom = DRAWWORD(11u);
-    d.scLeft = DRAWWORD(12u);
-    d.scTop = DRAWWORD(13u);
-    d.scRight = DRAWWORD(14u);
-    d.scBottom = DRAWWORD(15u);
-    // Non-fill draws never consume the FillColor word.
-    d.primColor = DRAWWORD(17u);
-    d.modesHi = modes;
-    d.modesLo = DRAWWORD(23u);
-    // Copy/fill cycles never run the combiner. Its source words and
-    // environment color need not be fetched in those operation modes.
-    if (((modes >> 20u) & 3u) < 2u) {
-        d.envColor = DRAWWORD(19u);
-        d.combineHi = DRAWWORD(24u);
-        d.combineLo = DRAWWORD(25u);
-    }
-    // All invocations of a tile process the same operation. Avoid fetching
-    // texture descriptors for untextured triangles and rectangles; these
-    // fields are consumed only by tileParams() on textured operations.
-    bool usesTexture = d.opcode == 0x24u || d.opcode == 0x25u ||
-        (d.opcode != 0x36u && (d.opcode & 2u) != 0u);
-    if (usesTexture) {
-        d.tileFormat = DRAWWORD(30u);
-        d.tileSize = DRAWWORD(31u);
-        d.tileLine = DRAWWORD(32u);
-        d.tileTmem = DRAWWORD(33u);
-        d.tileS = DRAWWORD(35u);
-        d.tileT = DRAWWORD(36u);
-        d.tileBoundsS = DRAWWORD(38u);
-        d.tileBoundsT = DRAWWORD(39u);
-    }
-    d.flags = DRAWWORD(34u) | ((DRAWWORD(20u) & 255u) << 8u) |
-        ((d.kind == 3u ? DRAWWORD(37u) : DRAWWORD(18u)) << 16u);
-}
+#define DRAWROW(i) ops.words[opBase + 16u + ((i) >> 2u)]
+#define DRAW_KIND DRAWWORD(0u)
+#define DRAW_OPCODE DRAWWORD(3u)
+#define DRAW_ADDRESS DRAWWORD(4u)
+#define DRAW_WIDTH DRAWWORD(5u)
+#define DRAW_SIZE DRAWWORD(6u)
+#define DRAW_DEPTH DRAWWORD(7u)
+#define DRAW_LEFT DRAWWORD(8u)
+#define DRAW_TOP DRAWWORD(9u)
+#define DRAW_RIGHT DRAWWORD(10u)
+#define DRAW_BOTTOM DRAWWORD(11u)
+#define DRAW_SC_LEFT DRAWWORD(12u)
+#define DRAW_SC_TOP DRAWWORD(13u)
+#define DRAW_SC_RIGHT DRAWWORD(14u)
+#define DRAW_SC_BOTTOM DRAWWORD(15u)
+#define DRAW_FILL_COLOR DRAWWORD(16u)
+#define DRAW_PRIM_COLOR DRAWWORD(17u)
+#define DRAW_ENV_COLOR DRAWWORD(19u)
+#define DRAW_MODES_HI DRAWWORD(22u)
+#define DRAW_MODES_LO DRAWWORD(23u)
+#define DRAW_COMBINE_HI DRAWWORD(24u)
+#define DRAW_COMBINE_LO DRAWWORD(25u)
+#define DRAW_TILE_FORMAT DRAWWORD(30u)
+#define DRAW_TILE_SIZE DRAWWORD(31u)
+#define DRAW_TILE_LINE DRAWWORD(32u)
+#define DRAW_TILE_TMEM DRAWWORD(33u)
+#define DRAW_TILE_S DRAWWORD(35u)
+#define DRAW_TILE_T DRAWWORD(36u)
+#define DRAW_TILE_BOUNDS_S DRAWWORD(38u)
+#define DRAW_TILE_BOUNDS_T DRAWWORD(39u)
+#define DRAW_FLAGS (DRAWWORD(34u) | ((DRAWWORD(20u) & 255u) << 8u) | ((DRAW_KIND == 3u ? DRAWWORD(37u) : DRAWWORD(18u)) << 16u))
+void loadDraw(uint op) { opBase = op * 32u; }
 uint tmemBase;
 uint pairStart;
 uint pairRow;
@@ -626,18 +591,15 @@ uint loadSlot1(uint index) { return ram.words[index]; }
 uint loadSlot2(uint index) { return ram.words[index]; }
 uint loadSlot3(uint index) { return hidden.words[index]; }
 uint loadSlot4(uint index) { return hidden.words[index]; }
-uint loadSlot5(uint index) { return hidden.words[index]; }
-uint loadSlot6(uint index) { return hidden.words[index]; }
 uint loadSlot7(uint index) { return hidden.words[index]; }
 uint loadSlot8(uint index) { return hidden.words[index]; }
 uint loadColor(uint lane, uint index) { return ram.words[index]; }
 uint loadCoverage(uint lane, uint index) { return hidden.words[index]; }
-uint loadCoverageHigh(uint lane, uint index) { return hidden.words[index]; }
 uint loadDepthCoverage(uint lane, uint index) { return hidden.words[index]; }
 void cacheFlush() { }
 #else
-uint cacheTag0 = 0xffffffffu, cacheTag1 = 0xffffffffu, cacheTag2 = 0xffffffffu, cacheTag3 = 0xffffffffu, cacheTag4 = 0xffffffffu, cacheTag5 = 0xffffffffu, cacheTag6 = 0xffffffffu, cacheTag7 = 0xffffffffu, cacheTag8 = 0xffffffffu;
-uint cacheValue0, cacheValue1, cacheValue2, cacheValue3, cacheValue4, cacheValue5, cacheValue6, cacheValue7, cacheValue8;
+uint cacheTag0 = 0xffffffffu, cacheTag1 = 0xffffffffu, cacheTag2 = 0xffffffffu, cacheTag3 = 0xffffffffu, cacheTag4 = 0xffffffffu, cacheTag7 = 0xffffffffu, cacheTag8 = 0xffffffffu;
+uint cacheValue0, cacheValue1, cacheValue2, cacheValue3, cacheValue4, cacheValue7, cacheValue8;
 uint cacheDirty;
 // Fixed backing and dirty-bit identity eliminate the dynamic nine-way slot selector.
 // Each invocation owns these cached words; eviction order and RDRAM writes stay unchanged.
@@ -731,42 +693,6 @@ void storeSlot4(uint index, uint value) {
     cacheValue4 = value;
     cacheDirty |= 16u;
 }
-uint loadSlot5(uint index) {
-    if (cacheTag5 != index) {
-        if ((cacheDirty & 32u) != 0u) hidden.words[cacheTag5] = cacheValue5;
-        cacheDirty &= ~32u;
-        cacheTag5 = index;
-        cacheValue5 = hidden.words[index];
-    }
-    return cacheValue5;
-}
-void storeSlot5(uint index, uint value) {
-    if (cacheTag5 != index) {
-        if ((cacheDirty & 32u) != 0u) hidden.words[cacheTag5] = cacheValue5;
-        cacheDirty &= ~32u;
-        cacheTag5 = index;
-    }
-    cacheValue5 = value;
-    cacheDirty |= 32u;
-}
-uint loadSlot6(uint index) {
-    if (cacheTag6 != index) {
-        if ((cacheDirty & 64u) != 0u) hidden.words[cacheTag6] = cacheValue6;
-        cacheDirty &= ~64u;
-        cacheTag6 = index;
-        cacheValue6 = hidden.words[index];
-    }
-    return cacheValue6;
-}
-void storeSlot6(uint index, uint value) {
-    if (cacheTag6 != index) {
-        if ((cacheDirty & 64u) != 0u) hidden.words[cacheTag6] = cacheValue6;
-        cacheDirty &= ~64u;
-        cacheTag6 = index;
-    }
-    cacheValue6 = value;
-    cacheDirty |= 64u;
-}
 uint loadSlot7(uint index) {
     if (cacheTag7 != index) {
         if ((cacheDirty & 128u) != 0u) hidden.words[cacheTag7] = cacheValue7;
@@ -814,11 +740,6 @@ void storeCoverage(uint lane, uint index, uint value) {
     if (lane == 0u) storeSlot3(index, value);
     else storeSlot4(index, value);
 }
-uint loadCoverageHigh(uint lane, uint index) { return lane == 0u ? loadSlot5(index) : loadSlot6(index); }
-void storeCoverageHigh(uint lane, uint index, uint value) {
-    if (lane == 0u) storeSlot5(index, value);
-    else storeSlot6(index, value);
-}
 uint loadDepthCoverage(uint lane, uint index) { return lane == 0u ? loadSlot7(index) : loadSlot8(index); }
 void storeDepthCoverage(uint lane, uint index, uint value) {
     if (lane == 0u) storeSlot7(index, value);
@@ -832,248 +753,179 @@ void cacheFlush() {
     if ((cacheDirty &   4u) != 0u) ram.words[cacheTag2] = cacheValue2;
     if ((cacheDirty &   8u) != 0u) hidden.words[cacheTag3] = cacheValue3;
     if ((cacheDirty &  16u) != 0u) hidden.words[cacheTag4] = cacheValue4;
-    if ((cacheDirty &  32u) != 0u) hidden.words[cacheTag5] = cacheValue5;
-    if ((cacheDirty &  64u) != 0u) hidden.words[cacheTag6] = cacheValue6;
     if ((cacheDirty & 128u) != 0u) hidden.words[cacheTag7] = cacheValue7;
     if ((cacheDirty & 256u) != 0u) hidden.words[cacheTag8] = cacheValue8;
     cacheDirty = 0u;
     cacheTag0 = cacheTag1 = cacheTag2 = cacheTag3 = cacheTag4 =
-        cacheTag5 = cacheTag6 = cacheTag7 = cacheTag8 = 0xffffffffu;
+        cacheTag7 = cacheTag8 = 0xffffffffu;
 }
 #endif
 float fixed16(uint x) { return float(int(x)) / 65536.0; }
 // Span edges are rounded to odd eighths: a nonzero 14-bit fraction
 // raises the low eighth bit. Ordinary floor() drops this hardware
 // sticky bit and can leave visible cracks between adjoining triangles.
+ivec4 edgeEighths(ivec4 value) {
+    return ((value >> 13) & ~1) | ivec4(notEqual((value >> 1) & 8191, ivec4(0)));
+}
 int edgeEighth(int value) {
     uint x = uint(value);
     int eighth = (value >> 13) & ~1;
     if (((x >> 1u) & 8191u) != 0u) eighth |= 1;
     return eighth;
 }
-uint getByte(uint a) {
-    uint w = versions.words[tmemBase + ((a & 4095u) >> 2u)];
-    return (w >> ((3u - (a & 3u)) * 8u)) & 255u;
+uvec4 tmemWords(uvec4 a) {
+    a = tmemBase + ((a & 4095u) >> 2u);
+    return uvec4(versions.words[a.x], versions.words[a.y], versions.words[a.z], versions.words[a.w]);
 }
-// Packed TMEM reads avoid two storage-buffer loads for adjacent bytes.
-uint getHalfword(uint a) {
-    uint first = versions.words[tmemBase + ((a & 4095u) >> 2u)];
-    uint lane = a & 3u;
-    if (lane != 3u)
-        return (first >> ((2u - lane) * 8u)) & 65535u;
-    uint second = versions.words[tmemBase + (((a + 1u) & 4095u) >> 2u)];
-    return ((first & 255u) << 8u) | (second >> 24u);
-}
-int tileCoordinate(int coordinate, uint config, int limit) {
+uvec4 tmemHalfwords(uvec4 words, uvec4 a) { return (words >> ((~a & 2u) * 8u)) & 65535u; }
+uvec4 tmemBytes(uvec4 words, uvec4 a) { return (words >> ((~a & 3u) * 8u)) & 255u; }
+// Clamp before mask/mirror, for a texel and its neighbor.
+ivec2 tileCoordinates(ivec2 coordinate, uint config, uint bounds) {
     uint maskBits = min((config >> 4u) & 15u, 10u);
-    bool clampEnabled = ((config >> 9u) & 1u) != 0u || maskBits == 0u;
-    if (clampEnabled)
-        coordinate = clamp(coordinate, 0, limit);
-    if (maskBits != 0u) {
-        int mask = int((1u << maskBits) - 1u);
-        bool mirror = ((config >> 8u) & 1u) != 0u;
-        int value = coordinate & mask;
-        if (mirror && ((coordinate >> int(maskBits)) & 1) != 0)
-            value = mask - value;
-        return value;
-    }
-    return coordinate;
+    if (((config >> 9u) & 1u) != 0u || maskBits == 0u)
+        coordinate = clamp(coordinate, 0, max(0, (int(bounds >> 12u) - int(bounds & 4095u)) / 4));
+    if (maskBits == 0u) return coordinate;
+    int mask = int((1u << maskBits) - 1u);
+    ivec2 mirrored = ivec2(((config >> 8u) & 1u) != 0u ? mask : 0) * ((coordinate >> int(maskBits)) & 1);
+    return (coordinate & mask) ^ mirrored;
 }
-// A palette lookup is selected by OtherModes.TLUT enable, not by the
-// tile-format field alone. The upper half of TMEM stores four copies of
-// each 16-bit palette entry, one copy for each texture bank.
-vec4 paletteTexel(uint index) {
-    uint address = 2048u + (index & 255u) * 8u;
-    uint packed = getHalfword(address);
-    if (((d.modesHi >> 14u) & 1u) != 0u)
-        return vec4(vec3(float(packed >> 8u) / 255.0), float(packed & 255u) / 255.0);
-    return vec4(float((packed >> 11u) & 31u) / 31.0,
-                float((packed >> 6u) & 31u) / 31.0,
-                float((packed >> 1u) & 31u) / 31.0, float(packed & 1u));
+float tileShift(uint config) {
+    uint shift = config & 15u;
+    return shift == 0u ? 1.0 : shift > 10u ? float(1u << (16u - shift)) : 1.0 / float(1u << shift);
 }
-struct TileParams {
-    uint configS, configT;
-    uint line, base, format, size, palette;
-    int limitS, limitT;
-    float shiftS, shiftT, originS, originT;
-};
-TileParams tileParams(bool second) {
-    TileParams tile;
-    tile.configS = second ? CMD(48) : d.tileS;
-    tile.configT = second ? CMD(49) : d.tileT;
-    uint boundsS = second ? CMD(50) : d.tileBoundsS;
-    uint boundsT = second ? CMD(51) : d.tileBoundsT;
-    tile.limitS = max(0, (int(boundsS >> 12u) - int(boundsS & 4095u)) / 4);
-    tile.limitT = max(0, (int(boundsT >> 12u) - int(boundsT & 4095u)) / 4);
-    tile.originS = float(boundsS & 4095u) / 4.0;
-    tile.originT = float(boundsT & 4095u) / 4.0;
-    uint shiftS = tile.configS & 15u;
-    uint shiftT = tile.configT & 15u;
-    tile.shiftS = shiftS == 0u ? 1.0 :
-        shiftS > 10u ? float(1u << (16u - shiftS)) : 1.0 / float(1u << shiftS);
-    tile.shiftT = shiftT == 0u ? 1.0 :
-        shiftT > 10u ? float(1u << (16u - shiftT)) : 1.0 / float(1u << shiftT);
-    tile.line = second ? CMD(44) : d.tileLine;
-    tile.base = second ? CMD(45) : d.tileTmem;
-    tile.format = second ? CMD(46) : d.tileFormat;
-    tile.size = second ? CMD(47) : d.tileSize;
-    tile.palette = second ? CMD(52) : (d.flags & 15u);
-    return tile;
-}
-// Sample the already mapped texture coordinate: four bilinear taps reuse
-// only two S and two T clamp/mask/mirror results.
-vec4 texelMapped(int s, int t, TileParams tile) {
-    // Tile.Line counts 64-bit TMEM words even for planar RGBA32.
-    // Each of its RG and BA planes advances by the full line stride.
-    uint rowBytes = tile.line * 8u;
-    uint bytesPerTexel = tile.size >= 2u ? 2u : 1u;
-    uint a = tile.base * 8u + uint(max(t, 0)) * rowBytes +
-             (tile.size == 0u ? uint(max(s, 0)) / 2u : uint(max(s, 0)) * bytesPerTexel);
-    if ((t & 1) != 0) a ^= 4u;
-    bool lookupEnabled = (d.modesHi & 0x8000u) != 0u;
-    if (lookupEnabled) {
-        // TLUT index addressing depends on both tile size and format.
-        // The hardware texture-LUT decoder uses this 16-entry selection.
-        uint mode = (tile.size << 2u) | ((tile.format + 2u) & 3u);
-        uint offset = mode <= 2u ? uint(max(s, 0)) >> 1u :
-                      mode <= 7u || mode == 11u || mode == 15u ? uint(max(s, 0)) :
-                      uint(max(s, 0)) * 2u;
-        uint indexAddress = tile.base * 8u + uint(max(t, 0)) * rowBytes + offset;
-        if ((t & 1) != 0) indexAddress ^= 4u;
-        // Indexed texels occupy the lower TMEM banks; palette entries live
-        // exclusively in the upper banks, with four copies of each entry.
-        indexAddress &= 2047u;
-        if (mode <= 3u) {
-            uint packedIndex = getByte(indexAddress);
-            uint nibble = (s & 1) == 0 ? packedIndex >> 4u : packedIndex & 15u;
-            return paletteTexel((tile.palette << 4u) | nibble);
-        }
-        if (mode <= 7u || mode == 11u || mode == 15u)
-            return paletteTexel(getByte(indexAddress));
-        uint packedIndex = (getByte(indexAddress) << 8u) |
-                            getByte((indexAddress + 1u) & 2047u);
-        return paletteTexel(packedIndex >> 8u);
-    }
-    if (tile.size == 0u) {
-        uint b0 = getByte(a);
-        uint nibble = (s & 1) == 0 ? (b0 >> 4u) : (b0 & 15u);
-        if (tile.format == 2u || tile.format == 0u) {
-            float intensity = float(tile.palette * 16u + nibble) / 255.0;
-            return vec4(intensity);
-        }
-        if (tile.format == 3u)
-            return vec4(vec3(float(nibble >> 1u) / 7.0), float(nibble & 1u));
-        float intensity = float(nibble) / 15.0;
-        return vec4(intensity);
-    }
-    if (tile.format == 1u && tile.size == 2u) {
-        // YUV16 shares U and V between a pair of adjacent Y samples.
-        // All three YUV bytes are in the same aligned TMEM word.
-        uint pairAddress = a & ~3u;
-        uint packed = versions.words[tmemBase + ((pairAddress & 4095u) >> 2u)];
-        float u = float(packed >> 24u) - 128.0;
-        float v = float((packed >> 8u) & 255u) - 128.0;
-        float y = float((a & 2u) == 0u ? (packed >> 16u) & 255u : packed & 255u);
-        int k0 = int(CMD(62) << 23u) >> 23;
-        int k1 = int((CMD(62) >> 9u) << 23u) >> 23;
-        int k2 = int(CMD(63) << 23u) >> 23;
-        int k3 = int((CMD(63) >> 9u) << 23u) >> 23;
-        vec3 color = clamp(vec3(y + float(k0) * v * (1.0 / 128.0),
-                                y + float(k1) * u * (1.0 / 128.0) + float(k2) * v * (1.0 / 128.0),
-                                y + float(k3) * u * (1.0 / 128.0)) / 255.0, 0.0, 1.0);
-        return vec4(color, 1.0);
-    }
-    if (tile.format == 0u && tile.size == 2u) {
-        uint packed = getHalfword(a);
-        return vec4(float((packed >> 11u) & 31u) / 31.0,
-                    float((packed >> 6u) & 31u) / 31.0,
-                    float((packed >> 1u) & 31u) / 31.0, float(packed & 1u));
-    }
-    if (tile.format == 0u && tile.size == 3u) {
-        // RDP RGBA32 stores R/G in low TMEM and B/A in high TMEM.
-        // All RGBA32 addresses are even: base and line strides are
-        // multiples of 8, with a two-byte texel stride.
-        uint low = a & 2047u;
-        uint rg = getHalfword(low);
-        uint ba = getHalfword(low + 2048u);
-        return vec4(float(rg >> 8u), float(rg & 255u),
-                    float(ba >> 8u), float(ba & 255u)) / 255.0;
-    }
-    if (tile.format == 3u && tile.size == 2u) {
-        uint packed = getHalfword(a);
-        return vec4(vec3(float(packed >> 8u) / 255.0), float(packed & 255u) / 255.0);
-    }
-    uint b0 = getByte(a);
-    if (tile.format == 3u && tile.size == 1u)
-        return vec4(vec3(float(b0 >> 4u) / 15.0), float(b0 & 15u) / 15.0);
-    if (tile.format == 4u) {
-        float intensity = float(b0) / 255.0;
-        return vec4(intensity);
-    }
-    if ((tile.format == 2u || tile.format == 0u) && tile.size == 1u) {
-        float intensity = float(b0) / 255.0;
-        return vec4(intensity);
-    }
-    return vec4(0.0);
-}
-vec4 texelPoint(float fs, float ft, TileParams tile) {
-    // Clamp before mask/mirror; retain the original point sample mapping.
-    int s = tileCoordinate(int(floor(fs)), tile.configS, tile.limitS);
-    int t = tileCoordinate(int(floor(ft)), tile.configT, tile.limitT);
-    return texelMapped(s, t, tile);
-}
-vec4 sampleTexel(float ss, float tt, TileParams tile, bool second) {
+vec4 sampleTexel(float ss, float tt, bool second) {
+    uint configS = second ? CMD(48u) : DRAW_TILE_S;
+    uint configT = second ? CMD(49u) : DRAW_TILE_T;
+    uint boundsS = second ? CMD(50u) : DRAW_TILE_BOUNDS_S;
+    uint boundsT = second ? CMD(51u) : DRAW_TILE_BOUNDS_T;
     // RDP texture coordinates have five fractional bits.
     float fs = ss / 32.0;
     float ft = tt / 32.0;
-    fs *= tile.shiftS;
-    ft *= tile.shiftT;
-    fs -= tile.originS;
-    ft -= tile.originT;
+    fs *= tileShift(configS);
+    ft *= tileShift(configT);
+    fs -= float(boundsS & 4095u) / 4.0;
+    ft -= float(boundsT & 4095u) / 4.0;
 
     // Copy cycle bypasses filtering and samples the source texel directly.
-    if (((d.modesHi >> 20u) & 3u) == 2u) return texelPoint(fs, ft, tile);
     // OtherModes high bits 13 and 12 are sample_type and mid_texel;
     // bilerp0/bilerp1 are independent bits 11 and 10. In one-cycle
     // mode, the second set of combiner/texture settings is active.
-    uint cycle = (d.modesHi >> 20u) & 3u;
+    uint cycle = (DRAW_MODES_HI >> 20u) & 3u;
     uint bilerpBit = second ? 10u : cycle == 1u ? 11u : 10u;
-    bool sampleType = ((d.modesHi >> 13u) & 1u) != 0u;
-    bool bilerp = ((d.modesHi >> bilerpBit) & 1u) != 0u;
-    if (!sampleType || !bilerp) return texelPoint(fs, ft, tile);
+    bool filtered = cycle != 2u && ((DRAW_MODES_HI >> 13u) & 1u) != 0u && ((DRAW_MODES_HI >> bilerpBit) & 1u) != 0u;
 
     // RDP texel centers are at integer S/T coordinates, not at the
     // half-texel positions used by ordinary graphics texture samplers.
     // Its optional midpoint correction uses all four texels only when
     // both fractional components equal 0.5.
-    float u = fract(fs);
-    float v = fract(ft);
-    int s0 = tileCoordinate(int(floor(fs)), tile.configS, tile.limitS);
-    int s1 = tileCoordinate(int(floor(fs + 1.0)), tile.configS, tile.limitS);
-    int t0 = tileCoordinate(int(floor(ft)), tile.configT, tile.limitT);
-    int t1 = tileCoordinate(int(floor(ft + 1.0)), tile.configT, tile.limitT);
-    // RDP three-point filtering consumes only three texels for either
-    // triangular half. The fourth texel is needed exclusively by the
-    // optional midpoint correction; never fetch both diagonal corners
-    // for an ordinary filtered pixel.
-    vec4 c10 = texelMapped(s1, t0, tile);
-    vec4 c01 = texelMapped(s0, t1, tile);
-    bool midTexel = ((d.modesHi >> 12u) & 1u) != 0u;
-    if (midTexel && abs(u - 0.5) < 0.015625 && abs(v - 0.5) < 0.015625) {
-        vec4 c00 = texelMapped(s0, t0, tile);
-        vec4 c11 = texelMapped(s1, t1, tile);
-        return (c00 + c10 + c01 + c11) * 0.25;
+    vec2 weights = vec2(fract(fs), fract(ft));
+    bool middle = filtered && ((DRAW_MODES_HI >> 12u) & 1u) != 0u &&
+        abs(weights.x - 0.5) < 0.015625 && abs(weights.y - 0.5) < 0.015625;
+    ivec2 columns = tileCoordinates(ivec2(floor(vec2(fs, filtered ? fs + 1.0 : fs))), configS, boundsS);
+    ivec2 rows = tileCoordinates(ivec2(floor(vec2(ft, filtered ? ft + 1.0 : ft))), configT, boundsT);
+    // RDP three-point filtering consumes only the three texels of either
+    // triangular half: its corner first, then the two beside the diagonal.
+    // The last texel serves the midpoint correction only.
+    if (weights.x + weights.y > 1.0) {
+        weights = 1.0 - weights;
+        columns = columns.yx;
+        rows = rows.yx;
     }
-    if (u + v <= 1.0) {
-        vec4 c00 = texelMapped(s0, t0, tile);
-        return c00 + u * (c10 - c00) + v * (c01 - c00);
+    if (!filtered) weights = vec2(0.0);
+    uvec4 texS = uvec4(max(columns.xyxy, 0));
+    uvec4 texT = uvec4(max(rows.xxyy, 0));
+
+    uint line = second ? CMD(44u) : DRAW_TILE_LINE;
+    uint base = second ? CMD(45u) : DRAW_TILE_TMEM;
+    uint format = second ? CMD(46u) : DRAW_TILE_FORMAT;
+    uint size = second ? CMD(47u) : DRAW_TILE_SIZE;
+    uint palette = second ? CMD(52u) : (DRAW_FLAGS & 15u);
+    // A palette lookup is selected by OtherModes.TLUT enable, not by the
+    // tile-format field alone. TLUT index addressing depends on both tile
+    // size and format, with the hardware decoder's 16-entry selection.
+    bool lookup = (DRAW_MODES_HI & 0x8000u) != 0u;
+    uint mode = (size << 2u) | ((format + 2u) & 3u);
+    bool nibbles = lookup ? mode <= 3u : size == 0u;
+    bool halves = lookup ? mode <= 2u : size == 0u;
+    bool pairs = lookup ? mode > 7u && mode != 11u && mode != 15u : size >= 2u;
+    // Tile.Line counts 64-bit TMEM words even for planar RGBA32.
+    // Each of its RG and BA planes advances by the full line stride.
+    uvec4 address = base * 8u + texT * (line * 8u) + ((texS << (pairs ? 1u : 0u)) >> (halves ? 1u : 0u));
+    address ^= (texT & 1u) << 2u;
+    // Indexed texels occupy the lower TMEM banks; palette entries live
+    // exclusively in the upper banks, with four copies of each entry.
+    // RGBA32 stores R/G in low TMEM and B/A in high TMEM.
+    bool planar = !lookup && format == 0u && size == 3u;
+    if (lookup || planar) address &= 2047u;
+    uvec4 words = tmemWords(address);
+    uvec4 raw = !lookup && size >= 2u ? tmemHalfwords(words, address) : tmemBytes(words, address);
+    if (nibbles) raw = (raw >> ((~texS & 1u) * 4u)) & 15u;
+    if (lookup || planar) {
+        uvec4 upper = lookup ? 2048u + ((nibbles ? raw | (palette << 4u) : raw) & 255u) * 8u : address + 2048u;
+        uvec4 entries = tmemHalfwords(tmemWords(upper), upper);
+        raw = lookup ? entries : (raw << 16u) | entries;
     }
-    vec4 c11 = texelMapped(s1, t1, tile);
-    return c11 + (1.0 - u) * (c01 - c11) + (1.0 - v) * (c10 - c11);
+    // Every format is four fields of the raw texel: a shift and a largest value each.
+    uvec4 shifts = uvec4(0u);
+    uvec4 limits = uvec4(255u);
+    if (lookup ? ((DRAW_MODES_HI >> 14u) & 1u) == 0u : format == 0u && size == 2u) {
+        shifts = uvec4(11u, 6u, 1u, 0u);
+        limits = uvec4(31u, 31u, 31u, 1u);
+    } else if (lookup || (format == 3u && size == 2u)) {
+        shifts = uvec4(8u, 8u, 8u, 0u);
+    } else if (planar) {
+        shifts = uvec4(24u, 16u, 8u, 0u);
+    } else if (size == 0u) {
+        if (format == 2u || format == 0u) raw += palette * 16u;
+        else if (format == 3u) {
+            shifts = uvec4(1u, 1u, 1u, 0u);
+            limits = uvec4(7u, 7u, 7u, 1u);
+        } else limits = uvec4(15u);
+    } else if (format == 3u && size == 1u) {
+        shifts = uvec4(4u, 4u, 4u, 0u);
+        limits = uvec4(15u);
+    } else if (format == 4u) {
+        raw = tmemBytes(words, address);
+    } else if (size != 1u || (format != 0u && format != 2u)) {
+        raw = uvec4(0u);
+    }
+    vec4 red = vec4((raw >> shifts.x) & limits.x) / float(limits.x);
+    vec4 green = vec4((raw >> shifts.y) & limits.y) / float(limits.y);
+    vec4 blue = vec4((raw >> shifts.z) & limits.z) / float(limits.z);
+    vec4 alpha = vec4((raw >> shifts.w) & limits.w) / float(limits.w);
+    if (!lookup && format == 1u && size == 2u) {
+        // YUV16 shares U and V between a pair of adjacent Y samples.
+        // All three YUV bytes are in the same aligned TMEM word.
+        vec4 u = vec4(words >> 24u) - 128.0;
+        vec4 v = vec4((words >> 8u) & 255u) - 128.0;
+        vec4 y = vec4((words >> ((~address & 2u) * 8u)) & 255u);
+        int k0 = int(CMD(62u) << 23u) >> 23;
+        int k1 = int((CMD(62u) >> 9u) << 23u) >> 23;
+        int k2 = int(CMD(63u) << 23u) >> 23;
+        int k3 = int((CMD(63u) >> 9u) << 23u) >> 23;
+        red = clamp((y + float(k0) * v * (1.0 / 128.0)) / 255.0, 0.0, 1.0);
+        green = clamp((y + float(k1) * u * (1.0 / 128.0) + float(k2) * v * (1.0 / 128.0)) / 255.0, 0.0, 1.0);
+        blue = clamp((y + float(k3) * u * (1.0 / 128.0)) / 255.0, 0.0, 1.0);
+        alpha = vec4(1.0);
+    }
+    if (middle)
+        return vec4(dot(red, vec4(0.25)), dot(green, vec4(0.25)), dot(blue, vec4(0.25)), dot(alpha, vec4(0.25)));
+    vec4 first = vec4(red.x, green.x, blue.x, alpha.x);
+    return first + weights.x * (vec4(red.y, green.y, blue.y, alpha.y) - first) +
+        weights.y * (vec4(red.z, green.z, blue.z, alpha.z) - first);
 }
 // N64 color combiner: RGB and alpha each compute (A - B) * C + D.
 // In one-cycle mode, the second set of mux fields is the active set.
-float currentNoise = 0.0;
+// The native pixel being drawn, for the noise input.
+uint noiseX, noiseY;
+float noiseInput() {
+    // Noise is part of the original RDP pixel state, not a new random
+    // value for every enhanced sample of that pixel.
+    uint seed = noiseX * 1664525u + noiseY * 1013904223u + 0x9e3779b9u;
+    seed ^= seed >> 16u;
+    seed *= 2246822519u;
+    return float((seed >> 24u) & 255u) / 255.0;
+}
 float currentLodFraction = 0.0;
 vec4 unpackRGBA(uint word) {
     return vec4(float((word >> 24u) & 255u), float((word >> 16u) & 255u),
@@ -1088,42 +940,31 @@ vec4 framebufferRGBA(uint pixel, uint size) {
                 float((pixel >> 6u) & 31u) / 31.0,
                 float((pixel >> 1u) & 31u) / 31.0, float(pixel & 1u));
 }
-vec3 blenderColor(uint selector, vec4 incoming, vec4 memoryColor, vec4 blendColor, vec4 fogColor) {
-    if (selector == 0u) return incoming.rgb;
-    if (selector == 1u) return memoryColor.rgb;
-    if (selector == 2u) return blendColor.rgb;
-    return fogColor.rgb;
-}
-float blenderAlpha(uint selector, float pixelAlpha, float shadeAlpha, float fogAlpha) {
-    if (selector == 0u) return pixelAlpha;
-    if (selector == 1u) return fogAlpha;
-    if (selector == 2u) return shadeAlpha;
-    return 0.0;
-}
 // Blender cycle 0 is the GBL_c1 field (bits 31..18 step 4); cycle 1 is GBL_c2.
 // 1-cycle mode uses cycle 0, unlike the combiner, which uses its cycle 1.
 // Only the final cycle of a non-forced blend normalizes by (A + B); the first
 // cycle of 2-cycle mode and every FORCE_BL blend are plain P*A + M*B.
+vec3 blendColorInput(uint select, vec3 incoming, vec3 memoryColor, vec3 blendColor, vec3 fogColor) {
+    vec3 low = mix(incoming, memoryColor, bvec3((select & 1u) != 0u));
+    vec3 high = mix(blendColor, fogColor, bvec3((select & 1u) != 0u));
+    return mix(low, high, bvec3((select & 2u) != 0u));
+}
 vec4 blendCycle(uint cycle, bool normalize, vec4 incoming, vec4 memoryColor, vec4 blendColor, vec4 fogColor, float shadeAlpha) {
-    uint p = (d.modesLo >> (cycle == 0u ? 30u : 28u)) & 3u;
-    uint a = (d.modesLo >> (cycle == 0u ? 26u : 24u)) & 3u;
-    uint m = (d.modesLo >> (cycle == 0u ? 22u : 20u)) & 3u;
-    uint b = (d.modesLo >> (cycle == 0u ? 18u : 16u)) & 3u;
-    float av = blenderAlpha(a, incoming.a, shadeAlpha, fogColor.a);
-    float bv = b == 0u ? 1.0 - av : b == 1u ? memoryColor.a : b == 2u ? 1.0 : 0.0;
-    vec3 pc = blenderColor(p, incoming, memoryColor, blendColor, fogColor);
-    vec3 mc = blenderColor(m, incoming, memoryColor, blendColor, fogColor);
-    vec3 blended = pc * av + mc * bv;
-    if (normalize) {
-        float sum = av + bv;
-        blended = sum > 0.0 ? blended / sum : incoming.rgb;
-    }
+    uint mux = DRAW_MODES_LO >> (cycle == 0u ? 18u : 16u);
+    vec4 alphas = vec4(equal(uvec4((mux >> 8u) & 3u), uvec4(0u, 1u, 2u, 3u)));
+    float av = dot(alphas, vec4(incoming.a, fogColor.a, shadeAlpha, 0.0));
+    alphas = vec4(equal(uvec4(mux & 3u), uvec4(0u, 1u, 2u, 3u)));
+    float bv = dot(alphas, vec4(1.0 - av, memoryColor.a, 1.0, 0.0));
+    vec3 blended = blendColorInput((mux >> 12u) & 3u, incoming.rgb, memoryColor.rgb, blendColor.rgb, fogColor.rgb) * av +
+        blendColorInput((mux >> 4u) & 3u, incoming.rgb, memoryColor.rgb, blendColor.rgb, fogColor.rgb) * bv;
+    float sum = av + bv;
+    if (normalize) blended = sum > 0.0 ? blended / sum : incoming.rgb;
     return vec4(clamp(blended, 0.0, 1.0), incoming.a);
 }
 // A blender cycle reads memory color when P or M selects it (selector 1).
 bool blendCycleReadsMemory(uint cycle) {
     uint shift = cycle == 0u ? 0u : 2u;
-    return ((d.modesLo >> (30u - shift)) & 3u) == 1u || ((d.modesLo >> (22u - shift)) & 3u) == 1u;
+    return ((DRAW_MODES_LO >> (30u - shift)) & 3u) == 1u || ((DRAW_MODES_LO >> (22u - shift)) & 3u) == 1u;
 }
 vec3 colorMux(uint select, uint operand, vec4 combined, vec4 texel, vec4 texel1, vec4 shade,
               vec4 primitive, vec4 environment) {
@@ -1135,15 +976,15 @@ vec3 colorMux(uint select, uint operand, vec4 combined, vec4 texel, vec4 texel1,
     if (select == 5u) return environment.rgb;
     if (operand == 0u) {
         if (select == 6u) return vec3(1.0);
-        if (select == 7u) return vec3(currentNoise);
+        if (select == 7u) return vec3(noiseInput());
     }
     if (operand == 1u) {
-        if (select == 6u) return unpackRGBA(CMD(56)).rgb; // KEY_CENTER
-        if (select == 7u) return vec3(float(int(CMD(59) << 23u) >> 23) / 255.0); // K4
+        if (select == 6u) return unpackRGBA(CMD(56u)).rgb; // KEY_CENTER
+        if (select == 7u) return vec3(float(int(CMD(59u) << 23u) >> 23) / 255.0); // K4
     }
     if (operand == 3u && select == 6u) return vec3(1.0);
     if (operand == 2u) {
-        if (select == 6u) return unpackRGBA(CMD(57)).rgb; // KEY_SCALE
+        if (select == 6u) return unpackRGBA(CMD(57u)).rgb; // KEY_SCALE
         if (select == 7u) return vec3(combined.a);
         if (select == 8u) return vec3(texel.a);
         if (select == 9u) return vec3(texel1.a);
@@ -1151,8 +992,8 @@ vec3 colorMux(uint select, uint operand, vec4 combined, vec4 texel, vec4 texel1,
         if (select == 11u) return vec3(shade.a);
         if (select == 12u) return vec3(environment.a);
         if (select == 13u) return vec3(currentLodFraction);
-        if (select == 14u) return vec3(float(CMD(55) & 255u) / 255.0);
-        if (select == 15u) return vec3(float(int(CMD(60) << 23u) >> 23) / 255.0); // K5
+        if (select == 14u) return vec3(float(CMD(55u) & 255u) / 255.0);
+        if (select == 15u) return vec3(float(int(CMD(60u) << 23u) >> 23) / 255.0); // K5
     }
     return vec3(0.0);
 }
@@ -1167,19 +1008,19 @@ float alphaMux(uint select, uint operand, vec4 combined, vec4 texel, vec4 texel1
     if (select == 3u) return primitive.a;
     if (select == 4u) return shade.a;
     if (select == 5u) return environment.a;
-    if (select == 6u) return operand == 2u ? float(CMD(55) & 255u) / 255.0 : 1.0;
+    if (select == 6u) return operand == 2u ? float(CMD(55u) & 255u) / 255.0 : 1.0;
     return 0.0;
 }
 vec4 combineCycle(uint cycle, vec4 combined, vec4 texel, vec4 texel1, vec4 shade,
                   vec4 primitive, vec4 environment) {
-    uint a = cycle == 0u ? (d.combineHi >> 20u) & 15u : (d.combineHi >> 5u) & 15u;
-    uint b = cycle == 0u ? (d.combineLo >> 28u) & 15u : (d.combineLo >> 24u) & 15u;
-    uint c = cycle == 0u ? (d.combineHi >> 15u) & 31u : d.combineHi & 31u;
-    uint e = cycle == 0u ? (d.combineLo >> 15u) & 7u : (d.combineLo >> 6u) & 7u;
-    uint aa = cycle == 0u ? (d.combineHi >> 12u) & 7u : (d.combineLo >> 21u) & 7u;
-    uint ab = cycle == 0u ? (d.combineLo >> 12u) & 7u : (d.combineLo >> 3u) & 7u;
-    uint ac = cycle == 0u ? (d.combineHi >> 9u) & 7u : (d.combineLo >> 18u) & 7u;
-    uint ad = cycle == 0u ? (d.combineLo >> 9u) & 7u : d.combineLo & 7u;
+    uint a = cycle == 0u ? (DRAW_COMBINE_HI >> 20u) & 15u : (DRAW_COMBINE_HI >> 5u) & 15u;
+    uint b = cycle == 0u ? (DRAW_COMBINE_LO >> 28u) & 15u : (DRAW_COMBINE_LO >> 24u) & 15u;
+    uint c = cycle == 0u ? (DRAW_COMBINE_HI >> 15u) & 31u : DRAW_COMBINE_HI & 31u;
+    uint e = cycle == 0u ? (DRAW_COMBINE_LO >> 15u) & 7u : (DRAW_COMBINE_LO >> 6u) & 7u;
+    uint aa = cycle == 0u ? (DRAW_COMBINE_HI >> 12u) & 7u : (DRAW_COMBINE_LO >> 21u) & 7u;
+    uint ab = cycle == 0u ? (DRAW_COMBINE_LO >> 12u) & 7u : (DRAW_COMBINE_LO >> 3u) & 7u;
+    uint ac = cycle == 0u ? (DRAW_COMBINE_HI >> 9u) & 7u : (DRAW_COMBINE_LO >> 18u) & 7u;
+    uint ad = cycle == 0u ? (DRAW_COMBINE_LO >> 9u) & 7u : DRAW_COMBINE_LO & 7u;
     vec3 rgb = (colorMux(a, 0u, combined, texel, texel1, shade, primitive, environment) -
                 colorMux(b, 1u, combined, texel, texel1, shade, primitive, environment)) *
                 colorMux(c, 2u, combined, texel, texel1, shade, primitive, environment) +
@@ -1191,13 +1032,10 @@ vec4 combineCycle(uint cycle, vec4 combined, vec4 texel, vec4 texel1, vec4 shade
     return clamp(vec4(rgb, alpha), 0.0, 1.0);
 }
 uint ditherValue(uint x, uint y, uint selector) {
-    const uint bayer[16] = uint[16](0u, 4u, 1u, 5u, 6u, 2u, 7u, 3u,
-                                   1u, 5u, 0u, 4u, 7u, 3u, 6u, 2u);
-    const uint magic[16] = uint[16](0u, 6u, 1u, 7u, 4u, 2u, 5u, 3u,
-                                   3u, 5u, 2u, 4u, 7u, 1u, 6u, 0u);
+    // Both 4x4 patterns, four bits a pixel: some GPUs build a table again for every pixel.
     uint index = ((y & 3u) << 2u) | (x & 3u);
-    if (selector == 0u) return magic[index];
-    if (selector == 1u) return bayer[index];
+    if (selector == 0u) return ((index < 8u ? 0x35247160u : 0x06174253u) >> ((index & 7u) * 4u)) & 7u;
+    if (selector == 1u) return ((index < 8u ? 0x37265140u : 0x26374051u) >> ((index & 7u) * 4u)) & 7u;
     if (selector == 2u) {
         uint noise = x * 1664525u + y * 1013904223u + 0x9e3779b9u;
         noise ^= noise >> 16u;
@@ -1228,10 +1066,7 @@ void storeColorByte(uint address, uint value) {
 uint expandDepth(uint encoded) {
     uint exponent = (encoded >> 11u) & 7u;
     uint mantissa = encoded & 2047u;
-    const uint shifts[8] = uint[8](6u, 5u, 4u, 3u, 2u, 1u, 0u, 0u);
-    const uint offsets[8] = uint[8](0u, 0x20000u, 0x30000u, 0x38000u,
-                                      0x3c000u, 0x3e000u, 0x3f000u, 0x3f800u);
-    return (mantissa << shifts[exponent]) + offsets[exponent];
+    return (mantissa << (6u - min(exponent, 6u))) + 0x40000u - (0x40000u >> exponent);
 }
 uint compressDepth(uint value) {
     uint exponent = 0u;
@@ -1260,8 +1095,8 @@ bool depthPass(uint mode, uint incoming, uint stored, uint tolerance,
     bool farther = incoming + tolerance >= stored;
     bool nearer = incoming <= stored + tolerance;
     bool maximum = stored == 0x3ffffu;
-    bool antialias = (d.modesLo & 8u) != 0u;
-    bool force = (d.modesLo & (1u << 14u)) != 0u;
+    bool antialias = (DRAW_MODES_LO & 8u) != 0u;
+    bool force = (DRAW_MODES_LO & (1u << 14u)) != 0u;
     blendRequired = force || (antialias && !overflow && farther);
     if (mode == 0u) return maximum || (overflow ? infront : nearer);
     if (mode == 1u) {
@@ -1286,144 +1121,125 @@ uint depthDelta(int gradX, int gradY) {
 uint compressDelta(uint value) {
     return uint(findMSB(max(value, 1u)));
 }
-// Depth state is evaluated before texturing when incoming coverage does not
-// depend on combiner alpha. Late evaluation remains for CVG_X_ALPHA draws.
-// No framebuffer, depth or coverage stores occur in this function.
+// The old pixel and depth are read once, before texturing. The test runs there too unless the
+// draw's coverage depends on its alpha. It lives through the whole texture and combiner work,
+// so it holds only what cannot be worked out again: registers are what smaller GPUs run out of.
 struct PixelDepthState {
-    uint address, auxIndex, oldCoverage, incomingCoverage;
-    uint depthAddress, depthLane, oldDepthWord, updatedZ, updatedDelta, zValue;
-    bool blendRequired, writeZ;
+    uint z;        // incoming Z, bits 18-22 log2 of its delta
+    uint coverage; // incoming, bits 4-7 old
+    uint stored;   // old Z, bits 18-22 its delta
+    bool blendRequired;
 #ifdef ENHANCED
-    uint previousColorSample, enhancedIndex, depthIndex;
-    ivec3 enhancedCoord, depthCoord;
+    uint previousColorSample;
 #endif
 };
-bool preparePixelDepth(uint nativeX, uint nativeY, uint x, uint y, uint scale,
-                       uint lane, uint coverage, float alpha, float dx, float dy,
-                       float subpixelX, float subpixelY, float edgeOffset,
-                       bool depthEnabled, bool primitiveZ, uint zMode,
-                       bool imageRead, uint depthNewDelta,
-                       float zBase, float zX, float zE, float zY,
-                       out PixelDepthState p) {
-    uint bytesPerPixel = d.size == 1u ? 1u : d.size == 2u ? 2u : 4u;
-    p.address = d.address + (nativeY * d.width + nativeX) * bytesPerPixel;
-    if (p.address > 8388608u - bytesPerPixel) return false;
-    p.auxIndex = p.address >> 1u;
-    p.incomingCoverage = coverage;
-    if ((d.modesLo & (1u << 12u)) != 0u)
-        p.incomingCoverage = uint(clamp(round(float(coverage) * alpha), 0.0, 8.0));
-    if (p.incomingCoverage == 0u) return false;
+uint colorAddress(uint nativeX, uint nativeY) {
+    return DRAW_ADDRESS + (nativeY * DRAW_WIDTH + nativeX) * (DRAW_SIZE == 1u ? 1u : DRAW_SIZE == 2u ? 2u : 4u);
+}
+uint depthAddress(uint nativeX, uint nativeY) {
+    return DRAW_DEPTH + (nativeY * DRAW_WIDTH + nativeX) * 2u;
+}
 #ifdef ENHANCED
-    uint subX = pairSubX;
-    uint subY = pairSubY;
-    uint enhancedIndex = (p.address >> 1u) * scale * scale + subY * scale + subX;
-    p.enhancedIndex = enhancedIndex;
-    p.enhancedCoord = enhancedPixel(enhancedIndex, imageSize(enhancedImage));
+uint enhancedIndex(uint address) {
+    uint scale = seg.tilesX;
+    return (address >> 1u) * scale * scale + pairSubY * scale + pairSubX;
+}
+#endif
+uint pixelZ(uint zIndex, bool primitiveZ, float dx, float dy, float subpixelX, float subpixelY, float edgeOffset) {
+    if (primitiveZ)
+        return (((DRAW_FLAGS >> 16u) & 32767u) << 3u) | (compressDelta(max(1u, (CMD(55u) >> 8u) & 65535u)) << 18u);
+    int gradX = int(CMD(zIndex + 1u));
+    int gradY = int(CMD(zIndex + 3u));
+    float z = float(int(CMD(zIndex)));
+    z += (dx + subpixelX) * float(gradX);
+    z += (dy + edgeOffset) * float(int(CMD(zIndex + 2u)));
+    z += (subpixelY - edgeOffset) * float(gradY);
+    return uint(clamp(z / 8192.0, 0.0, 262143.0)) | (compressDelta(depthDelta(gradX, gradY)) << 18u);
+}
+bool readPixelState(uint nativeX, uint nativeY, uint lane, bool depthEnabled, bool imageRead, inout PixelDepthState p) {
+    uint address = colorAddress(nativeX, nativeY);
+    if (address > 8388608u - (DRAW_SIZE == 1u ? 1u : DRAW_SIZE == 2u ? 2u : 4u)) return false;
+    uint oldCoverage = 7u;
+#ifdef ENHANCED
     // A read-only opaque draw does not need the previous enhanced color.
     // When image-read is enabled, the enhanced coverage supersedes native
     // coverage if it is initialized; fetch native coverage only for fallback.
     // Forced blending still needs the previous color without image-read.
     p.previousColorSample = 0u;
-    p.oldCoverage = 7u;
-    if (imageRead || (d.modesLo & (1u << 14u)) != 0u) {
-        p.previousColorSample = readEnhancedColor(lane, enhancedIndex, p.enhancedCoord);
+    if (imageRead || (DRAW_MODES_LO & (1u << 14u)) != 0u) {
+        p.previousColorSample = readEnhancedColor(lane, enhancedIndex(address));
         if (imageRead)
-            p.oldCoverage = (p.previousColorSample & 0x80u) != 0u ?
-                p.previousColorSample & 7u : loadCoverage(lane, p.auxIndex) & 7u;
+            oldCoverage = (p.previousColorSample & 0x80u) != 0u ?
+                p.previousColorSample & 7u : loadCoverage(lane, address >> 1u) & 7u;
     }
-    p.depthCoord = ivec3(0);
-    p.depthIndex = 0u;
 #else
     // 8-bit images always read back as fully covered (memory alpha 0xE0).
-    p.oldCoverage = imageRead && d.size != 1u ? (loadCoverage(lane, p.auxIndex) & 7u) : 7u;
+    if (imageRead && DRAW_SIZE != 1u) oldCoverage = loadCoverage(lane, address >> 1u) & 7u;
 #endif
-    p.blendRequired = (d.modesLo & (1u << 14u)) != 0u ||
-        ((d.modesLo & 8u) != 0u && p.oldCoverage + p.incomingCoverage < 8u);
-    p.depthAddress = 0u;
-    p.depthLane = 0u;
-    p.oldDepthWord = 0u;
-    p.updatedZ = 0u;
-    p.updatedDelta = 0u;
-    p.zValue = 0u;
-    p.writeZ = false;
+    p.coverage |= oldCoverage << 4u;
+    p.stored = 0u;
     if (!depthEnabled) return true;
-    if (primitiveZ) {
-        p.zValue = ((d.flags >> 16u) & 32767u) << 3u;
-    } else {
-        float z = zBase;
-        z += (dx + subpixelX) * zX;
-        z += (dy + edgeOffset) * zE;
-        z += (subpixelY - edgeOffset) * zY;
-        p.zValue = uint(clamp(z / 8192.0, 0.0, 262143.0));
-    }
-    p.depthAddress = d.depth + (nativeY * d.width + nativeX) * 2u;
-    if (p.depthAddress > 8388606u) return false;
-    // Write-only Z does not compare against the destination. In particular,
-    // avoid an enhanced depth image load (and its native fallback reads) when
-    // only updating Z. Native packed 16-bit Z still needs its companion word
-    // for combineWord(), but not the delta/expansion calculations.
-    p.writeZ = (d.modesLo & 0x20u) != 0u && zMode != 3u;
+    address = depthAddress(nativeX, nativeY);
+    if (address > 8388606u) return false;
+    if ((DRAW_MODES_LO & 0x10u) == 0u) return true;
 #ifdef ENHANCED
-    uint depthIndex = (p.depthAddress >> 1u) * scale * scale + subY * scale + subX;
-    p.depthIndex = depthIndex;
-    p.depthCoord = enhancedPixel(depthIndex, imageSize(enhancedDepthImage));
-#else
-    p.depthLane = (p.depthAddress >> 1u) & 1u;
-    if ((d.modesLo & 0x10u) != 0u || p.writeZ)
-        p.oldDepthWord = loadSlot2(p.depthAddress >> 2u);
+    // An initialized enhanced sample holds the exact Z and delta.
+    uint previousSample = readEnhancedDepth(lane, enhancedIndex(address));
+    if ((previousSample & 0x80000000u) != 0u) {
+        p.stored = previousSample & 0x7fffffu;
+    } else
 #endif
-    if ((d.modesLo & 0x10u) != 0u) {
-        uint previousZ;
-        uint storedDelta;
-#ifdef ENHANCED
-        uint previousSample = readEnhancedDepth(lane, depthIndex, p.depthCoord);
-        if ((previousSample & 0x80000000u) != 0u) {
-            // An initialized enhanced sample holds the exact Z and delta.
-            previousZ = previousSample & 0x3ffffu;
-            storedDelta = 1u << ((previousSample >> 18u) & 31u);
-        } else {
-            uint nativeDepthWord = loadSlot2(p.depthAddress >> 2u);
-            uint depthLane = (p.depthAddress >> 1u) & 1u;
-            uint nativeDepth = depthLane == 0u ? nativeDepthWord >> 16u : nativeDepthWord & 65535u;
-            previousZ = expandDepth(nativeDepth >> 2u);
-            uint deltaCode = ((nativeDepth & 3u) << 2u) |
-                ((loadDepthCoverage(lane, p.depthAddress >> 1u) >> 3u) & 3u);
-            storedDelta = 1u << deltaCode;
-        }
-#else
-        uint oldDepth = p.depthLane == 0u ? p.oldDepthWord >> 16u : p.oldDepthWord & 65535u;
-        previousZ = expandDepth(oldDepth >> 2u);
-        uint storedDeltaCode = ((oldDepth & 3u) << 2u) |
-            ((loadDepthCoverage(lane, p.depthAddress >> 1u) >> 3u) & 3u);
-        storedDelta = 1u << storedDeltaCode;
-#endif
-        uint tolerance = depthTolerance(depthNewDelta, storedDelta);
-        if (!depthPass(zMode, p.zValue, previousZ, tolerance, depthNewDelta,
-                       p.oldCoverage, p.incomingCoverage, p.blendRequired)) return false;
+    {
+        uint oldDepth = loadSlot2(address >> 2u);
+        oldDepth = ((address >> 1u) & 1u) == 0u ? oldDepth >> 16u : oldDepth & 65535u;
+        p.stored = expandDepth(oldDepth >> 2u) |
+            ((((oldDepth & 3u) << 2u) | ((loadDepthCoverage(lane, address >> 1u) >> 3u) & 3u)) << 18u);
     }
-    p.updatedDelta = compressDelta(depthNewDelta);
-    p.updatedZ = (compressDepth(p.zValue) << 2u) | (p.updatedDelta >> 2u);
     return true;
 }
-void drawOp() {
+bool testPixel(float alpha, bool depthEnabled, uint zMode, inout PixelDepthState p) {
+    uint incoming = p.coverage & 15u;
+    uint oldCoverage = p.coverage >> 4u;
+    if ((DRAW_MODES_LO & (1u << 12u)) != 0u)
+        incoming = uint(clamp(round(float(incoming) * alpha), 0.0, 8.0));
+    if (incoming == 0u) return false;
+    p.blendRequired = (DRAW_MODES_LO & (1u << 14u)) != 0u ||
+        ((DRAW_MODES_LO & 8u) != 0u && oldCoverage + incoming < 8u);
+    bool visible = true;
+    if (depthEnabled && (DRAW_MODES_LO & 0x10u) != 0u) {
+        uint newDelta = 1u << (p.z >> 18u);
+        uint tolerance = depthTolerance(newDelta, 1u << (p.stored >> 18u));
+        visible = depthPass(zMode, p.z & 0x3ffffu, p.stored & 0x3ffffu, tolerance, newDelta, oldCoverage, incoming, p.blendRequired);
+    }
+    p.coverage = incoming | (oldCoverage << 4u);
+    return visible;
+}
+uint highHalves(uint whole, uint fraction) { return (whole & 0xffff0000u) | (fraction >> 16u); }
+uint lowHalves(uint whole, uint fraction) { return (whole << 16u) | (fraction & 65535u); }
+uvec4 shadeWords(uint index) {
+    uvec2 high = uvec2(CMD(index), CMD(index + 1u));
+    uvec2 low = uvec2(CMD(index + 4u), CMD(index + 5u));
+    return uvec4(high.xxyy & uvec4(0xffff0000u, 65535u, 0xffff0000u, 65535u)) * uvec4(1u, 65536u, 1u, 65536u) |
+        ((low.xxyy >> uvec4(16u, 0u, 16u, 0u)) & 65535u);
+}
+void drawPixel(uint lane) {
 #ifdef ENHANCED
     // Enhanced samples are keyed by 16-bit address; 8-bit images render only
     // in the native pass (GPU.BuildResolveRegions forces it for them).
-    if (d.width == 0u || d.size < 2u || d.size > 3u || d.bottom <= d.top) return;
+    if (DRAW_WIDTH == 0u || DRAW_SIZE < 2u || DRAW_SIZE > 3u || DRAW_BOTTOM <= DRAW_TOP) return;
 #else
-    if (d.width == 0u || d.size < 1u || d.size > 3u || d.bottom <= d.top) return;
+    if (DRAW_WIDTH == 0u || DRAW_SIZE < 1u || DRAW_SIZE > 3u || DRAW_BOTTOM <= DRAW_TOP) return;
 #endif
-    uint startPixel = pairStart;
     uint scale = 1u;
 #ifdef ENHANCED
     scale = seg.tilesX;
     float factor = uintBitsToFloat(seg.tilesY);
 #endif
-    bool textureRectangle = d.opcode == 0x24u || d.opcode == 0x25u;
-    bool rectangle = textureRectangle || d.opcode == 0x36u;
+    bool textureRectangle = DRAW_OPCODE == 0x24u || DRAW_OPCODE == 0x25u;
+    bool rectangle = textureRectangle || DRAW_OPCODE == 0x36u;
     uint shadeIndex = 8u;
-    uint texIndex = 8u + (((d.opcode & 4u) != 0u) ? 16u : 0u);
-    uint zIndex = texIndex + (((d.opcode & 2u) != 0u) ? 16u : 0u);
+    uint texIndex = 8u + (((DRAW_OPCODE & 4u) != 0u) ? 16u : 0u);
+    uint zIndex = texIndex + (((DRAW_OPCODE & 2u) != 0u) ? 16u : 0u);
     // Only triangles carry edge-walker coefficients. Texture and fill
     // rectangles can execute thousands of times per tile without ever using
     // the eight edge command words, so do not fetch/decode them for rectangles.
@@ -1450,29 +1266,28 @@ void drawOp() {
         offsetSpan = (majorStep < 0) == flip;
         spanQuarter = offsetSpan ? 3 : 0;
     }
-    bool hasShade = !rectangle && (d.opcode & 4u) != 0u;
+    bool hasShade = !rectangle && (DRAW_OPCODE & 4u) != 0u;
     // A tile variant compiled without a feature serves only segments whose draws never
     // use it (RDPSegments.DrawFeatures): the feature's code is compiled out, not skipped.
 #ifdef NO_TEXTURE
     const bool hasTexture = false;
 #else
-    bool hasTexture = textureRectangle || (!rectangle && (d.opcode & 2u) != 0u);
+    bool hasTexture = textureRectangle || (!rectangle && (DRAW_OPCODE & 2u) != 0u);
 #endif
     // Only textured operations consume TMEM versions. Skip this storage-buffer
     // lookup for fills, shaded triangles without texture, and plain rectangles.
-    bool primitiveZ = (d.modesLo & 4u) != 0u;
+    bool primitiveZ = (DRAW_MODES_LO & 4u) != 0u;
 #ifdef NO_DEPTH
     const bool hasZ = false;
 #else
-    bool hasZ = (!rectangle && (d.opcode & 1u) != 0u) || primitiveZ;
+    bool hasZ = (!rectangle && (DRAW_OPCODE & 1u) != 0u) || primitiveZ;
 #endif
-    uint cycleType = (d.modesHi >> 20u) & 3u;
+    uint cycleType = (DRAW_MODES_HI >> 20u) & 3u;
 #ifdef NO_LOD_TILES
     const bool secondTile = false;
 #else
     bool secondTile = (drawFlags & 2u) != 0u;
 #endif
-    bool useNoise = (drawFlags & 4u) != 0u;
 #ifdef NO_LOD_TILES
     const bool useLod = false;
 #else
@@ -1480,53 +1295,29 @@ void drawOp() {
 #endif
     // Decode immutable texture state once per draw. Previously both pixels
     // fetched these parameters again for every first/second texture sample.
-    TileParams primaryTile, secondaryTile;
-    vec4 primitiveColor, environmentColor;
-    bool imageRead = (d.modesLo & (1u << 6u)) != 0u;
-    uint zMode = (d.modesLo >> 10u) & 3u;
+    bool imageRead = (DRAW_MODES_LO & (1u << 6u)) != 0u;
+    uint zMode = (DRAW_MODES_LO >> 10u) & 3u;
 
-    uint s0 = 0u, t0 = 0u, sx = 0u, tx = 0u, se = 0u, te = 0u, sy = 0u, ty = 0u;
-    uint w0 = 0u, wx = 0u, we = 0u, wy = 0u;
-    bool perspective = hasTexture && !textureRectangle && (d.modesHi & (1u << 19u)) != 0u;
+    bool perspective = hasTexture && !textureRectangle && (DRAW_MODES_HI & (1u << 19u)) != 0u;
 
 
     // Keep the original scalar interpolation order and fixed-point decoding,
     // but perform the command-word unpack only once for both pixel lanes.
-    vec4 shadeBase, shadeX;
-    vec4 shadeXFull, shadeE, shadeY;
-
-    float rectS, rectT, rectStepS, rectStepT;
-
-    bool depthEnabled = hasZ && (d.modesLo & 0x30u) != 0u &&
-        d.depth != 0u && cycleType < 2u;
-    uint depthNewDelta = 0u;
-    float zBase = 0.0, zX = 0.0, zE = 0.0, zY = 0.0;
-
-    bool earlyDepth = depthEnabled && (d.modesLo & 0x10u) != 0u &&
-        (d.modesLo & ((1u << 12u) | 3u)) == 0u &&
-        (d.modesHi & (1u << 8u)) == 0u;
-    bool constantsReady = false;
-#ifndef ENHANCED
-    // Both pixels in a word normally share four quarter-scanline boundaries.
-    // Retain the last row only; odd-width RDRAM words can cross a row boundary.
-    int edgeRow = -1;
-    int edgeLeft[4], edgeRight[4];
-    uint edgeRows = 0u;
-    int maxLeft = 0, minRight = 0, minLeft = 0, maxRight = 0;
-#endif
-    for (uint lane = 0u; lane < LANES; lane++) {
-        uint i = startPixel + lane;
+    bool depthEnabled = hasZ && (DRAW_MODES_LO & 0x30u) != 0u &&
+        DRAW_DEPTH != 0u && cycleType < 2u;
+    bool earlyDepth = depthEnabled && (DRAW_MODES_LO & 0x10u) != 0u &&
+        (DRAW_MODES_LO & ((1u << 12u) | 3u)) == 0u &&
+        (DRAW_MODES_HI & (1u << 8u)) == 0u;
+    do {
 #ifdef ENHANCED
-        if (i >= d.bottom * d.width * scale * scale) break;
         uint x = pairX + lane;
         uint y = pairY;
-        uint stride = d.width * scale;
+        uint stride = DRAW_WIDTH * scale;
         if (x >= stride) { x -= stride; y++; }
         // Enhanced samples are independently stored, not packed RDRAM words.
         // The last pair of an odd-width scanline must not enter the next row.
-        if (y != pairRow) continue;
-        if (x >= uint(ceil(float(d.width) * factor)) ||
-            y >= uint(ceil(float(d.bottom) * factor))) continue;
+        if (x >= uint(ceil(float(DRAW_WIDTH) * factor)) ||
+            y >= uint(ceil(float(DRAW_BOTTOM) * factor))) continue;
         float pixelX = (float(x) + 0.5) / factor;
         float pixelY = (float(y) + 0.5) / factor;
         uint nativeX = pairNativeX;
@@ -1537,19 +1328,19 @@ void drawOp() {
         float attributeX = pixelX - 0.5;
         float attributeY = pixelY - 0.5;
 #else
-        if (i >= d.bottom * d.width) break;
         uint x = pairX + lane;
         uint y = pairY;
-        if (x >= d.width) { x -= d.width; y++; }
+        if (x >= DRAW_WIDTH) { x -= DRAW_WIDTH; y++; }
+        if (y >= DRAW_BOTTOM) return;
         uint nativeX = x;
         uint nativeY = y;
         float pixelX = float(x);
         float pixelY = float(y);
 #endif
-        if (nativeY < d.top) continue;
-        if (nativeX < d.left || nativeX >= d.right ||
-            nativeX < d.scLeft || nativeX >= min(d.scRight, d.width) ||
-            nativeY < d.scTop || nativeY >= d.scBottom) continue;
+        if (nativeY < DRAW_TOP) continue;
+        if (nativeX < DRAW_LEFT || nativeX >= DRAW_RIGHT ||
+            nativeX < DRAW_SC_LEFT || nativeX >= min(DRAW_SC_RIGHT, DRAW_WIDTH) ||
+            nativeY < DRAW_SC_TOP || nativeY >= DRAW_SC_BOTTOM) continue;
         float dx = 0.0;
         float dy = 0.0;
         float texDx = 0.0;
@@ -1560,7 +1351,7 @@ void drawOp() {
         uint coverage = 8u;
         bool cvbit = rectangle;
         if (rectangle) {
-            if (nativeX < d.left || nativeX >= d.right || nativeY < d.top || nativeY >= d.bottom) continue;
+            if (nativeX < DRAW_LEFT || nativeX >= DRAW_RIGHT || nativeY < DRAW_TOP || nativeY >= DRAW_BOTTOM) continue;
             // Attributes are evaluated at the integer pixel (as for triangles): with
             // DsDx = 1, S lands exactly on texels; a half-texel offset would blend
             // every texel with its neighbour and reach past a tile's last texel.
@@ -1570,11 +1361,11 @@ void drawOp() {
             // not advance a rectangle's texel index partway through a native
             // pixel: copy/point-sampled sprites otherwise acquire horizontal
             // seams when fractional S/T values cross a texel boundary.
-            dx = float(nativeX) - float(d.left);
-            dy = float(nativeY) - float(d.top);
+            dx = float(nativeX) - float(DRAW_LEFT);
+            dy = float(nativeY) - float(DRAW_TOP);
 #else
-            dx = pixelX - float(d.left);
-            dy = pixelY - float(d.top);
+            dx = pixelX - float(DRAW_LEFT);
+            dy = pixelY - float(DRAW_TOP);
 #endif
             texDx = dx;
             texDy = dy;
@@ -1597,29 +1388,26 @@ void drawOp() {
                 // sample lattice. A very small triangle may cover a hardware
                 // point without covering any enhanced center. Preserve that
                 // coverage in the enhanced pixel containing the hardware point.
-                uint sampleX = pairSubX;
-                uint sampleY = pairSubY;
-                for (int sy = 0; sy < 4 && !covered; sy++) {
-                    if (uint(sy * int(scale) / 4) != sampleY) continue;
-                    int syQuarter = int(nativeY) * 4 + sy;
-                    if (syQuarter < yhQuarter || syQuarter >= ylQuarter) continue;
-                    int edgeMajor = edgeEighth(xhFixed + (syQuarter - yhBaseQuarter) * majorStep);
-                    int edgeMinor = edgeEighth(syQuarter < ymQuarter
-                        ? xmFixed + (syQuarter - yhBaseQuarter) * middleStep
-                        : xlFixed + (syQuarter - ymQuarter) * lowStep);
-                    int edgeLeft = flip ? edgeMajor : edgeMinor;
-                    int edgeRight = flip ? edgeMinor : edgeMajor;
-                    for (int sx = 0; sx < 2; sx++) {
-                        // Non-AA mode uses only the hardware's CVGBIT sample.
-                        if ((d.modesLo & 8u) == 0u && (sy != 0 || sx != 0)) continue;
-                        int xQuarter = (sx * 2 + (sy & 1));
-                        if (uint(xQuarter * int(scale) / 4) != sampleX) continue;
-                        int sampleEighth = int(nativeX) * 8 + xQuarter * 2;
-                        if (sampleEighth >= edgeLeft && sampleEighth < edgeRight) {
-                            covered = true;
-                            break;
-                        }
-                    }
+                ivec4 rows = int(nativeY) * 4 + ivec4(0, 1, 2, 3);
+                uvec4 valid = uvec4(equal(uvec4(0u, 1u, 2u, 3u) * scale / 4u, uvec4(pairSubY))) &
+                    uvec4(greaterThanEqual(rows, ivec4(yhQuarter))) & uvec4(lessThan(rows, ivec4(ylQuarter)));
+                // Non-AA mode uses only the hardware's CVGBIT sample.
+                bool antialias = (DRAW_MODES_LO & 8u) != 0u;
+                if (!antialias) valid.yzw = uvec3(0u);
+                if ((valid.x | valid.y | valid.z | valid.w) != 0u) {
+                    ivec4 major = edgeEighths(xhFixed + (rows - yhBaseQuarter) * majorStep);
+                    ivec4 minor = edgeEighths(mix(xlFixed + (rows - ymQuarter) * lowStep,
+                        xmFixed + (rows - yhBaseQuarter) * middleStep, lessThan(rows, ivec4(ymQuarter))));
+                    ivec4 first = int(nativeX) * 8 + ivec4(0, 2, 0, 2);
+                    ivec4 left = flip ? major : minor;
+                    ivec4 right = flip ? minor : major;
+                    uvec4 inside = uvec4(equal(uvec4(0u, 1u, 0u, 1u) * scale / 4u, uvec4(pairSubX))) &
+                        uvec4(greaterThanEqual(first, left)) & uvec4(lessThan(first, right));
+                    if (antialias)
+                        inside |= uvec4(equal(uvec4(2u, 3u, 2u, 3u) * scale / 4u, uvec4(pairSubX))) &
+                            uvec4(greaterThanEqual(first + 4, left)) & uvec4(lessThan(first + 4, right));
+                    inside &= valid;
+                    covered = (inside.x | inside.y | inside.z | inside.w) != 0u;
                 }
             }
             if (!covered) continue;
@@ -1644,36 +1432,31 @@ void drawOp() {
             // pixel pair, then derive the eight checkerboard sample bits.
             // A 32-bit 16bpp RDRAM word can straddle scanlines on odd widths:
             // reload the edges if the second lane changes Y.
-            if (edgeRow != int(y)) {
-                edgeRow = int(y);
-                edgeRows = 0u;
-                maxLeft = -2147483647;
-                minRight = 2147483647;
-                minLeft = 2147483647;
-                maxRight = -2147483647;
-                for (int sub = 0; sub < 4; sub++) {
-                    int yQuarter = int(y) * 4 + sub;
-                    if (yQuarter < yhQuarter || yQuarter >= ylQuarter) continue;
-                    int major = edgeEighth(xhFixed + (yQuarter - yhBaseQuarter) * majorStep);
-                    int minor = edgeEighth(yQuarter < ymQuarter
-                        ? xmFixed + (yQuarter - yhBaseQuarter) * middleStep
-                        : xlFixed + (yQuarter - ymQuarter) * lowStep);
-                    int left = flip ? major : minor;
-                    int right = flip ? minor : major;
-                    edgeLeft[sub] = left;
-                    edgeRight[sub] = right;
-                    edgeRows |= 1u << uint(sub);
-                    maxLeft = max(maxLeft, left);
-                    minRight = min(minRight, right);
-                    minLeft = min(minLeft, left);
-                    maxRight = max(maxRight, right);
-                }
+            ivec4 edgeLeft, edgeRight;
+            bvec4 edgeValid;
+            int maxLeft, minRight, minLeft, maxRight;
+            {
+                ivec4 rows = int(y) * 4 + ivec4(0, 1, 2, 3);
+                edgeValid = bvec4(uvec4(greaterThanEqual(rows, ivec4(yhQuarter))) & uvec4(lessThan(rows, ivec4(ylQuarter))));
+                ivec4 major = edgeEighths(xhFixed + (rows - yhBaseQuarter) * majorStep);
+                ivec4 minor = edgeEighths(mix(xlFixed + (rows - ymQuarter) * lowStep,
+                    xmFixed + (rows - yhBaseQuarter) * middleStep, lessThan(rows, ivec4(ymQuarter))));
+                edgeLeft = flip ? major : minor;
+                edgeRight = flip ? minor : major;
+                ivec4 low = mix(ivec4(2147483647), edgeLeft, edgeValid);
+                ivec4 high = mix(ivec4(-2147483647), edgeLeft, edgeValid);
+                minLeft = min(min(low.x, low.y), min(low.z, low.w));
+                maxLeft = max(max(high.x, high.y), max(high.z, high.w));
+                low = mix(ivec4(2147483647), edgeRight, edgeValid);
+                high = mix(ivec4(-2147483647), edgeRight, edgeValid);
+                minRight = min(min(low.x, low.y), min(low.z, low.w));
+                maxRight = max(max(high.x, high.y), max(high.z, high.w));
             }
-            if (edgeRows == 0u) continue;
+            if (!any(edgeValid)) continue;
             int pixelEighth = int(x) * 8;
             // Interior pixels take no individual sample tests. All four
             // subscanlines must exist and cover samples [0..6] for this path.
-            if (edgeRows == 15u && pixelEighth >= maxLeft &&
+            if (all(edgeValid) && pixelEighth >= maxLeft &&
                 pixelEighth + 6 < minRight) {
                 coverage = 8u;
                 cvbit = true;
@@ -1681,15 +1464,11 @@ void drawOp() {
                 // This conservative bound rejects only pixels that cannot
                 // contain any checkerboard sample on any valid quarter-row.
                 if (pixelEighth + 6 < minLeft || pixelEighth >= maxRight) continue;
-                uint mask = 0u;
-                for (int sub = 0; sub < 4; sub++) {
-                    if ((edgeRows & (1u << uint(sub))) == 0u) continue;
-                    int first = pixelEighth + (sub & 1) * 2;
-                    int left = edgeLeft[sub];
-                    int right = edgeRight[sub];
-                    mask |= uint(first >= left && first < right) << uint(sub * 2);
-                    mask |= uint(first + 4 >= left && first + 4 < right) << uint(sub * 2 + 1);
-                }
+                ivec4 first = pixelEighth + ivec4(0, 2, 0, 2);
+                uvec4 inside = uvec4(edgeValid) & uvec4(greaterThanEqual(first, edgeLeft)) & uvec4(lessThan(first, edgeRight));
+                uvec4 second = uvec4(edgeValid) & uvec4(greaterThanEqual(first + 4, edgeLeft)) & uvec4(lessThan(first + 4, edgeRight));
+                uvec4 bits = (inside | (second << 1u)) << uvec4(0u, 2u, 4u, 6u);
+                uint mask = bits.x | bits.y | bits.z | bits.w;
                 if (mask == 0u) continue;
                 coverage = uint(bitCount(mask));
                 cvbit = (mask & 1u) != 0u;
@@ -1700,7 +1479,7 @@ void drawOp() {
                     subpixelY = float(firstRow) * 0.25;
                 }
             }
-            if ((d.modesLo & 8u) == 0u && !cvbit) continue;
+            if ((DRAW_MODES_LO & 8u) == 0u && !cvbit) continue;
             // A span's interpolants are based on the major edge at the
             // selected quarter-row, not the geometric centroid of covered
             // samples. The last-quarter-row case adds 3/4 (dV/de - dV/dy)
@@ -1725,110 +1504,54 @@ void drawOp() {
         // Many binned triangle pairs have no covered samples. Delay all TMEM,
         // shade, and depth constant decoding until the first covered pixel,
         // then reuse those constants for the second lane of this word.
-        if (!constantsReady) {
-            if (hasTexture) {
-                tmemBase = DRAWWORD(49u) * 1024u;
-                primaryTile = tileParams(false);
-                if (secondTile) secondaryTile = tileParams(true);
-            }
-            if (cycleType != 2u || (!hasShade && !hasTexture))
-                primitiveColor = unpackRGBA(d.primColor);
-            if (cycleType < 2u)
-                environmentColor = unpackRGBA(d.envColor);
-            if (hasTexture && !textureRectangle) {
-                s0 = (CMD(texIndex) & 0xffff0000u) | ((CMD(texIndex + 4u) >> 16u) & 65535u);
-                t0 = (CMD(texIndex) << 16u) | (CMD(texIndex + 4u) & 65535u);
-                sx = (CMD(texIndex + 2u) & 0xffff0000u) | ((CMD(texIndex + 6u) >> 16u) & 65535u);
-                tx = (CMD(texIndex + 2u) << 16u) | (CMD(texIndex + 6u) & 65535u);
-                se = (CMD(texIndex + 8u) & 0xffff0000u) | ((CMD(texIndex + 12u) >> 16u) & 65535u);
-                te = (CMD(texIndex + 8u) << 16u) | (CMD(texIndex + 12u) & 65535u);
-                sy = (CMD(texIndex + 10u) & 0xffff0000u) | ((CMD(texIndex + 14u) >> 16u) & 65535u);
-                ty = (CMD(texIndex + 10u) << 16u) | (CMD(texIndex + 14u) & 65535u);
-                if (perspective) {
-                    w0 = (CMD(texIndex + 1u) & 0xffff0000u) | ((CMD(texIndex + 5u) >> 16u) & 65535u);
-                    wx = (CMD(texIndex + 3u) & 0xffff0000u) | ((CMD(texIndex + 7u) >> 16u) & 65535u);
-                    we = (CMD(texIndex + 9u) & 0xffff0000u) | ((CMD(texIndex + 13u) >> 16u) & 65535u);
-                    wy = (CMD(texIndex + 11u) & 0xffff0000u) | (CMD(texIndex + 15u) & 65535u);
-                }
-            }
-            if (hasShade) {
-                for (uint c = 0u; c < 4u; c++) {
-                    uint sh = (1u - (c & 1u)) * 16u;
-                    uint index = shadeIndex + c / 2u;
-                    uint base = ((CMD(index) >> sh) << 16u) |
-                        ((CMD(index + 4u) >> sh) & 65535u);
-                    uint gradX = ((CMD(index + 2u) >> sh) << 16u) |
-                        ((CMD(index + 6u) >> sh) & 65535u);
-                    uint gradE = ((CMD(index + 8u) >> sh) << 16u) |
-                        ((CMD(index + 12u) >> sh) & 65535u);
-                    uint gradY = ((CMD(index + 10u) >> sh) << 16u) |
-                        ((CMD(index + 14u) >> sh) & 65535u);
-                    shadeBase[int(c)] = fixed16(base);
-                    shadeX[int(c)] = fixed16(gradX & ~31u);
-                    shadeXFull[int(c)] = fixed16(gradX);
-                    shadeE[int(c)] = fixed16(gradE);
-                    shadeY[int(c)] = fixed16(gradY);
-                }
-            }
-            if (textureRectangle) {
-                rectS = float(int(CMD(2)) >> 16u);
-                rectT = float(int(CMD(2) << 16u) >> 16u);
-                rectStepS = float(int(CMD(3)) >> 16u) / 32.0;
-                if (cycleType == 2u) rectStepS *= 0.25;
-                rectStepT = float(int(CMD(3) << 16u) >> 16u) / 32.0;
-            }
-            if (depthEnabled) {
-                if (primitiveZ) {
-                    depthNewDelta = max(1u, (CMD(55) >> 8u) & 65535u);
-                } else {
-                    int gradX = int(CMD(zIndex + 1u));
-                    int gradY = int(CMD(zIndex + 3u));
-                    depthNewDelta = depthDelta(gradX, gradY);
-                    zBase = float(int(CMD(zIndex)));
-                    zX = float(gradX);
-                    zE = float(int(CMD(zIndex + 2u)));
-                    zY = float(gradY);
-                }
-            }
-            constantsReady = true;
-        }
         // Reject opaque occluded pixels before shade/texture/combiner work.
         // Alpha-tested, keyed and CVG_X_ALPHA modes retain late depth.
         PixelDepthState pixel;
-        if (earlyDepth) {
-            if (!preparePixelDepth(nativeX, nativeY, x, y, scale,
-                lane, coverage, 1.0, dx, dy, subpixelX, subpixelY, edgeOffset,
-                depthEnabled, primitiveZ, zMode, imageRead, depthNewDelta,
-                zBase, zX, zE, zY, pixel)) continue;
-        }
+        pixel.coverage = coverage;
+        pixel.z = depthEnabled ? pixelZ(zIndex, primitiveZ, dx, dy, subpixelX, subpixelY, edgeOffset) : 0u;
+        if (!readPixelState(nativeX, nativeY, lane, depthEnabled, imageRead, pixel)) continue;
+        if (earlyDepth && !testPixel(1.0, depthEnabled, zMode, pixel)) continue;
         vec4 rgba = vec4(1.0);
         if (hasShade) {
-            for (uint c = 0u; c < 4u; c++) {
-                float shade = shadeBase[int(c)] + dx * shadeX[int(c)] +
-                    subpixelX * shadeXFull[int(c)] +
-                    (dy + edgeOffset) * shadeE[int(c)] +
-                    (subpixelY - edgeOffset) * shadeY[int(c)];
-                rgba[int(c)] = clamp(shade / 255.0, 0.0, 1.0);
-            }
+            uvec4 gradient = shadeWords(shadeIndex + 2u);
+            vec4 shade = vec4(ivec4(shadeWords(shadeIndex))) / 65536.0 +
+                dx * (vec4(ivec4(gradient & ~31u)) / 65536.0) +
+                subpixelX * (vec4(ivec4(gradient)) / 65536.0) +
+                (dy + edgeOffset) * (vec4(ivec4(shadeWords(shadeIndex + 8u))) / 65536.0) +
+                (subpixelY - edgeOffset) * (vec4(ivec4(shadeWords(shadeIndex + 10u))) / 65536.0);
+            rgba = clamp(shade / 255.0, 0.0, 1.0);
         } else {
-            rgba = hasTexture ? vec4(1.0) : vec4(float((d.primColor >> 24u) & 255u),
-                       float((d.primColor >> 16u) & 255u), float((d.primColor >> 8u) & 255u),
-                       float(d.primColor & 255u)) / 255.0;
+            rgba = hasTexture ? vec4(1.0) : vec4(float((DRAW_PRIM_COLOR >> 24u) & 255u),
+                       float((DRAW_PRIM_COLOR >> 16u) & 255u), float((DRAW_PRIM_COLOR >> 8u) & 255u),
+                       float(DRAW_PRIM_COLOR & 255u)) / 255.0;
         }
         vec4 texel = vec4(1.0);
         vec4 texel1 = vec4(1.0);
         currentLodFraction = 0.0;
+        float texS = 0.0, texT = 0.0;
         if (textureRectangle) {
             // Texture rectangles include a second 64-bit coefficient word.
             // Copy mode advances four texels per RDP clock, so its horizontal
             // rectangle coefficient is divided by four per output pixel.
             // S/T are signed 10.5; the per-pixel derivatives are signed 5.10.
             // Convert the derivatives to 10.5 before sampleTexel divides by 32.
-            float s = rectS + (d.opcode == 0x24u ? dx : dy) * rectStepS;
-            float t = rectT + (d.opcode == 0x24u ? dy : dx) * rectStepT;
-            texel = sampleTexel(s, t, primaryTile, false);
-            if (secondTile) texel1 = sampleTexel(s, t, secondaryTile, true);
+            float rectS, rectT, rectStepS, rectStepT;
+            rectS = float(int(CMD(2u)) >> 16u);
+            rectT = float(int(CMD(2u) << 16u) >> 16u);
+            rectStepS = float(int(CMD(3u)) >> 16u) / 32.0;
+            if (cycleType == 2u) rectStepS *= 0.25;
+            rectStepT = float(int(CMD(3u) << 16u) >> 16u) / 32.0;
+            texS = rectS + (DRAW_OPCODE == 0x24u ? dx : dy) * rectStepS;
+            texT = rectT + (DRAW_OPCODE == 0x24u ? dy : dx) * rectStepT;
         } else if (hasTexture) {
+            uvec4 whole = DRAWROW(texIndex), fraction = DRAWROW(texIndex + 4u);
+            uint s0 = highHalves(whole.x, fraction.x), t0 = lowHalves(whole.x, fraction.x);
+            uint sx = highHalves(whole.z, fraction.z), tx = lowHalves(whole.z, fraction.z);
+            uvec4 wholeY = DRAWROW(texIndex + 8u), fractionY = DRAWROW(texIndex + 12u);
+            uint se = highHalves(wholeY.x, fractionY.x), te = lowHalves(wholeY.x, fractionY.x);
+            uint sy = highHalves(wholeY.z, fractionY.z), ty = lowHalves(wholeY.z, fractionY.z);
+            uint w0 = highHalves(whole.y, fraction.y), wx = highHalves(whole.w, fraction.w);
+            uint we = highHalves(wholeY.y, fractionY.y), wy = (wholeY.w & 0xffff0000u) | (fractionY.w & 65535u);
             float s = fixed16(s0) + texDx * fixed16(sx & ~31u) + (texDy + edgeOffset) * fixed16(se) - edgeOffset * fixed16(sy);
             float t = fixed16(t0) + texDx * fixed16(tx & ~31u) + (texDy + edgeOffset) * fixed16(te) - edgeOffset * fixed16(ty);
 #ifdef ENHANCED
@@ -1864,8 +1587,8 @@ void drawOp() {
                 s *= reciprocalW;
                 t *= reciprocalW;
             }
-            texel = sampleTexel(s, t, primaryTile, false);
-            if (secondTile) texel1 = sampleTexel(s, t, secondaryTile, true);
+            texS = s;
+            texT = t;
             if (useLod) {
 #ifdef ENHANCED
                 // Render Size changes raster density, not the original texture LOD.
@@ -1879,64 +1602,64 @@ void drawOp() {
                 currentLodFraction = fract(log2(max(footprint, 1.0)));
             }
         }
-        // Noise is part of the original RDP pixel state, not a new random
-        // value for every enhanced sample of that pixel.
-        if (useNoise) {
-            uint noiseSeed = nativeX * 1664525u + nativeY * 1013904223u + 0x9e3779b9u;
-            noiseSeed ^= noiseSeed >> 16u;
-            noiseSeed *= 2246822519u;
-            currentNoise = float((noiseSeed >> 24u) & 255u) / 255.0;
+        if (hasTexture) {
+            tmemBase = DRAWWORD(49u) * 1024u;
+#ifdef NO_LOD_TILES
+            texel = sampleTexel(texS, texT, false);
+#else
+            for (int i = 0; i < (secondTile ? 2 : 1); i++) {
+                vec4 color = sampleTexel(texS, texT, i != 0);
+                if (i == 0) texel = color;
+                else texel1 = color;
+            }
+#endif
         }
         float shadeAlpha = rgba.a;
-        if (cycleType == 0u) {
-            rgba = combineCycle(1u, vec4(0.0), texel, texel1, rgba,
-                                primitiveColor, environmentColor);
-        } else if (cycleType == 2u) {
-            rgba = texel;
-        } else if (cycleType == 1u) {
-            vec4 primitive = primitiveColor;
-            vec4 environment = environmentColor;
-            vec4 shade = rgba;
-            vec4 combined = combineCycle(0u, vec4(0.0), texel, texel1, shade, primitive, environment);
-            rgba = combineCycle(1u, combined, texel, texel1, shade, primitive, environment);
+        vec4 primitiveColor = unpackRGBA(DRAW_PRIM_COLOR);
+        vec4 environmentColor = unpackRGBA(DRAW_ENV_COLOR);
+        noiseX = nativeX;
+        noiseY = nativeY;
+        if (cycleType < 2u) {
+            vec4 combined = vec4(0.0);
+            for (uint cycle = cycleType == 1u ? 0u : 1u; cycle < 2u; cycle++)
+                combined = combineCycle(cycle, combined, texel, texel1, rgba, primitiveColor, environmentColor);
+            rgba = combined;
         } else {
-            rgba = primitiveColor;
+            rgba = cycleType == 2u ? texel : primitiveColor;
         }
         // Chroma key calculates a new alpha from the RGB center, scale and
         // half-width programmed by SetKeyR/SetKeyGB. The color inputs and
         // widths are carried with each draw command to preserve command order.
-        if ((d.modesHi & (1u << 8u)) != 0u) {
-            vec3 center = unpackRGBA(CMD(56)).rgb * 255.0;
-            vec3 scale = unpackRGBA(CMD(57)).rgb * 255.0;
-            vec3 width = vec3(float(CMD(61) & 4095u),
-                              float((CMD(58) >> 12u) & 4095u),
-                              float(CMD(58) & 4095u));
+        if ((DRAW_MODES_HI & (1u << 8u)) != 0u) {
+            vec3 center = unpackRGBA(CMD(56u)).rgb * 255.0;
+            vec3 scale = unpackRGBA(CMD(57u)).rgb * 255.0;
+            vec3 width = vec3(float(CMD(61u) & 4095u),
+                              float((CMD(58u) >> 12u) & 4095u),
+                              float(CMD(58u) & 4095u));
             vec3 key = clamp((width - abs(rgba.rgb * 255.0 - center) * scale) / 255.0, 0.0, 1.0);
             rgba.a = min(key.r, min(key.g, key.b));
         }
         // OtherModes alpha-compare bit 0 selects threshold comparison.
         // Copy mode bypasses the blender, but still supports alpha cutouts.
-        if ((d.modesLo & 3u) != 0u) {
-            uint compareMode = d.modesLo & 3u;
+        if ((DRAW_MODES_LO & 3u) != 0u) {
+            uint compareMode = DRAW_MODES_LO & 3u;
             float threshold = (compareMode & 1u) != 0u ?
-                float((d.flags >> 8u) & 255u) / 255.0 :
+                float((DRAW_FLAGS >> 8u) & 255u) / 255.0 :
                 float(ditherValue(nativeX, nativeY, 2u) * 32u + 16u) / 255.0;
             if (rgba.a <= threshold) continue;
         }
-        if (!earlyDepth) {
-            if (!preparePixelDepth(nativeX, nativeY, x, y, scale,
-                lane, coverage, rgba.a, dx, dy, subpixelX, subpixelY, edgeOffset,
-                depthEnabled, primitiveZ, zMode, imageRead, depthNewDelta,
-                zBase, zX, zE, zY, pixel)) continue;
-        }
-        if ((d.modesLo & (1u << 13u)) != 0u)
-            rgba.a = float(pixel.incomingCoverage) * 0.125;
-        uint destinationMode = (d.modesLo >> 8u) & 3u;
+        if (!earlyDepth && !testPixel(rgba.a, depthEnabled, zMode, pixel)) continue;
+        uint incomingCoverage = pixel.coverage & 15u;
+        uint oldCoverage = pixel.coverage >> 4u;
+        uint address = colorAddress(nativeX, nativeY);
+        if ((DRAW_MODES_LO & (1u << 13u)) != 0u)
+            rgba.a = float(incomingCoverage) * 0.125;
+        uint destinationMode = (DRAW_MODES_LO >> 8u) & 3u;
         uint outputCoverage;
         if (destinationMode == 2u) outputCoverage = 7u;
-        else if (destinationMode == 3u) outputCoverage = pixel.oldCoverage;
-        else if (destinationMode == 1u) outputCoverage = (pixel.incomingCoverage + pixel.oldCoverage) & 7u;
-        else outputCoverage = pixel.blendRequired ? min(7u, pixel.incomingCoverage + pixel.oldCoverage) : pixel.incomingCoverage - 1u;
+        else if (destinationMode == 3u) outputCoverage = oldCoverage;
+        else if (destinationMode == 1u) outputCoverage = (incomingCoverage + oldCoverage) & 7u;
+        else outputCoverage = pixel.blendRequired ? min(7u, incomingCoverage + oldCoverage) : incomingCoverage - 1u;
         // The RDP blender reads the existing color image; color is not simply
         // replaced by the combiner result when blending is enabled.
         // Opaque cycles do not consume memory color. The existing 16-bit
@@ -1950,133 +1673,122 @@ void drawOp() {
         bool needsMemory = cycleType < 2u &&
             ((cycleType == 1u && blendCycleReadsMemory(0u)) ||
              (pixel.blendRequired && blendCycleReadsMemory(finalCycle)) ||
-             (!pixel.blendRequired && ((d.modesLo >> (finalCycle == 0u ? 30u : 28u)) & 3u) == 1u));
-        if (cycleType < 2u && !needsMemory) {
-            vec4 noMemory = vec4(0.0, 0.0, 0.0, float(pixel.oldCoverage * 32u) / 255.0);
-            vec4 blendColor = unpackRGBA(CMD(54));
-            vec4 fogColor = unpackRGBA(CMD(53));
-            if (cycleType == 1u)
-                rgba = blendCycle(0u, false, rgba, noMemory, blendColor, fogColor, shadeAlpha);
-            if (pixel.blendRequired)
-                rgba = blendCycle(finalCycle, (d.modesLo & (1u << 14u)) == 0u, rgba, noMemory, blendColor, fogColor, shadeAlpha);
-            else
-                rgba.rgb = blenderColor((d.modesLo >> (finalCycle == 0u ? 30u : 28u)) & 3u, rgba, noMemory, blendColor, fogColor);
-        } else if (cycleType < 2u) {
+             (!pixel.blendRequired && ((DRAW_MODES_LO >> (finalCycle == 0u ? 30u : 28u)) & 3u) == 1u));
+        if (cycleType < 2u) {
+            vec4 memoryColor = vec4(0.0);
+            if (needsMemory) {
 #ifdef ENHANCED_READONLY_NATIVE
-            vec4 memoryColor;
-            if ((pixel.previousColorSample & 0x80u) != 0u) {
-                memoryColor = unpackRGBA(pixel.previousColorSample);
-            } else {
-                uint oldPacked = loadColor(d.size == 3u ? lane : 0u, pixel.address >> 2u);
-                uint oldPixel = d.size == 2u ?
-                    (((pixel.address >> 1u) & 1u) == 0u ? oldPacked >> 16u : oldPacked & 65535u) : oldPacked;
-                memoryColor = framebufferRGBA(oldPixel, d.size);
-            }
+                if ((pixel.previousColorSample & 0x80u) != 0u) {
+                    memoryColor = unpackRGBA(pixel.previousColorSample);
+                } else {
+                    uint oldPacked = loadColor(DRAW_SIZE == 3u ? lane : 0u, address >> 2u);
+                    uint oldPixel = DRAW_SIZE == 2u ?
+                        (((address >> 1u) & 1u) == 0u ? oldPacked >> 16u : oldPacked & 65535u) : oldPacked;
+                    memoryColor = framebufferRGBA(oldPixel, DRAW_SIZE);
+                }
 #else
-            uint oldPixel;
-            if (d.size == 1u) {
-                oldPixel = loadColorByte(pixel.address);
-            } else {
-                uint oldPacked = loadColor(d.size == 3u ? lane : 0u, pixel.address >> 2u);
-                oldPixel = d.size == 2u ?
-                    (((pixel.address >> 1u) & 1u) == 0u ? oldPacked >> 16u : oldPacked & 65535u) : oldPacked;
-            }
-            vec4 memoryColor = framebufferRGBA(oldPixel, d.size);
+                uint oldPixel;
+                if (DRAW_SIZE == 1u) {
+                    oldPixel = loadColorByte(address);
+                } else {
+                    uint oldPacked = loadColor(DRAW_SIZE == 3u ? lane : 0u, address >> 2u);
+                    oldPixel = DRAW_SIZE == 2u ?
+                        (((address >> 1u) & 1u) == 0u ? oldPacked >> 16u : oldPacked & 65535u) : oldPacked;
+                }
+                memoryColor = framebufferRGBA(oldPixel, DRAW_SIZE);
 #ifdef ENHANCED
-            if ((pixel.previousColorSample & 0x80u) != 0u)
-                memoryColor = unpackRGBA(pixel.previousColorSample);
+                if ((pixel.previousColorSample & 0x80u) != 0u)
+                    memoryColor = unpackRGBA(pixel.previousColorSample);
 #endif
 #endif
-            // RDP memory alpha derives from stored coverage, not the
-            // RGBA5553 coverage MSB treated as an ordinary alpha channel.
-            // Hardware framebuffer alpha is coverage << 5 (0..224), not
-            // (coverage + 1) / 8. This matters on partially covered edges.
-            memoryColor.a = float(pixel.oldCoverage * 32u) / 255.0;
-            vec4 blendColor = unpackRGBA(CMD(54));
-            vec4 fogColor = unpackRGBA(CMD(53));
+            }
+            // Memory alpha is the stored coverage << 5, not the pixel's own alpha bit.
+            memoryColor.a = float(oldCoverage * 32u) / 255.0;
+            vec4 blendColor = unpackRGBA(CMD(54u));
+            vec4 fogColor = unpackRGBA(CMD(53u));
             if (cycleType == 1u)
                 rgba = blendCycle(0u, false, rgba, memoryColor, blendColor, fogColor, shadeAlpha);
             if (pixel.blendRequired)
-                rgba = blendCycle(finalCycle, (d.modesLo & (1u << 14u)) == 0u, rgba, memoryColor, blendColor, fogColor, shadeAlpha);
+                rgba = blendCycle(finalCycle, (DRAW_MODES_LO & (1u << 14u)) == 0u, rgba, memoryColor, blendColor, fogColor, shadeAlpha);
             else
-                rgba.rgb = blenderColor((d.modesLo >> (finalCycle == 0u ? 30u : 28u)) & 3u, rgba, memoryColor, blendColor, fogColor);
+                rgba.rgb = blendColorInput((DRAW_MODES_LO >> (finalCycle == 0u ? 30u : 28u)) & 3u, rgba.rgb, memoryColor.rgb, blendColor.rgb, fogColor.rgb);
         }
         // Color-on-coverage suppresses color replacement, not updates to
         // the hardware's coverage and depth state.
-        bool colorOnCoverage = (d.modesLo & (1u << 7u)) != 0u;
+        bool writeZ = depthEnabled && (DRAW_MODES_LO & 0x20u) != 0u && zMode != 3u;
+        bool colorOnCoverage = (DRAW_MODES_LO & (1u << 7u)) != 0u;
 #ifndef ENHANCED
         // Two 8-bit pixels share one hidden-coverage entry, and 8-bit reads
         // never consult it, so only 16/32-bit images store coverage.
-        if (d.size != 1u)
-            storeCoverage(lane, pixel.auxIndex, (loadCoverage(lane, pixel.auxIndex) & ~7u) | outputCoverage);
-        if (pixel.writeZ) {
-            storeSlot2(pixel.depthAddress >> 2u, combineWord(pixel.oldDepthWord, pixel.updatedZ, pixel.depthLane));
-            uint depthMeta = loadDepthCoverage(lane, pixel.depthAddress >> 1u);
-            storeDepthCoverage(lane, pixel.depthAddress >> 1u, (depthMeta & ~(3u << 3u)) | ((pixel.updatedDelta & 3u) << 3u));
+        if (DRAW_SIZE != 1u)
+            storeCoverage(lane, address >> 1u, (loadCoverage(lane, address >> 1u) & ~7u) | outputCoverage);
+        if (writeZ) {
+            uint zAddress = depthAddress(nativeX, nativeY);
+            uint delta = pixel.z >> 18u;
+            storeSlot2(zAddress >> 2u, combineWord(loadSlot2(zAddress >> 2u),
+                (compressDepth(pixel.z & 0x3ffffu) << 2u) | (delta >> 2u), (zAddress >> 1u) & 1u));
+            uint depthMeta = loadDepthCoverage(lane, zAddress >> 1u);
+            storeDepthCoverage(lane, zAddress >> 1u, (depthMeta & ~(3u << 3u)) | ((delta & 3u) << 3u));
         }
 #else
-        if (pixel.writeZ) {
-            uint newDepth = 0x80000000u | (pixel.zValue & 0x3ffffu) |
-                ((pixel.updatedDelta & 31u) << 18u) | ((outputCoverage & 7u) << 23u);
-            writeEnhancedDepth(lane, pixel.depthIndex, newDepth);
-        }
+        if (writeZ)
+            writeEnhancedDepth(lane, enhancedIndex(depthAddress(nativeX, nativeY)),
+                               0x80000000u | pixel.z | ((outputCoverage & 7u) << 23u));
 #endif
-        if (colorOnCoverage && pixel.oldCoverage + pixel.incomingCoverage < 8u) continue;
+        if (colorOnCoverage && oldCoverage + incomingCoverage < 8u) continue;
         uvec4 channels = uvec4(round(clamp(rgba, 0.0, 1.0) * 255.0));
 #ifdef ENHANCED
         // Bits 5 and 3-4: the draw's dither selector, for the native resolve.
-        writeEnhancedColor(lane, pixel.enhancedIndex,
+        writeEnhancedColor(lane, enhancedIndex(address),
                            (channels.r << 24u) | (channels.g << 16u) | (channels.b << 8u) |
-                           0x80u | 0x20u | (((d.modesHi >> 6u) & 3u) << 3u) | (outputCoverage & 7u));
+                           0x80u | 0x20u | (((DRAW_MODES_HI >> 6u) & 3u) << 3u) | (outputCoverage & 7u));
 #else
-        if (d.size == 1u) {
+        if (DRAW_SIZE == 1u) {
             // The RDP stores the red channel of an 8-bit image.
-            storeColorByte(pixel.address, channels.r);
-        } else if (d.size == 2u) {
-            uint dithering = ditherValue(x, y, (d.modesHi >> 6u) & 3u);
+            storeColorByte(address, channels.r);
+        } else if (DRAW_SIZE == 2u) {
+            uint dithering = ditherValue(x, y, (DRAW_MODES_HI >> 6u) & 3u);
             channels.rgb = min(channels.rgb + uvec3(dithering), uvec3(255u));
             uint packed = ((channels.r >> 3u) << 11u) | ((channels.g >> 3u) << 6u) |
                           ((channels.b >> 3u) << 1u) | (outputCoverage >> 2u);
-            uint existing = loadSlot0(pixel.address >> 2u);
-            storeSlot0(pixel.address >> 2u, combineWord(existing, packed, (pixel.address >> 1u) & 1u));
+            uint existing = loadSlot0(address >> 2u);
+            storeSlot0(address >> 2u, combineWord(existing, packed, (address >> 1u) & 1u));
         } else {
-            storeColor(lane, pixel.address >> 2u, (channels.r << 24u) | (channels.g << 16u) |
+            storeColor(lane, address >> 2u, (channels.r << 24u) | (channels.g << 16u) |
                 (channels.b << 8u) | (outputCoverage << 5u) | (channels.a >> 3u));
         }
 #endif
-    }
+    } while (false);
 }
 // Fill-mode rectangles write FillColor words directly.
 void fillOp() {
-    if (d.size < 1u || d.size > 3u) return;
+    if (DRAW_SIZE < 1u || DRAW_SIZE > 3u) return;
 #ifdef ENHANCED
-    if (d.size == 1u) return;
+    if (DRAW_SIZE == 1u) return;
     uint scale = seg.tilesX;
     float factor = uintBitsToFloat(seg.tilesY);
-    ivec3 enhancedExtent = imageSize(enhancedImage);
-    ivec3 depthExtent = imageSize(enhancedDepthImage);
     for (uint lane = 0u; lane < LANES; lane++) {
         uint sx = pairX + lane;
         uint sy = pairY;
-        uint stride = d.width * scale;
+        uint stride = DRAW_WIDTH * scale;
         if (sx >= stride) { sx -= stride; sy++; }
         if (sy != pairRow) continue;
-        if (sx >= uint(ceil(float(d.width) * factor)) ||
-            sy >= uint(ceil(float(d.bottom) * factor))) continue;
+        if (sx >= uint(ceil(float(DRAW_WIDTH) * factor)) ||
+            sy >= uint(ceil(float(DRAW_BOTTOM) * factor))) continue;
         uint x = pairNativeX;
         uint y = pairNativeY;
-        if (x < max(d.left, d.scLeft) || x >= min(d.right, min(d.scRight, d.width)) ||
-            y < max(d.top, d.scTop) || y >= min(d.bottom, d.scBottom)) continue;
-        uint address = d.address + (y * d.width + x) * (d.size == 2u ? 2u : 4u);
-        if (address > 8388608u - (d.size == 2u ? 2u : 4u)) continue;
+        if (x < max(DRAW_LEFT, DRAW_SC_LEFT) || x >= min(DRAW_RIGHT, min(DRAW_SC_RIGHT, DRAW_WIDTH)) ||
+            y < max(DRAW_TOP, DRAW_SC_TOP) || y >= min(DRAW_BOTTOM, DRAW_SC_BOTTOM)) continue;
+        uint address = DRAW_ADDRESS + (y * DRAW_WIDTH + x) * (DRAW_SIZE == 2u ? 2u : 4u);
+        if (address > 8388608u - (DRAW_SIZE == 2u ? 2u : 4u)) continue;
         uint subX = pairSubX;
         uint subY = pairSubY;
         uint index = (address >> 1u) * scale * scale + subY * scale + subX;
-        uint pixel = d.size == 3u ? d.fillColor :
-            (((address >> 1u) & 1u) == 0u ? d.fillColor >> 16u : d.fillColor & 65535u);
-        vec4 rgba = framebufferRGBA(pixel, d.size);
+        uint pixel = DRAW_SIZE == 3u ? DRAW_FILL_COLOR :
+            (((address >> 1u) & 1u) == 0u ? DRAW_FILL_COLOR >> 16u : DRAW_FILL_COLOR & 65535u);
+        vec4 rgba = framebufferRGBA(pixel, DRAW_SIZE);
         uvec3 rgb = uvec3(round(rgba.rgb * 255.0));
-        uint fillCoverage = d.size == 3u ? (d.fillColor >> 5u) & 7u :
+        uint fillCoverage = DRAW_SIZE == 3u ? (DRAW_FILL_COLOR >> 5u) & 7u :
             (pixel & 1u) != 0u ? 7u : 0u;
         // Bit 6: written by a fill (no dither; the hidden word is the coverage).
         uint packed = (rgb.r << 24u) | (rgb.g << 16u) | (rgb.b << 8u) |
@@ -2085,7 +1797,7 @@ void fillOp() {
         // Fill rectangles can clear the Z image. Mirror the native 16-bit
         // value into subpixel Z storage at its own physical RDRAM address,
         // so depth from a preceding frame cannot survive the clear.
-        if (d.size == 2u) {
+        if (DRAW_SIZE == 2u) {
             uint z = expandDepth(pixel >> 2u);
             uint depthState = 0x80000000u | z | (((pixel & 3u) << 2u) << 18u) | (7u << 23u);
             writeEnhancedDepth(lane, index, depthState);
@@ -2094,66 +1806,40 @@ void fillOp() {
     return;
 #endif
 #ifndef ENHANCED_READONLY_NATIVE
-    uint left = max(d.left, d.scLeft);
-    uint top = max(d.top, d.scTop);
-    uint right = min(d.right, min(d.scRight, d.width));
-    uint bottom = min(d.bottom, d.scBottom);
+    uint left = max(DRAW_LEFT, DRAW_SC_LEFT);
+    uint top = max(DRAW_TOP, DRAW_SC_TOP);
+    uint right = min(DRAW_RIGHT, min(DRAW_SC_RIGHT, DRAW_WIDTH));
+    uint bottom = min(DRAW_BOTTOM, DRAW_SC_BOTTOM);
     if (left >= right || top >= bottom) return;
-    if (d.size == 1u) {
-        // An 8-bit fill stores the FillColor byte selected by the pixel's
-        // address lane (byte 0 of the word at address & 3 == 0).
-        for (uint lane = 0u; lane < LANES; lane++) {
-            uint x = pairX + lane;
-            uint y = pairY;
-            if (x >= d.width) { x -= d.width; y++; }
-            if (x < left || x >= right || y < top || y >= bottom) continue;
-            uint address = d.address + pairStart + lane;
-            if (address > 8388607u) continue;
-            storeColorByte(address, d.fillColor >> byteShift(address));
-        }
-        return;
-    }
-    // The ordinary 16-bit fill writes two independent halfwords and reads
-    // the old 32-bit word twice. When this invocation owns a complete aligned
-    // pair, store the fill word directly, preserving each pixel's coverage.
-    // Keep the original lane path for edges, odd base addresses and row wraps.
-    if (d.size == 2u && (d.address & 3u) == 0u) {
-        if (pairX >= left && pairX + 1u < right &&
-            pairY >= top && pairY < bottom) {
-            uint address = d.address + pairStart * 2u;
-            if (address <= 8388604u) {
-                storeSlot0(address >> 2u, d.fillColor);
-                storeSlot3(address >> 1u,
-                           ((d.fillColor >> 16u) & 1u) != 0u ? 7u : 0u);
-                storeSlot4((address >> 1u) + 1u,
-                           (d.fillColor & 1u) != 0u ? 7u : 0u);
-                return;
-            }
-        }
-    }
     for (uint lane = 0u; lane < LANES; lane++) {
         uint i = pairStart + lane;
         uint x = pairX + lane;
         uint y = pairY;
-        if (x >= d.width) { x -= d.width; y++; }
+        if (x >= DRAW_WIDTH) { x -= DRAW_WIDTH; y++; }
         if (x < left || x >= right || y < top || y >= bottom) continue;
-        if (d.size == 3u) {
-            uint address = d.address + i * 4u;
+        if (DRAW_SIZE == 1u) {
+            // The FillColor byte of the pixel's place in the word.
+            uint address = DRAW_ADDRESS + i;
+            if (address > 8388607u) continue;
+            storeColorByte(address, DRAW_FILL_COLOR >> byteShift(address));
+        } else if (DRAW_SIZE == 3u) {
+            uint address = DRAW_ADDRESS + i * 4u;
             if (address > 8388604u) continue;
-            storeColor(lane, address >> 2u, d.fillColor);
-            uint cvg = (d.fillColor >> 5u) & 7u;
+            storeColor(lane, address >> 2u, DRAW_FILL_COLOR);
+            uint cvg = (DRAW_FILL_COLOR >> 5u) & 7u;
             storeCoverage(lane, address >> 1u, cvg);
-            storeCoverageHigh(lane, (address >> 1u) + 1u, cvg);
+            // Only fills write a 32-bit pixel's second entry, and nothing here reads it back.
+            hidden.words[(address >> 1u) + 1u] = cvg;
         } else {
-            uint address = d.address + i * 2u;
+            uint address = DRAW_ADDRESS + i * 2u;
             if (address > 8388606u) continue;
             bool high = ((address >> 1u) & 1u) == 0u;
             uint value = loadSlot0(address >> 2u);
-            value = high ? (value & 0x0000ffffu) | (d.fillColor & 0xffff0000u)
-                         : (value & 0xffff0000u) | (d.fillColor & 0x0000ffffu);
+            value = high ? (value & 0x0000ffffu) | (DRAW_FILL_COLOR & 0xffff0000u)
+                         : (value & 0xffff0000u) | (DRAW_FILL_COLOR & 0x0000ffffu);
             storeSlot0(address >> 2u, value);
             storeCoverage(lane, address >> 1u,
-                       ((high ? d.fillColor >> 16u : d.fillColor) & 1u) != 0u ? 7u : 0u);
+                       ((high ? DRAW_FILL_COLOR >> 16u : DRAW_FILL_COLOR) & 1u) != 0u ? 7u : 0u);
         }
     }
 #endif
@@ -2162,20 +1848,20 @@ void fillOp() {
 // pairs cover (one column past the tile, and with an odd stride the next
 // row's first pixel, which pairs with a row's last).
 bool tileHit(uint op, uint tx0, uint ty0) {
-    uint b = op * 128u;
-    uint kind = ops.words[b];
+    uint b = op * 32u;
+    uint kind = ops.words[b].x;
     if (kind == 0u || kind == 3u) return false;
-    uint w = ops.words[b + 5u];
-    uint size = ops.words[b + 6u];
+    uint w = ops.words[b + 1u].y;
+    uint size = ops.words[b + 1u].z;
 #ifdef ENHANCED
     if (w == 0u || size < 2u || size > 3u) return false;
 #else
     if (w == 0u || size < 1u || size > 3u) return false;
 #endif
-    uint l = ops.words[b + 8u];
-    uint t = ops.words[b + 9u];
-    uint r = ops.words[b + 10u];
-    uint bo = ops.words[b + 11u];
+    uint l = ops.words[b + 2u].x;
+    uint t = ops.words[b + 2u].y;
+    uint r = ops.words[b + 2u].z;
+    uint bo = ops.words[b + 2u].w;
     if (r <= l || bo <= t) return false;
 #ifdef ENHANCED
     // A dispatched tile is 8x8 enhanced samples, not 8x8 native pixels.
@@ -2188,42 +1874,6 @@ bool tileHit(uint op, uint tx0, uint ty0) {
     uint lastY = (ty0 + TILE_ROWS - 1u) / scale;
     if (!(firstX < w && l <= lastX && r > firstX &&
           t <= lastY && bo > firstY)) return false;
-    if (kind == 2u) {
-        // A parent tile covers more rows than one enhanced subtile. Reject
-        // triangles outside this subtile before loading their drawing state.
-        // Include every native coverage point used by the small-triangle path.
-        int yh = int(ops.words[b + 52u]);
-        int ym = int(ops.words[b + 53u]);
-        int yl = int(ops.words[b + 54u]);
-        int start = max(yh, int(firstY * 4u));
-        int end = min(yl, int((lastY + 1u) * 4u));
-        if (end <= start) return false;
-        float baseY = float(yh & ~3);
-        float xh = float(int(ops.words[b + 55u]));
-        float xm = float(int(ops.words[b + 56u]));
-        float xl = float(int(ops.words[b + 57u]));
-        float dxh = float(int(ops.words[b + 58u]));
-        float dxm = float(int(ops.words[b + 59u]));
-        float dxl = float(int(ops.words[b + 60u]));
-        vec2 major = xh + (vec2(start, end) - baseY) * dxh;
-        float low = min(major.x, major.y);
-        float high = max(major.x, major.y);
-        if (start < ym) {
-            vec2 upper = xm + (vec2(start, min(end, ym)) - baseY) * dxm;
-            low = min(low, min(upper.x, upper.y));
-            high = max(high, max(upper.x, upper.y));
-        }
-        if (end > ym) {
-            vec2 lower = xl + (vec2(max(start, ym), end) - float(ym)) * dxl;
-            low = min(low, min(lower.x, lower.y));
-            high = max(high, max(lower.x, lower.y));
-        }
-        // Keep overflow cases on the original rasterizer path. Four pixels
-        // also cover edge rounding and float precision in this rejection test.
-        if (low < -2147480000.0 || high > 2147480000.0) return true;
-        return float(firstX) <= high / 65536.0 + 4.0 &&
-               float(lastX) >= low / 65536.0 - 4.0;
-    }
     return true;
 #else
     if (tx0 >= w) return false;
@@ -2232,7 +1882,6 @@ bool tileHit(uint op, uint tx0, uint ty0) {
 #endif
 }
 void main() {
-    uint local = gl_LocalInvocationIndex;
     bool binned = seg.binBase != 0xffffffffu;
     uint tileWord = binned ? bins.words[seg.binBase + gl_WorkGroupID.x * 3u] : 0u;
 #ifdef ENHANCED
@@ -2271,7 +1920,7 @@ void main() {
 #ifndef ENHANCED_READONLY_NATIVE
     cacheDirty = 0u;
 #endif
-    uint keyAddress = 0xffffffffu, keyWidth = 0u, keySize = 0u, keyDepth = 0u;
+    uint previous = 0xffffffffu;
     bool owns = false;
     uint binStart = 0u;
     uint begin = seg.first;
@@ -2282,57 +1931,35 @@ void main() {
         begin = 0u;
         end = bins.words[offset + 2u];
     }
-    bool directWalk = binned || seg.end - seg.first <= 8u;
-    for (uint chunk = begin; chunk < end; chunk += GROUP) {
-        uint total;
-        if (directWalk) {
-            total = min(end - chunk, GROUP);
-        } else {
-            uint index = chunk + local;
-            uint hit = index < end && tileHit(index, tx0, ty0) ? 1u : 0u;
-            scan[local] = hit;
-            barrier();
-            if (local == 0u) {
-                uint totalHits = 0u;
-                for (uint j = 0u; j < GROUP; j++) {
-                    if (scan[j] != 0u)
-                        hits[totalHits++] = chunk + j;
-                }
-                scan[0] = totalHits;
-            }
-            barrier();
-            total = scan[0];
-        }
-        for (uint h = 0u; h < total; h++) {
-            uint encoded = binned ? bins.words[binStart + chunk + h] : 0u;
+    {
+        for (uint h = begin; h < end; h++) {
+            uint encoded = binned ? bins.words[binStart + h] : 0u;
             // Uniform for the whole workgroup; the broadcast makes that explicit
             // for the shared-memory hit list, so packet reads stay scalar.
-            uint op = subgroupBroadcastFirst(binned ? encoded & 65535u :
-                (directWalk ? chunk + h : hits[h]));
+            uint op = subgroupBroadcastFirst(binned ? encoded & 65535u : h);
 #ifdef ENHANCED
             // The CPU has already performed the conservative triangle and
             // rectangle subtile rejection for masked lists. Raster coverage
-            // remains exact in drawOp(); no redundant GPU tileHit is needed.
+            // remains exact in drawPixel(); no redundant GPU tileHit is needed.
             if (maskedEnhanced && ((encoded >> 16u) & subtileBit) == 0u) continue;
-            if (directWalk && !maskedEnhanced && !tileHit(op, tx0, ty0)) continue;
+            if (!maskedEnhanced && !tileHit(op, tx0, ty0)) continue;
 #else
-            if (directWalk && !binned && !tileHit(op, tx0, ty0)) continue;
+            if (!binned && !tileHit(op, tx0, ty0)) continue;
 #endif
             loadDraw(op);
-            if (d.address != keyAddress || d.width != keyWidth || d.size != keySize || d.depth != keyDepth) {
+            // The target: the words with the address, width, size and depth address.
+            bool sameTarget = previous != 0xffffffffu && ops.words[previous + 1u] == ops.words[opBase + 1u];
+            previous = opBase;
+            if (!sameTarget) {
                 // A new target: its pixels map to this invocation by its stride.
 #ifdef ENHANCED
                 flushEnhancedCache();
 #endif
                 cacheFlush();
-                keyAddress = d.address;
-                keyWidth = d.width;
-                keySize = d.size;
-                keyDepth = d.depth;
 #ifdef ENHANCED
-                uint width = d.width * seg.tilesX;
+                uint width = DRAW_WIDTH * seg.tilesX;
 #else
-                uint width = d.width;
+                uint width = DRAW_WIDTH;
 #endif
                 uint first = row * width + tx0;
 #ifdef ENHANCED
@@ -2357,10 +1984,9 @@ void main() {
                 owns = width != 0u && tx0 < width && pairStart < row * width + min(tx0 + TILE_W, width);
             }
             if (!owns) continue;
-            if (d.kind == 1u && ((d.modesHi >> 20u) & 3u) == 3u) fillOp();
-            else drawOp();
+            if (DRAW_KIND == 1u && ((DRAW_MODES_HI >> 20u) & 3u) == 3u) fillOp();
+            else for (uint lane = 0u; lane < LANES; lane++) drawPixel(lane);
         }
-        if (!directWalk) barrier();
     }
 #ifdef ENHANCED
     flushEnhancedCache();
@@ -2430,10 +2056,7 @@ ivec3 enhancedPixel(uint index, ivec3 size) {
 uint expandFillDepth(uint encoded) {
     uint exponent = (encoded >> 11u) & 7u;
     uint mantissa = encoded & 2047u;
-    const uint shifts[8] = uint[8](6u, 5u, 4u, 3u, 2u, 1u, 0u, 0u);
-    const uint offsets[8] = uint[8](0u, 0x20000u, 0x30000u, 0x38000u,
-                                      0x3c000u, 0x3e000u, 0x3f000u, 0x3f800u);
-    return (mantissa << shifts[exponent]) + offsets[exponent];
+    return (mantissa << (6u - min(exponent, 6u))) + 0x40000u - (0x40000u >> exponent);
 }
 uint fillSample(uint pixel) {
     // RGBA5551 -> round(RGB * 255 / 31), identical to framebufferRGBA.

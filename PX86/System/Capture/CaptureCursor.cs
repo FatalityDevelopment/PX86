@@ -1,6 +1,3 @@
-using System.Drawing;
-using System.Runtime.InteropServices;
-
 namespace PX86;
 
 // The game's cursor (the DS stylus, the light-gun reticle) for the video. On screen it is the system's
@@ -14,15 +11,13 @@ internal readonly record struct CaptureCursor(CaptureCursor.Shape Kind, float Le
     internal static uint[] Pixels(Shape kind)
     {
         uint[] pixels = new uint[Size * Size];
-        using Stream? png = typeof(CaptureCursor).Assembly.GetManifestResourceStream($"PX86.Resources.Cursors.{(kind == Shape.Stylus ? "Stylus" : "TargetReticle")}.png");
-        if (png == null) return pixels;
-        using var image = new Bitmap(png);
-        for (int y = 0; y < Math.Min(Size, image.Height); y++)
-            for (int x = 0; x < Math.Min(Size, image.Width); x++)
+        if (!UIImages.TryReadEmbeddedPixels($"Resources/Cursors/{(kind == Shape.Stylus ? "Stylus" : "TargetReticle")}.png", out int[] image, out int width, out int height)) return pixels;
+        for (int y = 0; y < Math.Min(Size, height); y++)
+            for (int x = 0; x < Math.Min(Size, width); x++)
             {
-                Color color = image.GetPixel(x, y);
-                uint Channel(int value) => (uint)(value * color.A + 127) / 255;
-                pixels[y * Size + x] = Channel(color.R) | Channel(color.G) << 8 | Channel(color.B) << 16 | (uint)color.A << 24;
+                uint color = (uint)image[y * width + x], alpha = color >> 24;
+                uint Channel(int shift) => ((color >> shift & 0xFF) * alpha + 127) / 255;
+                pixels[y * Size + x] = Channel(16) | Channel(8) << 8 | Channel(0) << 16 | alpha << 24;
             }
         return pixels;
     }

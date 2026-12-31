@@ -13,6 +13,7 @@ namespace PX86.GCEmulator
         private const long CpuSliceCycles = 2048;
         private const ulong GekkoClockHz = 486000000UL;
         private readonly GraphicsSystem graphics;
+        private readonly OSMode osMode;
         internal Processor gekko = null!;
         internal DSP.DSP dsp = null!;
         private GX.GCVulkan renderer = null!;
@@ -47,14 +48,17 @@ namespace PX86.GCEmulator
         internal long dspResumeBudget = -1, dspResumeCpuCycles;
         private bool dspResumeGekkoPause;
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             instance = this;
             Grpc = new Debugger.Grpc(this);
             this.graphics = graphics;
+            this.osMode = osMode;
         }
 
         public string ReadError() => error;
+
+        public int CheckProcessor() => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64 && OperatingSystem.IsWindows() ? 0 : -3;
 
         public void Init()
         {
@@ -890,9 +894,9 @@ namespace PX86.GCEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.GameCube, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.GameCube, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GameCube, "GameCube", "Console-03.png",
                 new PX86.Menus.ConsoleSettings.GameCube(),
             [

@@ -51,6 +51,17 @@ namespace PX86.PS2Emulator.VU.VU1
         // VU1.SmartV2_IndexEntry[2048], allocated once at initialize, never moved.
         private static VU1.SmartV2_IndexEntry* _smartV2Rows;
 
+        // Before the running program's code goes on after R13 held the cycle. A flush took the
+        // map away: then it goes on through a reload, which sets R13 itself.
+        private static void EmitRestoreVfWindow(X64Emitter x)
+        {
+            x.Mov64(RCX, Reg.State, St.SmartCacheMap);
+            x.Test64RegReg(RCX, RCX);
+            int reloads = x.JzRel32Placeholder();
+            x.Mov64(Reg.Cycles, RCX, SmartCacheMapWindow * 8);
+            x.PatchRel32(reloads, x.Position);
+        }
+
         // smartV2's flush of the cached VF registers: once flushed, the map is cleared, so a
         // later flush on the same way out (the event routine, then materialize) is a test
         // and a branch. Every way back into compiled code reloads the registers and sets
@@ -64,6 +75,11 @@ namespace PX86.PS2Emulator.VU.VU1
             {
                 x.Mov64(RCX, RDX, k * 8);
                 x.MovdquStore(RCX, 0, (byte)(SmartCacheFirstXmm + k));
+            }
+            for (int k = 0; k < SmartViHosts.Length; k++)
+            {
+                x.Mov64(RCX, RDX, (SmartCacheXmmCount + k) * 8);
+                x.MovMem16FromReg16(RCX, 0, SmartViHosts[k]);
             }
             x.MovMem64Imm32(Reg.State, St.SmartCacheMap, 0);
             x.PatchRel32(nothingCached, x.Position);
@@ -210,7 +226,8 @@ namespace PX86.PS2Emulator.VU.VU1
             // it ran already published. Only a store's mark still waiting takes the whole one.
             x.CmpMem64Imm8(Reg.State, St.XgkickMarkTime, 0);
             int done = x.JnzRel32Placeholder();
-            x.MovMem32(Reg.State, St.Count, Reg.Limit);
+            x.Mov32(RAX, Reg.State, St.SmartCountTarget);
+            x.MovMem32(Reg.State, St.Count, RAX);
             x.Mov32(RAX, Reg.Vu, Vu.Position);
             x.Shr32Imm(RAX, 1);
             x.And32Imm(RAX, PairIndexMask);
@@ -235,7 +252,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // SmartRunX86Chain. It performs its own running/re-entrancy gate and debt
             // derivation, then joins the shared smart prologue.
             int syncEntry = x.Position;
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.CmpMem32Imm8(R11, St.Running, 0);
             int syncIdle = x.JzRel32Placeholder();
             x.CmpMem32Imm8(R11, St.InRun, 0);
@@ -253,7 +270,7 @@ namespace PX86.PS2Emulator.VU.VU1
             int runEntry = x.Position;
             x.MovReg64Imm64(RAX, 0); int eeCountImm = x.Position - 8;
             x.Mov32(RCX, RAX, 0);
-            x.MovReg64Imm64(R11, (long)_vu.runState);
+            x.MovReg64Imm64(R11, (long)_vu.runState + St.Base);
             x.Sub32(RCX, R11, St.Count);
             // Clamp signed modular debt, not the unsigned clock values themselves.
             x.MovReg32Imm32(RDX, 0);
@@ -303,8 +320,8 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(mxcsrAlreadySet, x.Position);
 
             x.MovReg32Reg32(Reg.Limit, RCX);              // invocation budget for now
-            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers);
-            x.MovReg64Imm64(Reg.State, (long)_vu.runState);
+            x.MovReg64Imm64(Reg.Vu, (long)_vu.v1registers + Vu.Base);
+            x.MovReg64Imm64(Reg.State, (long)_vu.runState + St.Base);
             // The drain's remembered GIF admission starts unknown; the worker never keeps one.
             x.MovMem32Imm32(Reg.State, St.XgkickAdmissionOpen, 0);
             x.Xor32Imm(R8, 1);
@@ -317,11 +334,15 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov32(Reg.Cycles, Reg.State, St.Count);
             x.MovMem32Imm32(Reg.State, St.CyclesRan, 0);
             x.MovMem32(Reg.State, St.CycleLimit, Reg.Limit);   // unsigned invocation budget
-            x.Add32RegReg(Reg.Limit, Reg.Cycles);              // transient wrapping COUNT target
+            // The wrapping COUNT target and the exit block, in the state: compiled code keeps VIs
+            // in R14 and R15.
+            x.Add32RegReg(Reg.Limit, Reg.Cycles);
+            x.MovMem32(Reg.State, St.SmartCountTarget, Reg.Limit);
             x.MovReg64Imm64(Reg.Cache, CacheBase.ToInt64());
             x.MovReg64Imm64(Reg.Data, DataBase.ToInt64());
             x.MovReg64Imm64(Reg.Routines, 0); int routineTableImm = x.Position - 8;
             x.MovReg64Imm64(Reg.Exit, 0); int exitImm = x.Position - 8;
+            x.MovMem64(Reg.State, St.SmartExit, Reg.Exit);
 
             x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.BudgetExpired);
 
@@ -379,7 +400,7 @@ namespace PX86.PS2Emulator.VU.VU1
                     EmitCallRoutine(x, Routine.ApplyVu0Control);
                     x.Mov32(Reg.Cycles, Reg.State, St.Count);
                     x.MovMem32Imm32(Reg.State, St.CyclesRan, 0);
-                    x.MovReg32Reg32(RAX, Reg.Limit);
+                    x.Mov32(RAX, Reg.State, St.SmartCountTarget);
                     x.Sub32RegReg(RAX, Reg.Cycles);
                     x.MovMem32(Reg.State, St.CycleLimit, RAX);
 
@@ -421,6 +442,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem64(Reg.State, St.SmartXgBase, Reg.Cycles);
             EmitSmartTransferEvent(x);
             x.PatchRel32(noTransfer, x.Position);
+            EmitXgkickMarkRebase(x);
             EmitSmartStoreEvent(x);
 
             // Where the last run left off, exactly.
@@ -465,7 +487,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // The stop's own cycle, for VIF: what this invocation ran up to here, the
             // exit block's formula (start = target - budget).
             x.MovReg32Reg32(RAX, Reg.Cycles);
-            x.Sub32RegReg(RAX, Reg.Limit);
+            x.Sub32(RAX, Reg.State, St.SmartCountTarget);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
             // What anything outside reads: the flag clock and ACC. The pipes and the VI backup
@@ -485,7 +507,6 @@ namespace PX86.PS2Emulator.VU.VU1
             x.AddRspImm32(8);
             x.Cmp32Imm(RAX, 0);
             int xgkickToExit = x.JzRel32Placeholder();
-            // RBP is nonvolatile and still holds the invocation's transient COUNT target.
             x.MovMem32Imm32(Reg.State, St.ExitReason, (int)ExitReason.BudgetExpired);
             int xgkickToDispatch = x.JmpRel32Placeholder();
 
@@ -496,7 +517,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // The stop's own cycle, for VIF: what this invocation ran up to here, the
             // exit block's formula (start = target - budget).
             x.MovReg32Reg32(RAX, Reg.Cycles);
-            x.Sub32RegReg(RAX, Reg.Limit);
+            x.Sub32(RAX, Reg.State, St.SmartCountTarget);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
             EmitCallRoutine(x, Routine.ManagedInterrupt);
@@ -519,7 +540,8 @@ namespace PX86.PS2Emulator.VU.VU1
             // Only a stopped program levels to the requested target.
             x.CmpMem32Imm8(Reg.State, St.Running, 0);
             int keepActualCount = x.JnzRel32Placeholder();
-            x.MovMem32(Reg.State, St.Count, Reg.Limit);
+            x.Mov32(RAX, Reg.State, St.SmartCountTarget);
+            x.MovMem32(Reg.State, St.Count, RAX);
             int countDone = x.JmpRel32Placeholder();
             x.PatchRel32(keepActualCount, x.Position);
             x.MovMem32(Reg.State, St.Count, Reg.Cycles);
@@ -542,7 +564,7 @@ namespace PX86.PS2Emulator.VU.VU1
             // never retires more than this, so pause/stop requests are seen. Its end is
             // the invocation's starting COUNT + the slice, and that start is the COUNT
             // target less the budget (which every extension moves together).
-            x.MovReg32Reg32(RDX, Reg.Limit);
+            x.Mov32(RDX, Reg.State, St.SmartCountTarget);
             x.Sub32(RDX, Reg.State, St.CycleLimit);
             x.Add32Imm(RDX, VU1.WorkerCycleSlice);
             x.Sub32RegReg(RDX, Reg.Cycles);
@@ -565,12 +587,13 @@ namespace PX86.PS2Emulator.VU.VU1
             // CycleLimit = what this invocation ran so far + the extension; the COUNT
             // target and the 64-bit deadline move out by the extension.
             x.MovReg32Reg32(RAX, Reg.Cycles);
-            x.Sub32RegReg(RAX, Reg.Limit);
+            x.Sub32(RAX, Reg.State, St.SmartCountTarget);
             x.Add32RegReg(RAX, RCX);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CycleLimit, RAX);
-            x.MovReg32Reg32(Reg.Limit, Reg.Cycles);
-            x.Add32RegReg(Reg.Limit, RCX);
+            x.MovReg32Reg32(RAX, Reg.Cycles);
+            x.Add32RegReg(RAX, RCX);
+            x.MovMem32(Reg.State, St.SmartCountTarget, RAX);
             x.MovReg32Reg32(RAX, RCX);
             x.Add64RegReg(RAX, Reg.Cycles);
             x.MovMem64(Reg.State, St.SmartLimit, RAX);
@@ -590,7 +613,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.MovMem32Imm32(Reg.State, St.InRun, 0);
 
             x.MovReg32Reg32(RAX, Reg.Cycles);
-            x.Sub32RegReg(RAX, Reg.Limit);
+            x.Sub32(RAX, Reg.State, St.SmartCountTarget);
             x.Add32(RAX, Reg.State, St.CycleLimit);
             x.MovMem32(Reg.State, St.CyclesRan, RAX);
 
@@ -675,6 +698,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RCX, Reg.State, St.SmartResume);
             x.Cmove64RegReg(RAX, RCX);
             x.MovMem64Imm32(Reg.State, St.SmartResume, 0);
+            EmitRestoreVfWindow(x);
             x.JmpReg(RAX);
 
             // SmartXgkick -- an XGKICK pair just retired, RAX = where to continue. The
@@ -704,6 +728,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.Mov64(RCX, Reg.State, St.SmartResume);
             x.Cmove64RegReg(RAX, RCX);
             x.MovMem64Imm32(Reg.State, St.SmartResume, 0);
+            EmitRestoreVfWindow(x);
             x.JmpReg(RAX);
 
             // Shared leave: the GIF would not take the qword, or the budget is spent.
@@ -716,7 +741,7 @@ namespace PX86.PS2Emulator.VU.VU1
             x.PatchRel32(eventBudgetSpent, leave);
             x.PatchRel32(kickBudgetSpent, leave);
             EmitCallRoutine(x, SmartMaterializeSlot);
-            x.JmpReg(Reg.Exit);
+            x.JmpMem(Reg.State, St.SmartExit);
 
             // SmartToDispatch -- a jump whose destination only dispatch can resolve
             // (a computed target, or a pair outside this image). Position is set.
@@ -759,7 +784,6 @@ namespace PX86.PS2Emulator.VU.VU1
                 x.MovMem32(Reg.Vu, Vu.TPC, RAX);
                 x.MovMem32Imm32(Reg.State, St.BranchDelaySlotActive, 0);
                 EmitSmartV2CacheFlush(x);
-                EmitSmartNow(x);                     // R13 = now, as on every way into an entry
                 x.JmpReg(R11);
                 foreach (int f in full) x.PatchRel32(f, x.Position);
                 x.PatchRel32(x.JmpRel32Placeholder(), smartToDispatch);

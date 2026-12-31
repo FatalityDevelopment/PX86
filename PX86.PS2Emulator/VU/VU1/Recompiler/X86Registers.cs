@@ -19,16 +19,16 @@ namespace PX86.PS2Emulator.VU.VU1
         //    RBX  VectorUnit_Registers*   architectural VU1 register file
         //    RSI  RuntimeState*           execution state shared with the interpreter
         //    RDI  VU_CD_ICacheEntry*      base of the active cycle-dependent icache
-        //    RBP  int                     cycle budget for this invocation
+        //    RBP  routine table base      shared native helpers, built once at init
         //    R12  uint*                   VU1 data memory (16 KB)
         //    R13  int                     cycles retired -- incremented by EVERY pair
-        //    R14  routine table base      shared native helpers, built once at init
+        //    R14  int                     cycle budget for this invocation
         //    R15  exit block address
         //    R10  VU_CD_ICacheEntry*      dispatch / computed-target slot; preserved by helpers
         //
         //    scratch: RAX RCX RDX R8 R9 R11, XMM0-XMM5
         //
-        //  Helpers are native blocks reached with `call qword ptr [R14+slot]`; they
+        //  Helpers are native blocks reached with `call qword ptr [RBP+slot]`; they
         //  return with RET and preserve everything except the scratch set. Their
         //  addresses are resolved once in Initialize() and never change, so a pair
         //  never carries a relocation and never calls through managed code.
@@ -38,10 +38,10 @@ namespace PX86.PS2Emulator.VU.VU1
             internal const X64Reg Vu = X64Reg.RBX;
             internal const X64Reg State = X64Reg.RSI;
             internal const X64Reg Cache = X64Reg.RDI;
-            internal const X64Reg Limit = X64Reg.RBP;
+            internal const X64Reg Limit = X64Reg.R14;
             internal const X64Reg Data = X64Reg.R12;
             internal const X64Reg Cycles = X64Reg.R13;
-            internal const X64Reg Routines = X64Reg.R14;
+            internal const X64Reg Routines = X64Reg.RBP;   // no REX.B: most vector instructions read a constant here
             internal const X64Reg Exit = X64Reg.R15;
             internal const X64Reg Pair = X64Reg.R10;
 
@@ -177,8 +177,11 @@ namespace PX86.PS2Emulator.VU.VU1
         //  Fixed offsets. Resolved once from the real structures so a layout change
         //  cannot silently desynchronize the emitted code.
         // ============================================================================
+        // Reg.Vu and Reg.State point into the middle of their data (Base), where most accesses
+        // then have a one-byte offset. Every offset below counts from there.
         internal static class Vu
         {
+            internal const int Base = 464;
             internal static readonly int VF = Off(nameof(VectorUnit_Registers.VF));
             internal static readonly int VI = Off(nameof(VectorUnit_Registers.VI));
             internal static readonly int ACC = Off(nameof(VectorUnit_Registers.ACC));
@@ -205,11 +208,12 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int NextClipWrite = Off(nameof(VectorUnit_Registers.nextClipWrite));
             internal static readonly int FlagCycle = Off(nameof(VectorUnit_Registers.flagCycle));
             internal static readonly int FmacPipe = Off(nameof(VectorUnit_Registers.FmacPipe));
-            private static int Off(string field) => (int)Marshal.OffsetOf<VectorUnit_Registers>(field);
+            private static int Off(string field) => (int)Marshal.OffsetOf<VectorUnit_Registers>(field) - Base;
         }
 
         internal static class St
         {
+            internal const int Base = 176;
             internal static readonly int Running = Off(nameof(VU1.RuntimeState.Running));
             internal static readonly int InRun = Off(nameof(VU1.RuntimeState.InRun));
             internal static readonly int Stalled = Off(nameof(VU1.RuntimeState.Stalled));
@@ -279,6 +283,8 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int FlagLatch = Off(nameof(VU1.RuntimeState.FlagLatch));
             internal static readonly int SmartCacheMap = Off(nameof(VU1.RuntimeState.SmartCacheMap));
             internal static readonly int SmartCarryOn = Off(nameof(VU1.RuntimeState.SmartCarryOn));
+            internal static readonly int SmartExit = Off(nameof(VU1.RuntimeState.SmartExit));
+            internal static readonly int SmartCountTarget = Off(nameof(VU1.RuntimeState.SmartCountTarget));
             internal static readonly int SmartImageDelta = Off(nameof(VU1.RuntimeState.SmartImageDelta));
             internal static readonly int SmartRequestedStallLeft = Off(nameof(VU1.RuntimeState.SmartRequestedStallLeft));
             internal static readonly int XgkickMergeQwords = Off(nameof(VU1.RuntimeState.XgkickMergeQwords));
@@ -289,7 +295,7 @@ namespace PX86.PS2Emulator.VU.VU1
             internal static readonly int XgkickPublishTaken = Off(nameof(VU1.RuntimeState.XgkickPublishTaken));
             internal static readonly int XgkickMergeSkip = Off(nameof(VU1.RuntimeState.XgkickMergeSkip));
             internal static readonly int XgkickMergeLast = Off(nameof(VU1.RuntimeState.XgkickMergeLast));
-            private static int Off(string field) => (int)Marshal.OffsetOf<VU1.RuntimeState>(field);
+            private static int Off(string field) => (int)Marshal.OffsetOf<VU1.RuntimeState>(field) - Base;
         }
 
         internal static class SD

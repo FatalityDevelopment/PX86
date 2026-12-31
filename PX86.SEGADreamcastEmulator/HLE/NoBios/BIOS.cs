@@ -371,7 +371,7 @@ namespace PX86.SEGADreamcastEmulator.HLE.NoBios
                 byte[] rom = new byte[RAM.SIZE_BIOS];
                 BitConverter.TryWriteBytes(rom, 0x0009AFFEu);
                 code.Build().CopyTo(rom, Program);
-                Font.Draw(rom);
+                Font.Load(rom);
                 return image = rom;
             }
         }

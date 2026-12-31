@@ -68,8 +68,7 @@ namespace PX86.XBOXEmulator.CPU
         private void FlagsAfter(in Assembly.ICacheEntry op)
         {
             if (!flagsInR11) return;
-            JITx86_x86ia32.FlagEffect(op, out _, out uint write);
-            if (write != 0) flagsInR11 = false; // the native operation rewrote host RFLAGS
+            if (JITx86_x86ia32.WritesFlags(op)) flagsInR11 = false; // the native operation rewrote host RFLAGS
         }
 
         private readonly record struct EmitterContext(bool HasSuccessor, bool InlineFallthrough,
@@ -226,8 +225,8 @@ namespace PX86.XBOXEmulator.CPU
             r11SyncedAt = -1; // the out-of-line copy resumes here
             // After the operation the hot path keeps flags in R11 unless the
             // operation itself rewrote them.
-            JITx86_x86ia32.FlagEffect(op, out _, out uint written);
-            coldFast.Add(new(firstLookup, fastLookups.Count - firstLookup, instructionStart, Position, fastLive, fastLive && written == 0, op, pc, retired, CaptureContext(), GroupTailOffset, GroupTailCount, trackedPC, tracked));
+            bool written = JITx86_x86ia32.WritesFlags(op);
+            coldFast.Add(new(firstLookup, fastLookups.Count - firstLookup, instructionStart, Position, fastLive, fastLive && !written, op, pc, retired, CaptureContext(), GroupTailOffset, GroupTailCount, trackedPC, tracked));
             firstLookup = fastLookups.Count;
         }
 

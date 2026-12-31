@@ -150,6 +150,11 @@ namespace PX86.PS2Emulator.HWController
                     break;
 
                 case HcFmInterval:
+                    if (((regs[offset >> 2] ^ value) & 0x3FFF) != 0)
+                    {
+                        regs[offset >> 2] = value;
+                        RestartFrameEvent();
+                    }
                     regs[offset >> 2] = value;
                     break;
 

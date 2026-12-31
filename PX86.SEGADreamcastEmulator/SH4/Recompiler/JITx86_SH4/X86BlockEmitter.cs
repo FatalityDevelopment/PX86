@@ -191,6 +191,9 @@ namespace PX86.SEGADreamcastEmulator.SH4
                 x.MovMem8Imm8(FrameBase, ChainPollDirtyRsp, 0);
                 return x.JmpRel32Placeholder();
             }
+
+            // Whoever comes back may enter the loop past its reads.
+            public static void EmitPollLoopLeft(X64Emitter x) => x.MovMem32Imm32(FrameBase, ChainPollLoopRsp, -1);
         }
     }
 }

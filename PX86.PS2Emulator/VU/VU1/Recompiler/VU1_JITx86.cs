@@ -432,11 +432,10 @@ namespace PX86.PS2Emulator.VU.VU1
             // untouched, so the host's copies never have to be preserved.
         }
 
-        // call qword ptr [R14 + slot]
+        // call qword ptr [RBP + slot]
         private static void EmitCallRoutine(X64Emitter x, int slot)
         {
-            x.Code.Add(0x41); x.Code.Add(0xFF); x.Code.Add(0x96);
-            x.Code.AddI32(slot);
+            x.CallMem(Reg.Routines, slot);
         }
 
         // jmp qword ptr [R10 + disp] -- always the authoritative pointer out of the

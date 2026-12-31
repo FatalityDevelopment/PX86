@@ -30,7 +30,7 @@ namespace PX86.GCEmulator.GX
             bool found = false;
             foreach (VkSurfaceFormatKHR format in formats)
             {
-                if (format.format != VkFormat.B8G8R8A8Unorm && format.format != VkFormat.Undefined)
+                if (format.format != VulkanSurface.Format && format.format != VkFormat.Undefined)
                     continue;
 
                 chosen = format;
@@ -47,9 +47,9 @@ namespace PX86.GCEmulator.GX
             // VK_FORMAT_UNDEFINED means this surface permits the application
             // to select its preferred presentation format.
             if (chosen.format == VkFormat.Undefined)
-                chosen.format = VkFormat.B8G8R8A8Unorm;
+                chosen.format = VulkanSurface.Format;
 
-            if ((caps.supportedCompositeAlpha & VkCompositeAlphaFlagsKHR.Opaque) == 0)
+            if ((caps.supportedCompositeAlpha & VulkanSurface.Alpha) == 0)
             {
                 ErrorContext = "GameCube window surface does not support opaque presentation.";
                 return -2;
@@ -92,8 +92,8 @@ namespace PX86.GCEmulator.GX
                 imageArrayLayers = 1,
                 imageUsage = gameplayCapture.Configure(instanceApi, physicalDevice, api, caps, chosen.format, extent, required),
                 imageSharingMode = VkSharingMode.Exclusive,
-                preTransform = caps.currentTransform,
-                compositeAlpha = VkCompositeAlphaFlagsKHR.Opaque,
+                preTransform = VkSurfaceTransformFlagsKHR.Identity,
+                compositeAlpha = VulkanSurface.Alpha,
                 presentMode = presentMode,
                 clipped = true,
                 oldSwapchain = swapchain
@@ -189,9 +189,7 @@ namespace PX86.GCEmulator.GX
             if (submittedFrames >= FrameCount)
             {
                 ulong completed = submittedFrames - FrameCount + 1;
-                VkSemaphore semaphore = timeline;
-                var wait = new VkSemaphoreWaitInfo { semaphoreCount = 1, pSemaphores = &semaphore, pValues = &completed };
-                VkResult waitFrames = api.vkWaitSemaphores(&wait, ulong.MaxValue);
+                VkResult waitFrames = GraphicsWait.Semaphore(api, timeline, completed);
                 if (waitFrames != VkResult.Success)
                 {
                     ErrorContext = $"vkWaitSemaphores for GameCube frame failed: {waitFrames}.";
@@ -201,9 +199,9 @@ namespace PX86.GCEmulator.GX
 
             if (!acquirePending && AcquireImage() < 0)
                 return -2;
-            // The display has no room for this picture: the next one is only a field away.
+            // The display has no room for this picture yet: it stays queued, and a newer one takes its place.
             if (!acquirePending || api.vkGetFenceStatus(acquireFence) != VkResult.Success)
-                return dirty ? 1 : 0;
+                return 1;
             acquirePending = false;
             uint imageIndex = acquiredImage;
 
@@ -298,7 +296,7 @@ namespace PX86.GCEmulator.GX
 
             if (acquirePending)
             {
-                api.vkWaitForFences(acquireFence, true, ulong.MaxValue);
+                GraphicsWait.Fence(api, acquireFence);
                 acquirePending = false;
             }
 

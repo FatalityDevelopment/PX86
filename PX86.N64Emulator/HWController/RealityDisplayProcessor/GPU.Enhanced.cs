@@ -1,4 +1,5 @@
 ﻿using PX86.N64Emulator.Memory;
+using System.Numerics;
 using Vortice.Vulkan;
 
 namespace PX86.N64Emulator.HWController
@@ -20,7 +21,7 @@ namespace PX86.N64Emulator.HWController
             // descriptor still requires a valid storage image at binding 6.
             ulong pixels = renderScale == 1 ? 1UL : (ulong)RAM.RDRAMSize / 2 * (uint)(renderScale * renderScale);
             VkPhysicalDeviceProperties properties = instanceApi.vkGetPhysicalDeviceProperties(physicalDevice);
-            uint limit = properties.limits.maxImageDimension2D;
+            uint limit = BitOperations.RoundUpToPowerOf2(properties.limits.maxImageDimension2D / 2 + 1);
             uint side = 1;
             while ((ulong)side * side < pixels && side < limit)
                 side <<= 1;
@@ -32,7 +33,7 @@ namespace PX86.N64Emulator.HWController
                 ErrorContext = $"N64 enhanced RDP requires {enhancedLayers} image layers; device supports {properties.limits.maxImageArrayLayers}.";
                 return -2;
             }
-            uint rows = (uint)((totalRows + enhancedLayers - 1) / enhancedLayers);
+            uint rows = enhancedLayers > 1 ? limit : (uint)totalRows;
             instanceApi.vkGetPhysicalDeviceFormatProperties(physicalDevice, VkFormat.R32Uint, out VkFormatProperties formats);
             if ((formats.optimalTilingFeatures & VkFormatFeatureFlags.StorageImage) == 0)
             {
@@ -41,6 +42,7 @@ namespace PX86.N64Emulator.HWController
             }
 
             enhancedSide = side;
+            enhancedShifts = (uint)(BitOperations.Log2(side) | (enhancedLayers > 1 ? BitOperations.Log2(side) + BitOperations.Log2(limit) : 32) << 5);
             enhancedRows = rows;
             enhancedSparse = sparseImages && renderScale > 1;
 

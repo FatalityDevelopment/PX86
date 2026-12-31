@@ -11,6 +11,7 @@ namespace PX86.SEGADreamcastEmulator
         internal bool Running => running;
         private const string ConsoleName = PX86.Menus.ConsoleSettings.SEGADreamcast.Console;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         internal string ErrorMessageString = string.Empty;
         public SidePanel SidePanel { get; private set; } = null!;
 
@@ -55,9 +56,10 @@ namespace PX86.SEGADreamcastEmulator
 
         public PX86.Grpc.GrpcAdapter Grpc { get; }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             gs = graphics;
+            this.osMode = osMode;
             instance = this;
             Grpc = new Debugger.Grpc(this);
             Settings.ConsoleSettingsUpdated += OnConsoleSettingsUpdated;
@@ -68,6 +70,8 @@ namespace PX86.SEGADreamcastEmulator
             if (string.Equals(console, ConsoleName, StringComparison.OrdinalIgnoreCase))
                 settingsPending = true;
         }
+
+        public int CheckProcessor() => System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64 && OperatingSystem.IsWindows() ? 0 : -3;
 
         public void Init()
         {
@@ -903,9 +907,9 @@ namespace PX86.SEGADreamcastEmulator
     //============================================================================================================================================================== Console Registration
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.Dreamcast, () => new Program(graphics), MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.Dreamcast, () => new Program(graphics, osMode), MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.Dreamcast, PX86.Menus.ConsoleSettings.SEGADreamcast.Console, "Console-09.png",
                 new PX86.Menus.ConsoleSettings.SEGADreamcast(), [
                     new ConsoleMenuAction("Insert Disc", "insert_game", 1),

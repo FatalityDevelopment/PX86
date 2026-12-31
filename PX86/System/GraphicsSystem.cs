@@ -1,4 +1,5 @@
 using System;
+using Vortice.Vulkan;
 
 namespace PX86
 {
@@ -18,7 +19,12 @@ namespace PX86
         // The window is created on a separate thread, so the native handles
         // must be resolved when used, not captured in the constructor.
         public IntPtr WindowHandle => window.WindowHandle;
-        public IntPtr HInstance => window.HInstance;
+        public (int Width, int Height) GetClientSize() => window.GetClientSize();
+
+        // The surface of this window, made by the part of the system PX86 is built for.
+        public static string SurfaceExtension => VulkanSurface.Extension;
+        public VkResult CreateSurface(VkInstanceApi api, out VkSurfaceKHR surface) =>
+            VulkanSurface.Create(api, window.WindowHandle, out surface);
 
         // The picture as presented: its pixels and the proportions it is shown in.
         public void FitPicture(int width, int height, int shapeWidth, int shapeHeight) =>

@@ -21,6 +21,7 @@ namespace PX86.NDSEmulator
 
         private const string ConsoleName = NintendoDS.Console;
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         public ARM9Processor arm9 = null!;
         public ARM7Processor arm7 = null!;
         private const int CpuSliceCycles = 128;
@@ -43,10 +44,11 @@ namespace PX86.NDSEmulator
         SidePanel IConsoleBackend.SidePanel => SidePanel;
         public string ErrorMessageString = string.Empty;
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
             Grpc = new Debugger.Grpc(this);
         }
 
@@ -726,14 +728,6 @@ namespace PX86.NDSEmulator
                 return;
             }
             if (message is not (0x0200 or 0x0201 or 0x0203)) return;
-            // Request leave notifications so a drag outside the surface cannot leave the pen down.
-            var tracking = new TRACKMOUSEEVENT
-            {
-                cbSize = (uint)sizeof(TRACKMOUSEEVENT),
-                dwFlags = 2,
-                hwndTrack = hwnd
-            };
-            TrackMouseEvent(ref tracking);
             if (message == 0x0200 && (wParam.ToInt64() & 1) == 0)
             {
                 hw.spi.touchscreen.Release();
@@ -747,17 +741,6 @@ namespace PX86.NDSEmulator
             else
                 hw.spi.touchscreen.Release();
         }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct TRACKMOUSEEVENT
-        {
-            public uint cbSize, dwFlags;
-            public IntPtr hwndTrack;
-            public uint dwHoverTime;
-        }
-
-        [DllImport("user32.dll")]
-        private static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT tracking);
 
         public void Stop()
         {

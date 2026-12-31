@@ -16,6 +16,7 @@ namespace PX86.GBAEmulator
         public const int cpuCycleLimit = 128;
 
         private readonly GraphicsSystem gs;
+        private readonly OSMode osMode;
         private Bus bus = null!;
         private MainCPU cpu = null!;
         private PPUVulkan renderer = null!;
@@ -73,11 +74,12 @@ namespace PX86.GBAEmulator
             return true;
         }
 
-        public Program(GraphicsSystem graphics)
+        public Program(GraphicsSystem graphics, OSMode osMode)
         {
             Grpc = new Debugger.Grpc(this);
             instance = this;
             gs = graphics;
+            this.osMode = osMode;
         }
 
         public void SetFpsLimit(bool enabled) => limit = enabled;
@@ -539,9 +541,9 @@ namespace PX86.GBAEmulator
 
     public sealed class ConsoleRegistration : IConsoleRegistration
     {
-        public void Register(GraphicsSystem graphics, UserInterface? ui)
+        public void Register(GraphicsSystem graphics, UserInterface? ui, OSMode osMode)
         {
-            GameConsole.RegisterBackend(Consoles.GBA, () => new Program(graphics), Memory.MemoryLayout.TOTAL);
+            GameConsole.RegisterBackend(Consoles.GBA, () => new Program(graphics, osMode), Memory.MemoryLayout.TOTAL);
             ui?.RegisterConsole(Consoles.GBA, "GameBoy Advance", "Console-05.png", new PX86.Menus.ConsoleSettings.GameBoyAdvance(),
             [
                 new ConsoleMenuAction("Play", "play_rom", 5),

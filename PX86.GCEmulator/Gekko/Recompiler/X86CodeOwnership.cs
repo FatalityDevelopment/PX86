@@ -47,7 +47,7 @@ namespace PX86.GCEmulator.Gekko
 
             private static byte* Reserve()
             {
-                byte* at = (byte*)VirtualAlloc(0, PoolBytes, ReserveOnly, PageNoAccess);
+                byte* at = (byte*)SystemMemory.Reserve(PoolBytes);
                 if (at == null)
                     throw new OutOfMemoryException("Unable to reserve the Gekko owner-list pool.");
                 return at;
@@ -76,7 +76,7 @@ namespace PX86.GCEmulator.Gekko
                     int step = (used + blockBytes - committed + ChunkBytes - 1) & ~(ChunkBytes - 1);
                     if (step > PoolBytes - committed)
                         throw new InvalidOperationException("Gekko owner-list pool exhausted.");
-                    if (VirtualAlloc((nint)(pool + committed), (nuint)step, CommitOnly, PageReadWrite) == 0)
+                    if (!SystemMemory.Commit((nint)(pool + committed), (nuint)step))
                         throw new OutOfMemoryException("Unable to commit the Gekko owner-list pool.");
                     committed += step;
                 }
@@ -103,7 +103,7 @@ namespace PX86.GCEmulator.Gekko
             internal void Release()
             {
                 ReleaseAll();
-                if (committed != 0) VirtualFree((nint)pool, (nuint)committed, Decommit);
+                if (committed != 0) SystemMemory.Decommit((nint)pool, (nuint)committed);
                 committed = 0;
             }
         }
