@@ -6,6 +6,11 @@ https://px86.net/
  VERSION 1.0.3b
 ================================================================================
 
+CHANGED
+
+  User interface
+    - PX86 and its setup program have a new icon.
+
 FIXED
 
   PlayStation 2

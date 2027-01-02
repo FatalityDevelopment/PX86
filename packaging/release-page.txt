@@ -6,6 +6,7 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
+- PX86 has a new icon
 - PlayStation 2: some games could stop with an error, close PX86 or get stuck in a loop, fixed
 - PlayStation 2: fixes for videos, sound, the EE's timers, interrupts and cycle counter, the vector units and reading back graphics memory
 - SEGA Genesis: save memory of some cartridges was refused, fixed
