@@ -69,7 +69,13 @@ namespace PX86.PS2Emulator.GS
         // the present wait, a full queue), and the park itself times out.
         internal const int FrontWakeBatchBytes = 256 << 10;
         // Read by the emitted publish: nonzero while the worker consumes the queue.
-        internal static readonly int* FrontQueueLive = (int*)NativeMemory.AlignedAlloc(64, 64);
+        internal static readonly int* FrontQueueLive = AllocFrontLive();
+        private static int* AllocFrontLive()
+        {
+            int* live = (int*)NativeMemory.AlignedAlloc(64, 64);
+            NativeMemory.Clear(live, 64);
+            return live;
+        }
         // A GIFtag's GS side not queued yet: bit 0 BeginGifTag, bit 1 PRE PRIM, bits 8-18 the
         // PRIM value; 0 none. The emitted publish sets it at the tag and carries it in the
         // header of the run that follows (FrontRecordHeader.D); anything else queued first

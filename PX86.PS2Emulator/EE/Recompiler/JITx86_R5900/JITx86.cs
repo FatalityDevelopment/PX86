@@ -1568,7 +1568,6 @@ namespace PX86.PS2Emulator.EE
             {
                 int rejected = build.TerminalBounceIndex >= 0 ? build.TerminalBounceIndex : index;
                 EmitRejectedTrace(ee, ops, index, rejected, shape);
-                MarkBounceOrDelayOwner(ee, ops, rejected);
                 return RefusedHead(cache, index);
             }
 

@@ -507,6 +507,8 @@ namespace PX86.PS2Emulator.EE
                 _max = max;
             }
 
+            public int this[int position] => _items[position];
+
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Add(int value)
             {
@@ -601,6 +603,7 @@ namespace PX86.PS2Emulator.EE
             public readonly ArrayIndexSet JumpTargets = new ArrayIndexSet();
             public readonly ArrayIndexSet JoinTargets = new ArrayIndexSet();
             public readonly ArrayIndexSet ConsumedDelays = new ArrayIndexSet();
+            public readonly ArrayIndexSet LoopPath = new ArrayIndexSet();
             public readonly ArrayIndexSet LinearScanned = new ArrayIndexSet();
             public readonly ArrayIndexSet LinearOwned = new ArrayIndexSet();
             public readonly BranchPatchBuffer BranchPatches = new BranchPatchBuffer();
@@ -2331,21 +2334,6 @@ namespace PX86.PS2Emulator.EE
             // footer entry. All JAL sites call that label instead of duplicating or
             // jumping through the guest body.
             ArrayIndexSet inlineFooterTargets = workspace.InlineFooterTargets;
-            if (shape != null)
-            {
-                for (int i = 0; i + 1 < indices.Length; i++)
-                {
-                    int idx = indices[i];
-                    // Every inlined JAL target is entered by CALL and left by RET, so the
-                    // hardware pairs them and arbitrary nesting is correct by construction.
-                    // Both exit kinds stay legal from inside a body: a returning JR RA RETs,
-                    // and a terminal JR leaves through the shared epilogue, which restores
-                    // RSP from the frame base and so unwinds any nesting depth.
-                    if (shape.IsElidedAlwaysTakenBranch(idx) && cache[idx].Index == R5900.OpIndexes.ASM_JAL &&
-                        shape.TryGetForcedNext(idx + 1, out int footerTarget))
-                        inlineFooterTargets.Add(footerTarget);
-                }
-            }
 
             // Instructions an in-block up-branch may jump between: ones the scanner reached
             // only at inline depth 0. An inlined JAL body runs under its CALL's return
@@ -2372,6 +2360,25 @@ namespace PX86.PS2Emulator.EE
                 }
             }
 
+            if (shape != null)
+            {
+                for (int i = 0; i + 1 < indices.Length; i++)
+                {
+                    int idx = indices[i];
+                    // Every inlined JAL target is entered by CALL and left by RET, so the
+                    // hardware pairs them and arbitrary nesting is correct by construction.
+                    // Both exit kinds stay legal from inside a body: a returning JR RA RETs,
+                    // and a terminal JR leaves through the shared epilogue, which restores
+                    // RSP from the frame base and so unwinds any nesting depth.
+                    // A JAL back to the caller's own code in this block is a loop, not a call. One to
+                    // the delay slot of a routine's return would leave with that return.
+                    if (shape.IsElidedAlwaysTakenBranch(idx) && cache[idx].Index == R5900.OpIndexes.ASM_JAL &&
+                        shape.TryGetForcedNext(idx + 1, out int footerTarget) &&
+                        !(p.CompileMode == X86CompileMode.Chain && (flatIndices.Contains(footerTarget) || shape.IsInlineReturnDelay(footerTarget))))
+                        inlineFooterTargets.Add(footerTarget);
+                }
+            }
+
             // Delay slots consumed by paired control emission never receive labels.
             // Edges that point at them must be terminal, not in-block patches;
             // otherwise patch resolution fails and the whole block bounces to the
@@ -2381,6 +2388,9 @@ namespace PX86.PS2Emulator.EE
             for (int i = 0; i < indices.Length; i++)
             {
                 int idx = indices[i];
+                // What runs in the slot of an inlined return leaves with it: no edge may land there.
+                if (shape != null && p.CompileMode == X86CompileMode.Chain && shape.IsInlineReturnDelay(idx))
+                    consumedDelays.Add(idx);
                 if ((uint)idx >= (uint)cache.Count || i + 1 >= indices.Length || indices[i + 1] != idx + 1)
                     continue;
 
@@ -2643,7 +2653,7 @@ namespace PX86.PS2Emulator.EE
                 if (shape != null && shape.IsInlineBranch(cacheIndex))
                 {
                     if (i + 1 >= indices.Length || indices[i + 1] != cacheIndex + 1 ||
-                        !EmitNativeBranch(x, p, set, cache, indices, retained, consumedDelays, flatIndices, startIndex, i, shape, patches,
+                        !EmitNativeBranch(x, p, set, cache, indices, retained, consumedDelays, inlineFooterTargets, flatIndices, startIndex, i, shape, patches,
                             fallthroughFollows: i + 2 < indices.Length && indices[i + 2] == cacheIndex + 2 &&
                                                 !inlineFooterTargets.Contains(cacheIndex + 2)))
                     {
@@ -2796,10 +2806,13 @@ namespace PX86.PS2Emulator.EE
                     shape.IsInlineReturnJump(cacheIndex + 1) &&
                     shape.IsInlineReturnDelay(indices[i + 1]);
 
-                if (i + 1 < indices.Length && indices[i + 1] != cacheIndex + 1 && !gapIsElidedInlineReturn)
+                bool leavesBody = p.CompileMode == X86CompileMode.Chain && i + 1 < indices.Length &&
+                    flatIndices.Contains(cacheIndex) != flatIndices.Contains(indices[i + 1]);
+                if (i + 1 < indices.Length && indices[i + 1] != cacheIndex + 1 && !gapIsElidedInlineReturn || leavesBody)
                 {
                     FlushNopCycles(x, p, ref pendingNopCycles);
                     X86BlockEmitter.EmitNormalBlockExitBlock(x, p, cacheIndex, normalReturnValue);
+                    previousPlain &= !leavesBody;
                 }
             }
 
@@ -2972,7 +2985,7 @@ namespace PX86.PS2Emulator.EE
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-        private static bool EmitNativeBranch(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet flatIndices, int startIndex, int branchPos, X86BlockShape shape, BranchPatchBuffer patches, bool fallthroughFollows = false)
+        private static bool EmitNativeBranch(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet inlineFooterTargets, ArrayIndexSet flatIndices, int startIndex, int branchPos, X86BlockShape shape, BranchPatchBuffer patches, bool fallthroughFollows = false)
         {
             int branchIndex = indices[branchPos];
             int delayIndex = branchIndex + 1;
@@ -2982,9 +2995,17 @@ namespace PX86.PS2Emulator.EE
             int target = GetBranchTargetIndexForBlock(ref op, branchIndex);
 
             // A retained index only has an emission label when it is not a delay slot
-            // consumed by paired control emission.
-            bool targetRetained = retained.Contains(target) && !consumedDelays.Contains(target);
-            bool fallthroughRetained = retained.Contains(fallthroughIndex) && !consumedDelays.Contains(fallthroughIndex);
+            // consumed by paired control emission. A footer's label is for its CALL only.
+            bool targetRetained = retained.Contains(target) && !consumedDelays.Contains(target) && !inlineFooterTargets.Contains(target);
+            bool fallthroughRetained = retained.Contains(fallthroughIndex) && !consumedDelays.Contains(fallthroughIndex) &&
+                !inlineFooterTargets.Contains(fallthroughIndex);
+            // Into or out of an inlined JAL body only its CALL and RET lead.
+            if (p.CompileMode == X86CompileMode.Chain)
+            {
+                bool flat = flatIndices.Contains(branchIndex);
+                targetRetained &= flatIndices.Contains(target) == flat;
+                fallthroughRetained &= flatIndices.Contains(fallthroughIndex) == flat;
+            }
 
             // Up-Branch Two-Stage rule: when the block head IS the up-branch and the
             // scanner inlined the taken body, the taken edge jumps into that body and
@@ -3008,16 +3029,22 @@ namespace PX86.PS2Emulator.EE
             // landing rule stands: never land on an instruction that is itself an up-branch.
             // Both ends must be caller-level (flatIndices): never into or out of an inlined
             // JAL body, whose CALL/RET pairing the jump would break.
+            // A block may begin in the middle of a loop: a target emitted before the branch that
+            // leads back to it counts as above it, whatever its address.
+            bool above = target <= branchIndex || targetRetained && p.CompileMode == X86CompileMode.Chain &&
+                indices.Slice(0, branchPos).Contains(target) && LeadsBack(cache, shape, retained, consumedDelays, startIndex, target, branchIndex);
             bool inBlockUpBranch = p.CompileMode == X86CompileMode.Chain && !verticalHeadTakenEdge &&
-                targetRetained && target <= branchIndex && !IsUpBranchInstruction(cache, target) &&
+                targetRetained && above && !IsUpBranchInstruction(cache, target) &&
                 flatIndices.Contains(branchIndex) && flatIndices.Contains(target);
             bool terminalTaken = !verticalHeadTakenEdge && !inBlockUpBranch &&
-                (!targetRetained || target <= branchIndex || IsUpBranchInstruction(cache, target));
+                (!targetRetained || above || IsUpBranchInstruction(cache, target));
 
             // Never patch an intra-block jump back to the block head: that path would
             // loop natively without returning to RunBlocks (no interrupts, no cycle
             // accounting).  Exit normally instead so the dispatcher re-enters the head.
-            bool terminalFallthrough = !fallthroughRetained || fallthroughIndex == startIndex;
+            bool terminalFallthrough = !fallthroughRetained || fallthroughIndex == startIndex ||
+                !fallthroughFollows && p.CompileMode == X86CompileMode.Chain && indices.Slice(0, branchPos).Contains(fallthroughIndex) &&
+                LeadsBack(cache, shape, retained, consumedDelays, startIndex, fallthroughIndex, branchIndex);
 
             bool likely = IsLikely(ref op);
             bool constKnown;
@@ -3412,6 +3439,53 @@ namespace PX86.PS2Emulator.EE
             return false;
         }
 
+        // True only for a loop that never tests the budget.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        private static bool LeadsBack(DecodedOps cache, X86BlockShape shape, ArrayIndexSet retained, ArrayIndexSet consumedDelays, int startIndex, int target, int control)
+        {
+            if (target == startIndex)
+                return true;
+            ArrayIndexSet path = _compileWorkspace.LoopPath;
+            path.Reset(int.MinValue, int.MaxValue);
+            void Follow(int index)
+            {
+                if (index != startIndex && retained.Contains(index))
+                    path.Add(index);
+            }
+            void Jump(int index)
+            {
+                if (!consumedDelays.Contains(index) && !IsUpBranchInstruction(cache, index))
+                    Follow(index);
+            }
+            Follow(target);
+            for (int i = 0; i < path.Count; i++)
+            {
+                int index = path[i];
+                if (index == control)
+                    return true;
+                if (shape != null && shape.TryGetForcedNext(index, out int forcedNext))
+                {
+                    // A routine's return goes on after its own call, which is followed there.
+                    if (index == 0 || cache[index - 1].Index != R5900.OpIndexes.ASM_JR)
+                        Jump(forcedNext);
+                    if (index > 0 && cache[index - 1].Index == R5900.OpIndexes.ASM_JAL)
+                        Follow(index + 1);
+                    continue;
+                }
+                if (shape != null && shape.TryGetTerminalControlTargetAfterDelay(index, out _) ||
+                    index > 0 && cache[index - 1].Index is R5900.OpIndexes.ASM_J or R5900.OpIndexes.ASM_JAL or R5900.OpIndexes.ASM_JR or R5900.OpIndexes.ASM_JALR)
+                    continue;
+                Follow(index + 1);
+                if (IsNativeBranch(ref cache[index]))
+                {
+                    int taken = GetBranchTargetIndexForBlock(ref cache[index], index);
+                    if (taken > index || shape != null && shape.IsVerticalBranchBlock && index == shape.VerticalBranchIndex)
+                        Jump(taken);
+                }
+            }
+            return false;
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
         private static bool EmitElidedAlwaysTakenControl(X64Emitter x, X64RegPlan p, X86InstructionSet set, DecodedOps cache, ReadOnlySpan<int> indices, ArrayIndexSet retained, ArrayIndexSet consumedDelays, ArrayIndexSet inlineFooterTargets, ArrayIndexSet flatIndices, int startIndex, int controlPos, X86BlockShape shape, BranchPatchBuffer patches)
         {
@@ -3458,12 +3532,16 @@ namespace PX86.PS2Emulator.EE
                     int continuation = controlIndex + 2;
                     // Never JMP onto a footer label: it opens with the POP that balances a
                     // CALL, so a jump entry desyncs RSP and abandons the pushed continuation.
-                    if (inlineFooterTargets.Contains(continuation))
-                        return false;
-                    if (retained.Contains(continuation) && !consumedDelays.Contains(continuation) && continuation != startIndex)
+                    if (!inlineFooterTargets.Contains(continuation) && retained.Contains(continuation) && !consumedDelays.Contains(continuation) && continuation != startIndex)
                         patches.Add(x.JmpRel32Placeholder(), continuation);
                     else
                         X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, continuation);
+                    return true;
+                }
+
+                if (op.Index == R5900.OpIndexes.ASM_JAL && p.CompileMode == X86CompileMode.Chain)
+                {
+                    X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, forcedNext);
                     return true;
                 }
 
@@ -3490,13 +3568,32 @@ namespace PX86.PS2Emulator.EE
                     return true;
                 }
 
+                // And the other way: out of an inlined JAL body to the caller's own code. The
+                // body's CALL is still on the stack there; the exit takes it off.
+                if (!inlineJrRaReturn && !flatIndices.Contains(controlIndex) && flatIndices.Contains(forcedNext))
+                {
+                    X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, forcedNext);
+                    return true;
+                }
+
                 if (forcedNext > delayIndex || verticalBlockHeadTakenEdge || inlineJrRaReturn || inlineDirectImmediateJump)
                 {
-                    // A CALL-only footer entry may never be reached by a jump. The J-to-footer
-                    // case above already diverts to a tail clone; anything else reaching here
-                    // with a footer target is an unmodelled shape, so decline the block.
+                    // A CALL-only footer entry may never be reached by a jump.
                     if (inlineFooterTargets.Contains(forcedNext))
-                        return false;
+                    {
+                        X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, forcedNext);
+                        return true;
+                    }
+                    // Back to what leads here: the jump closes a loop, which tests the budget.
+                    if (p.CompileMode == X86CompileMode.Chain && !inlineJrRaReturn && indices.Slice(0, controlPos).Contains(forcedNext) &&
+                        LeadsBack(cache, shape, retained, consumedDelays, startIndex, forcedNext, controlIndex))
+                    {
+                        if (flatIndices.Contains(controlIndex) && flatIndices.Contains(forcedNext))
+                            patches.Add(X86BlockEmitter.EmitUpBranchInBlock(x, p, forcedNext), forcedNext);
+                        else
+                            X86BlockEmitter.EmitTerminalBranchExitBlock(x, p, forcedNext);
+                        return true;
+                    }
                     patches.Add(x.JmpRel32Placeholder(), forcedNext);
                     return true;
                 }

@@ -115,11 +115,14 @@ namespace PX86.PS2Emulator.HWController
             int notChannel = x.JbRel32Placeholder();
             x.Cmp32Imm(RAX, 0xD500);
             int notChannel2 = x.JaeRel32Placeholder();
+            var clobbered = new System.Collections.Generic.List<int>();
+            x.MovMem64(X64Reg.RSP, 8, RCX);
+            x.MovMem64(X64Reg.RSP, 16, RDX);
             x.MovReg32Reg32(RCX, RAX);
             x.Shr32Imm(RCX, 10);
             x.MovReg64Imm64(R11, (long)ChannelOfBlock);
             x.Movzx32FromMem8BaseIndex(RCX, R11, RCX);                     // the channel (0xFF none)
-            x.Cmp32Imm(RCX, 0xFF); toManaged.Add(x.JeRel32Placeholder());
+            x.Cmp32Imm(RCX, 0xFF); clobbered.Add(x.JeRel32Placeholder());
             x.MovReg32Reg32(RDX, RAX);
             x.And32Imm(RDX, 0x3FF);
             x.Test32RegReg(RDX, RDX);
@@ -142,7 +145,7 @@ namespace PX86.PS2Emulator.HWController
                 x.Cmp32Imm(RDX, reg);
                 plainStore.Add(x.JeRel32Placeholder());
             }
-            toManaged.Add(x.JmpRel32Placeholder());
+            clobbered.Add(x.JmpRel32Placeholder());
 
             // ---- the DMAC's control registers ----
             Here(x, notChannel, notChannel2);
@@ -180,6 +183,9 @@ namespace PX86.PS2Emulator.HWController
             x.Ret();
 
             // ---- the managed store, with the arguments it was given ----
+            Here(x, clobbered);
+            x.Mov64(RCX, X64Reg.RSP, 8);
+            x.Mov64(RDX, X64Reg.RSP, 16);
             Here(x, toManaged);
             x.MovReg64Imm64(RAX, managed.ToInt64());
             x.JmpReg(RAX);

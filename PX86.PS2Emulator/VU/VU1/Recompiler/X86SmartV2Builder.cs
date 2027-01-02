@@ -898,9 +898,9 @@ namespace PX86.PS2Emulator.VU.VU1
                         inRange = true;
                     else
                         inRange = false;
-                    bool keep = inRange && (pd.U_DEST == 15 || ((clampOut >> upperTarget) & 1) != 0);
-                    clampOut = keep ? clampOut | (1u << upperTarget) : clampOut & ~(1u << upperTarget);
                     int written = uo == U.ASM_UPPER_OPMSUB ? pd.U_DEST & 14 : pd.U_DEST;
+                    bool keep = inRange && (written == 15 || ((clampOut >> upperTarget) & 1) != 0);
+                    clampOut = keep ? clampOut | (1u << upperTarget) : clampOut & ~(1u << upperTarget);
                     UInt128 lanes = (UInt128)VuLaneBits(written) << (4 * upperTarget);
                     laneOut = inRange ? laneOut | lanes : laneOut & ~lanes;
                 }

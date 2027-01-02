@@ -513,6 +513,9 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 return true;
             }
 
+            // A jump to what this block already holds would loop without testing the cycles left.
+            private static bool Emitted(int index) => _labels.TryGetValue(index, out _);
+
             [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
             private static bool EmitConditionalPair(
                 X64Emitter x,
@@ -536,8 +539,8 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // Exact EE Up-Branch Two-Stage authority.
                 // A retained index only has a native label when it is not a delay slot
                 // consumed by paired control emission.
-                bool targetRetained = retained.Contains(target) && !consumedDelays.Contains(target);
-                bool fallthroughRetained = retained.Contains(fallthrough) && !consumedDelays.Contains(fallthrough);
+                bool targetRetained = retained.Contains(target) && !consumedDelays.Contains(target) && !Emitted(target);
+                bool fallthroughRetained = retained.Contains(fallthrough) && !consumedDelays.Contains(fallthrough) && !Emitted(fallthrough);
 
                 // Only a block whose HEAD is the scanner-classified up-branch may jump
                 // natively into its retained vertical body. The body returns through the
@@ -777,7 +780,7 @@ namespace PX86.PS2Emulator.IOP.Recompiler
                 // Up/self targets are terminal, except an explicitly classified
                 // two-stage vertical-head edge or scanner-expanded JR-RA continuation.
                 bool nativeTarget =
-                    retained.Contains(target) &&
+                    retained.Contains(target) && !Emitted(target) &&
                     !consumedDelays.Contains(target) &&
                     target != startIndex &&
                     (target > sourceIndex || allowBackwardNative);

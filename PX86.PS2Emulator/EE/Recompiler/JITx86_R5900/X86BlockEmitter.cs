@@ -116,12 +116,13 @@ namespace PX86.PS2Emulator.EE
             int isKseg1Ram = x.JeRel32Placeholder();
 
             // kuseg: the expansion RAM is its own cached region (selector 2) at 0x05400000;
-            // anything else here is main RAM addressed from 0.
+            // anything else here is main RAM addressed from 0, or from its uncached mirrors' start.
             x.MovReg32Reg32(baseReg, targetReg);
             x.Add32Imm(baseReg, unchecked(-0x05400000));
             x.Cmp32Imm(baseReg, unchecked((int)PX86.PS2Emulator.Memory.RAM.SIZE_EE_EXPANSION_RAM));
             int isExpansion = x.JbRel32Placeholder();
-            x.MovReg32Imm32(baseReg, 0);
+            x.MovReg32Reg32(baseReg, targetReg);
+            x.And32Imm(baseReg, 0x30000000);
             x.MovReg32Imm32(selectorReg, 1);
             int selectedDefault = x.JmpRel32Placeholder();
 

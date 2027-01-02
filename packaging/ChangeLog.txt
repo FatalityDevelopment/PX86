@@ -3,6 +3,46 @@ https://px86.net/
 
 
 ================================================================================
+ VERSION 1.0.3b
+================================================================================
+
+FIXED
+
+  PlayStation 2
+    - A value a game writes to one of the EE's timers was lost when a timer
+      reached its compare value just before the write.
+    - A game that wrote to an undefined register between those of the DMA
+      channels closed PX86 with an error.
+    - Reading one byte of the EE's interrupt status or mask register also
+      returned bits of the byte after it.
+    - The IOP could get stuck in a loop when a function ran on into another
+      one it had just called.
+    - The EE could stop with an error, close PX86 or get stuck in a loop
+      when a game jumped into or out of the middle of a short function.
+    - The EE went on at a wrong place when an interrupt or a system call
+      returned to code in the uncached copies of main memory.
+    - The EE's cycle counter ran a little behind when a game used a wrong
+      address in certain places.
+    - Videos: tables and pictures that do not start on a whole byte were
+      read wrong.
+    - Reading pixels back from the graphics memory could start too early
+      when the second vector unit asked for it.
+    - One instruction of the vector units could leave a result outside the
+      range the console allows.
+    - The sound a game can read back from the second half of the sound
+      processor was written before the first half's reverb instead of
+      after it.
+    - The Metrics window could show a far too large number for the biggest
+      transfer to the graphics side.
+
+  SEGA Genesis
+    - The alignment check on cartridge save memory was stricter than
+      necessary and has been relaxed. An address range that starts or ends
+      on the other byte lane is now accepted and aligned to the lane the
+      cartridge declares.
+
+
+================================================================================
  VERSION 1.0.3a
 ================================================================================
 

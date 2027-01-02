@@ -405,6 +405,7 @@ namespace PX86.PS2Emulator.HWController.X86
             }
             if (op is Op.Pslld or Op.Psrld or Op.Psrad)
             {
+                if (b.Kind == K.Xmm) { SseRm(0x66, op == Op.Pslld ? (byte)0xF2 : op == Op.Psrld ? (byte)0xD2 : (byte)0xE2, a.Reg, b); return; }
                 int ext = op == Op.Pslld ? 6 : op == Op.Psrld ? 2 : 4;
                 U8(0x66); if (a.Reg >= 8) U8(0x41); U8(0x0F); U8(0x72); ModRmReg(ext, a.Reg); U8((byte)b.Imm); return;
             }

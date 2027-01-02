@@ -118,6 +118,9 @@ namespace PX86.PS2Emulator.HWController
             var ret0 = new List<int>();
             var ret1 = new List<int>();
 
+            x.Mov64(RAX, R13, NQwordsToDevice2);
+            x.MovMem64(X64Reg.RSP, GBefore, RAX);
+
             // The whole payload already queued: done once PATH3 has taken it.
             x.CmpMem8Imm8(R15, SGifDrainWait, 0);
             int notWaiting = x.JeRel32Placeholder();
@@ -146,8 +149,6 @@ namespace PX86.PS2Emulator.HWController
                 x.CallReg(RAX);
                 Here(x, skip, skip2, skip3);
             }
-            x.Mov64(RAX, R13, NQwordsToDevice2);
-            x.MovMem64(X64Reg.RSP, GBefore, RAX);
 
             // ---- RunGifDma: ESI the CHCR ----
             x.Mov32(RSI, R14, 0xA000);

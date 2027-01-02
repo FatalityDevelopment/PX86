@@ -6,12 +6,9 @@ Official website, news and announcements: **[px86.net](https://px86.net/)**
 
 ## What's New
 
-- PlayStation 2: less work for the processor and the graphics card, most of all at high render sizes, and shorter hitches
-- PlayStation 1, Game Boy Advance, SEGA Saturn and Nintendo 64: less work for the graphics card
-- Nintendo 64: missing pixels along the edges of shapes and grainy colors, fixed
-- PlayStation 1 and SEGA Saturn: the picture no longer falls behind the game when the graphics card cannot keep up
-- PlayStation 2: some games closed with an error on processors without AVX, fixed
-- Fixes for GameCube, Xbox and SEGA Dreamcast
+- PlayStation 2: some games could stop with an error, close PX86 or get stuck in a loop, fixed
+- PlayStation 2: fixes for videos, sound, the EE's timers, interrupts and cycle counter, the vector units and reading back graphics memory
+- SEGA Genesis: save memory of some cartridges was refused, fixed
 
 The full list is in `ChangeLog.txt`, which comes with PX86, and with every version on [px86.net](https://px86.net/changelog.html).
 

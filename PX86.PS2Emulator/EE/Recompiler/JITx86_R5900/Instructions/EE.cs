@@ -237,6 +237,7 @@ namespace PX86.PS2Emulator.EE
                 {
                     if ((op.Imm & alignMask) != 0)
                     {
+                        X86BlockEmitter.EmitRetireCount(x, p, p.PendingCountCycles);
                         x.MovEaxImm32(store ? EXC_AddressError_Store : EXC_AddressError_LoadFetch);
                         EmitMemoryExceptionExitShared(x, op.iIndex);
                         return;
@@ -405,6 +406,7 @@ namespace PX86.PS2Emulator.EE
             {
                 if ((op.Imm & 3) != 0)
                 {
+                    X86BlockEmitter.EmitRetireCount(x, p, p.PendingCountCycles);
                     x.MovEaxImm32(store ? EXC_AddressError_Store : EXC_AddressError_LoadFetch);
                     EmitMemoryExceptionExitShared(x, op.iIndex);
                     return;
@@ -820,6 +822,7 @@ namespace PX86.PS2Emulator.EE
                 {
                     if ((op.Imm & alignMask) != 0)
                     {
+                        X86BlockEmitter.EmitRetireCount(x, p, p.PendingCountCycles);
                         x.MovEaxImm32(EXC_AddressError_Store);
                         EmitMemoryExceptionExitShared(x, op.iIndex);
                         return true;

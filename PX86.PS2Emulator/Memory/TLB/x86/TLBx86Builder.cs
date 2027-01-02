@@ -455,6 +455,10 @@ namespace PX86.PS2Emulator.Memory
             x.And32Imm(RCX, 3);
             x.Shl32Imm(RCX, 3);
             x.Shr32Cl(RAX);
+            x.Cmp32Imm(R9, 9);
+            int notByte = x.JnzRel32Placeholder();
+            x.Movzx32FromReg8(RAX, RAX);
+            x.PatchRel32(notByte, x.Position);
             EmitEeSignOrZeroExtend(x);
             EmitEeStoreResult64(x);
         }

@@ -540,7 +540,7 @@ namespace PX86.PS2Emulator.HWController
             x.Add32Imm(R8, 1);
             x.PatchRel32(x.JmpRel32Placeholder(), restTop);
             x.PatchRel32(restDone, x.Position);
-            // No SIGNAL/FINISH/LABEL among the A+D qwords of any loop.
+            // No barrier among the A+D qwords of any loop.
             x.MovMem32(X64Reg.RSP, 32, RDX);                  // k
             EmitRunWords(x);                                  // RDX = the run's first qword
             x.Mov32(R10, R15, P1.Nloop);
@@ -548,10 +548,7 @@ namespace PX86.PS2Emulator.HWController
             x.Mov32(R8, X64Reg.RSP, 32);
             x.MovReg64Reg64(R11, RDX);
             int scanReg = x.Position;
-            x.Mov32(RAX, R11, 8);
-            x.And32Imm(RAX, 0x7F);
-            x.Sub32Imm(RAX, 0x60);
-            x.Cmp32Imm(RAX, 2); toHandover.Add(x.JbeRel32Placeholder());
+            EmitBarrierTest(x, R11, toHandover);
             x.Add64Imm(R11, 16);
             x.Sub32Imm(R8, 1);
             x.PatchRel32(x.JnzRel32Placeholder(), scanReg);
@@ -1528,14 +1525,25 @@ namespace PX86.PS2Emulator.HWController
             EmitRunWords(x);
             x.MovReg32Reg32(RCX, RBP);
             int scan = x.Position;
-            x.Mov32(RAX, RDX, 8);
-            x.And32Imm(RAX, 0x7F);
-            x.Sub32Imm(RAX, 0x60);
-            x.Cmp32Imm(RAX, 2);
-            toHandover.Add(x.JbeRel32Placeholder());
+            EmitBarrierTest(x, RDX, toHandover);
             x.Add64Imm(RDX, 16);
             x.Sub32Imm(RCX, 1);
             x.PatchRel32(x.JnzRel32Placeholder(), scan);
+        }
+
+        // SIGNAL, FINISH, LABEL, or a TRXDIR that starts a local to host transfer.
+        private static void EmitBarrierTest(X64Emitter x, X64Reg qword, List<int> toHandover)
+        {
+            x.Mov32(RAX, qword, 8);
+            x.And32Imm(RAX, 0x7F);
+            x.Cmp32Imm(RAX, 0x53);
+            int other = x.JnzRel32Placeholder();
+            x.TestMem8Imm8(qword, 0, 1);
+            toHandover.Add(x.JnzRel32Placeholder());
+            x.PatchRel32(other, x.Position);
+            x.Sub32Imm(RAX, 0x60);
+            x.Cmp32Imm(RAX, 2);
+            toHandover.Add(x.JbeRel32Placeholder());
         }
 
         // The GIF entry points' direct-Vulkan test (noRender, vkEnabled, vkRenderer,

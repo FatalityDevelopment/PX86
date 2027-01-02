@@ -41,10 +41,11 @@ namespace PX86.PS2Emulator.HWController
             [FieldOffset(0x30)] public uint ScratchTotal;
             [FieldOffset(0x34)] public uint ScratchValue;
             [FieldOffset(0x38)] public uint ScratchOrig;
+            [FieldOffset(0x3C)] public uint ScratchWrite;
         }
 
         private const int NDeferred = 0x04, NLimit = 0x08, NLast = 0x0C, NPrescale = 0x10, NActive = 0x20,
-            NHBlank = 0x24, NVBlank = 0x25, NEeCount = 0x28, NTotal = 0x30, NValue = 0x34, NOrig = 0x38;
+            NHBlank = 0x24, NVBlank = 0x25, NEeCount = 0x28, NTotal = 0x30, NValue = 0x34, NOrig = 0x38, NWrite = 0x3C;
 
         private const int ModeGate = 0x4, ModeGateVBlank = 0x8, ModeZret = 0x40, ModeCue = 0x80,
             ModeCmpe = 0x100, ModeOvfe = 0x200, ModeEquf = 0x400, ModeOvff = 0x800;
@@ -649,9 +650,9 @@ namespace PX86.PS2Emulator.HWController
         private static void EmitWrite(X64Emitter x, int t, int reg, Action<string> call)
         {
             int regOff = t * 0x800 + reg * 0x10;
-            x.MovMem32(R10, NValue, RDX);
+            x.MovMem32(R10, NWrite, RDX);
             call("advance");
-            x.Mov32(RDX, R10, NValue);
+            x.Mov32(RDX, R10, NWrite);
             switch (reg)
             {
                 case 0:

@@ -72,13 +72,16 @@ namespace PX86.SEGAGenesisEmulator.HWController
                     ((uint)header[0x1BA] << 8) | header[0x1BB];
                 int lanes = (header[0x1B2] >> 3) & 3;
                 stride = lanes == 0 ? 1u : 2u;
-                if (stride == 2 && ((start & 1) != (uint)(lanes & 1) || (end & 1) != (uint)(lanes & 1)))
+                bool valid = start < SIZE_ROM && end < SIZE_ROM && end >= start;
+                if (valid && stride == 2)
                 {
-                    Error = "Genesis SRAM address range does not match its declared byte lane.";
-                    return -2;
+                    // Some headers give the range in whole words: only the declared lane holds RAM.
+                    uint lane = (uint)(lanes & 1);
+                    if ((start & 1) != lane) start++;
+                    if ((end & 1) != lane) end--;
+                    valid = end >= start && end < SIZE_ROM;
                 }
-                if (start >= SIZE_ROM || end >= SIZE_ROM || end < start ||
-                    (end - start) / stride >= SIZE_SRAM)
+                if (!valid || (end - start) / stride >= SIZE_SRAM)
                 {
                     Error = "Genesis cartridge declares an unsupported SRAM range.";
                     return -2;

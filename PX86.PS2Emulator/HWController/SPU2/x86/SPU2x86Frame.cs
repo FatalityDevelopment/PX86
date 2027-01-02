@@ -119,15 +119,15 @@ namespace PX86.PS2Emulator.HWController
             x.MovqLoad(0, RBP, XR_Scratch2); x.MovqStore(RBP, XR_LastCore1InputL, 0);
             x.MovdquLoad(1, RBP, XR_Core1DryL); x.MovdquStore(RBP, XR_LastCore1VoiceDryL, 1);
 
-            // Clamp the eight voice busses exactly where managed MixCore does, then write the
-            // four per-core monitor taps into SPU RAM.
+            // Clamp the eight voice busses exactly where managed MixCore does, then write core 0's
+            // four monitor taps into SPU RAM.
             x.MovdquLoad(0, RBP, XR_Core0DryL);
             x.Packssdw(0, 1);
             x.Pmovsxwd(1, 0); x.MovdquStore(RBP, XR_Core0DryL, 1);
             x.Pshufd(1, 0, 0xEE); x.Pmovsxwd(1, 1); x.MovdquStore(RBP, XR_Core1DryL, 1);
             x.Mov32(R8, RBP, XR_OutPos);
             x.MovReg64Imm64(R10, ramBase);
-            for (int tap = 0; tap < 8; tap++)
+            for (int tap = 0; tap < 4; tap++)
                 x.PextrwMemBaseIndexScale2Disp32(R10, R8, 0x2000 + tap * 0x400, 0, (byte)tap);
 
             EmitFrameTapIrq(x, regsBase);
@@ -208,6 +208,13 @@ namespace PX86.PS2Emulator.HWController
             EmitGateAddRuntimeLoaded(x, R13, 9, XR_Core1WetR, R12);
             EmitGateAddRuntimeLoaded(x, R13, 10, XR_Left, RDI);
             EmitGateAddRuntimeLoaded(x, R13, 11, XR_Right, R12);
+            // Core 1's taps, after core 0's reverb: its work area may reach them.
+            x.MovdquLoad(0, RBP, XR_Core1DryL);
+            x.Packssdw(0, 0);
+            x.Mov32(R8, RBP, XR_OutPos);
+            x.MovReg64Imm64(R10, ramBase);
+            for (int tap = 4; tap < 8; tap++)
+                x.PextrwMemBaseIndexScale2Disp32(R10, R8, 0x2000 + tap * 0x400, 0, (byte)(tap - 4));
             EmitNativeCall(x, reverb1Offset);
             x.MovReg32Reg32(RDI, RAX); x.MovReg32Reg32(R12, RDX);
             EmitAddEffectVolumeLoaded(x, R14, RBX, RSI, RDI, R12);
